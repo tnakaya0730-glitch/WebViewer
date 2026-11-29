@@ -9,6 +9,9 @@ export interface VerticalDatumMeta {
   geoidOffsetMeters?: number;
 }
 
+/** Column-major X rotation from Z-up coordinates into the viewer's Y-up world. */
+export const viewerFromZUp = new Float64Array([1, 0, 0, 0, 0, 0, -1, 0, 0, 1, 0, 0, 0, 0, 0, 1]);
+
 export const DepthContractConstants = {
   format: 'depth32float',
   clearValue: 0,

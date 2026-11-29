@@ -1,5 +1,5 @@
 import { mergeSettings, scaleOr, sceneOr } from '../api/settings';
-import type { BenchmarkConfig, BenchmarkResult, CapabilityReport, PassTimingMs, SplatTelemetry, ViewerSettings } from '../api/types';
+import type { BenchmarkConfig, BenchmarkResult, BudgetTelemetry, CapabilityReport, PassTimingMs, SplatTelemetry, ViewerSettings } from '../api/types';
 import { Camera64 } from '../camera/camera64';
 import { resetSyntheticCamera } from '../scene/syntheticScenes';
 import { passBit, passNames } from '../gpu/frameContext';
@@ -21,6 +21,11 @@ export function normalizeBenchmark(config: BenchmarkConfig, settings: ViewerSett
     splatSortKeyBits: splats.splatSortKeyBits,
     splatShDegree: splats.splatShDegree,
     splatSortThrottleHz: splats.splatSortThrottleHz,
+    edlEnabled: splats.edlEnabled,
+    vramBudgetMb: splats.vramBudgetMb,
+    pointBudget: splats.pointBudget,
+    pointSsePx: splats.pointSsePx,
+    tileSsePx: splats.tileSsePx,
     simulateInteraction: config.simulateInteraction === true,
     scene: sceneOr(config.scene, settings.scene),
     pointCount: Math.min(5_000_000, Math.max(100_000, Math.round(
@@ -48,6 +53,7 @@ export class OrbitBenchmark {
   private readonly gpuMs = byPass<number[]>(() => []);
   private readonly executed = byPass(() => 0);
   private readonly splats: SplatTelemetry[] = [];
+  private readonly budgets: BudgetTelemetry[] = [];
   private readonly gpuOrderMs: number[] = [];
   private readonly cpuOrderMs: number[] = [];
   private readonly cpuSortMs: number[] = [];
@@ -101,7 +107,7 @@ export class OrbitBenchmark {
   recordFrame(
     now: number, vramBytes: number,
     { canvasWidth, canvasHeight, internalWidth, internalHeight }: Omit<BenchmarkResult['resolution'], 'dpr'>,
-    dpr: number, passMask: number, splat: SplatTelemetry | null, sortedCount: number, orderUpdated: boolean,
+    dpr: number, passMask: number, splat: SplatTelemetry | null, sortedCount: number, orderUpdated: boolean, budget: BudgetTelemetry | null,
   ): boolean {
     this.resolution = { canvasWidth, canvasHeight, internalWidth, internalHeight, dpr };
     if (!this.timeline || now < this.timeline.measureAt) return false;
@@ -109,6 +115,7 @@ export class OrbitBenchmark {
     if (this.lastMeasuredAt !== null) this.frameMs.push(now - this.lastMeasuredAt);
     this.lastMeasuredAt = now;
     this.measuredFrames++;
+    if (budget) this.budgets.push(budget);
     for (const pass of passNames) if (passMask & passBit(pass)) this.executed[pass]++;
     if (splat) {
       this.splats.push(splat);
@@ -153,6 +160,20 @@ export class OrbitBenchmark {
     const order = timings(cpu ? this.cpuOrderMs : this.gpuOrderMs);
     const sort = timings(cpu ? this.cpuSortMs : this.gpuMs.splatSort);
     const upload = timings(this.cpuUploadMs);
+    const lastBudget = this.budgets.at(-1);
+    const budgetMax = (key: keyof BudgetTelemetry) => this.budgets.reduce((max, budget) => Math.max(max, budget[key]), 0);
+    const budget: BenchmarkResult['budget'] = lastBudget ? {
+      pointOccupancyP50: percentile(this.budgets.map((frame) => frame.pointOccupancyRatio), 'p50'),
+      pointOccupancyMax: budgetMax('pointOccupancyRatio'),
+      meshOccupancyP50: percentile(this.budgets.map((frame) => frame.meshOccupancyRatio), 'p50'),
+      meshOccupancyMax: budgetMax('meshOccupancyRatio'),
+      renderedPointsMax: budgetMax('renderedPoints'),
+      meshDrawCallsMax: budgetMax('meshDrawCalls'),
+      lruEvictionsTotal: lastBudget.lruEvictionsTotal,
+      bundleRecordCount: lastBudget.bundleRecordCount,
+      bundleReuseRatio: lastBudget.bundleReuseRatio,
+      arenaReallocationCount: lastBudget.arenaReallocationCount,
+    } : undefined;
     const latest = this.splats.at(-1);
     const duration = this.frameMs.reduce((sum, ms) => sum + ms, 0) / 1000;
     const sample = (key: keyof Pick<SplatTelemetry, 'visibleSplats' | 'overdrawRatio' | 'orderStalenessFrames'>, p: 'p50' | 'p95') =>
@@ -188,6 +209,7 @@ export class OrbitBenchmark {
       passGpuMs,
       passExecutedCounts: this.executed,
       splat,
+      budget,
       uncapturedErrorCount: this.counters.errors - this.initialCounters.errors,
       rtAllocationCount: this.counters.allocations,
       rtAllocationDelta: this.counters.allocations - this.initialCounters.allocations,

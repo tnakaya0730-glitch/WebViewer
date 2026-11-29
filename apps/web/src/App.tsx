@@ -42,6 +42,11 @@ export function App() {
       splatCount: settings.splatCount, splatSortBackend: settings.splatSortBackend,
       splatSortKeyBits: settings.splatSortKeyBits, splatShDegree: settings.splatShDegree,
       splatSortThrottleHz: settings.splatSortThrottleHz, simulateInteraction: options.simulateInteraction,
+      edlEnabled: settings.edlEnabled,
+      vramBudgetMb: settings.vramBudgetMb,
+      pointBudget: settings.pointBudget,
+      pointSsePx: settings.pointSsePx,
+      tileSsePx: settings.tileSsePx,
       runOrderLabel: options.runOrder,
     };
     probe.startBenchmark(config);
@@ -50,7 +55,7 @@ export function App() {
   return <main className="app-shell">
     <Viewport options={options} onReady={onReady} onError={onError}/>
     {capabilities?.isFallbackAdapter && <div className="notice fallback">{'\u30bd\u30d5\u30c8\u30a6\u30a7\u30a2\u30a2\u30c0\u30d7\u30bf\u691c\u51fa\uff08\u6027\u80fd\u4f4e\u4e0b\u8b66\u544a\uff09'}</div>}
-    {assetEvent && <div className={`notice asset-notice ${assetEvent.ok ? 'success' : 'failure'}`} role="status"><strong>{assetEvent.ok ? '3DGS asset loaded' : '3DGS asset load failed'}</strong>{assetEvent.ok ? <span>{assetEvent.name} | {assetEvent.splatCount?.toLocaleString()} splats | SH{assetEvent.actualShDegree ?? assetEvent.shDegree} | parse {assetEvent.parseMs?.toFixed(1)} ms{assetEvent.warning ? ` | ${assetEvent.warning}` : ''}</span> : <span>{assetEvent.name} | {assetEvent.code} | {assetEvent.message}</span>}</div>}
+    {assetEvent && <div className={`notice asset-notice ${assetEvent.ok ? 'success' : 'failure'}`} role="status"><strong>{assetEvent.ok ? 'Asset loaded' : 'Asset load failed'}</strong>{assetEvent.ok ? <span>{assetEvent.name}{assetEvent.splatCount === undefined ? '' : ` | ${assetEvent.splatCount.toLocaleString()} splats`}{assetEvent.actualShDegree === undefined && assetEvent.shDegree === undefined ? '' : ` | SH${assetEvent.actualShDegree ?? assetEvent.shDegree}`}{assetEvent.parseMs === undefined ? '' : ` | parse ${assetEvent.parseMs.toFixed(1)} ms`}{assetEvent.warning ? ` | ${assetEvent.warning}` : ''}</span> : <span>{assetEvent.name} | {assetEvent.code ?? 'unknown'} | {assetEvent.message ?? 'Load failed'}</span>}</div>}
     {viewer && capabilities && <><ControlPanel viewer={viewer} options={options} benchmarkResult={benchmarkResult} running={probe.running} onStartBenchmark={probe.startBenchmark} onCancelBenchmark={probe.cancelBenchmark} assetEvent={assetEvent} loadedAssetName={loadedAssetName} onClearAsset={() => { setLoadedAssetName(null); setAssetEvent(null); }}/><TelemetryHud viewer={viewer} capabilities={capabilities} jsHeapBytes={probe.jsHeapBytes}/></>}
     {!viewer && !failure && <div className="loading-status">Starting WebGPU viewer...</div>}
     {fatalReason && <div className="fatal-overlay" role="alert"><div><strong>{'\u63cf\u753b\u304c\u505c\u6b62\u3057\u307e\u3057\u305f'}</strong><p>{fatalReason}</p><button onClick={() => window.location.reload()}>{'\u518d\u8aad\u307f\u8fbc\u307f'}</button></div></div>}

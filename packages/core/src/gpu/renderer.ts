@@ -10,7 +10,9 @@ import {
   ChunkCount, InstanceBytes, JitterGridQuadCount, OcclusionBoxes, SceneIds, writeBoxInstances, writePointInstances, writeSceneChunks,
 } from '../scene/syntheticScenes';
 import { GpuResourceTracker } from './resourceTracker';
+import { StreamingScene, usesStreaming, type SceneAssets, type StreamServices } from '../scene/streamingScene';
 import sceneWgsl from './shaders/scene.wgsl?raw';
+import edlWgsl from './shaders/edl.wgsl?raw';
 import upscaleWgsl from './shaders/upscale.wgsl?raw';
 import overlayWgsl from './shaders/overlay.wgsl?raw';
 
@@ -21,9 +23,10 @@ export interface GpuCanvasSurface {
 }
 
 const colorFormat = 'rgba8unorm';
-const uniformSize = 176;
+const uniformSize = 192;
 const depthSize = 4;
 const colorSize = 4;
+const noSceneAssets: SceneAssets = { point: null, mesh: null };
 
 interface Pipeline {
   pipeline: GPURenderPipeline;
@@ -38,17 +41,19 @@ interface InstanceScene extends Pipeline {
 interface Targets {
   width: number;
   height: number;
-  color: GPUTexture;
+  colors: readonly [GPUTexture, GPUTexture];
   depth: GPUTexture;
-  colorView: GPUTextureView;
+  colorViews: readonly [GPUTextureView, GPUTextureView];
   depthView: GPUTextureView;
-  upscale: Pipeline;
+  edl: Pipeline;
+  upscale: readonly [Pipeline, Pipeline];
   overlay: Pipeline;
 }
 
 export interface RenderedFrame {
   resolution: Omit<FrameTelemetry['resolution'], 'rtAllocationCount'>;
   counts: FrameTelemetry['counts'];
+  budget: FrameTelemetry['budget'];
   passMask: number;
   splatScene: boolean;
   splatOrderUpdated: boolean;
@@ -81,6 +86,7 @@ export class Renderer {
   private boxPipeline!: GPURenderPipeline;
   private pointPipeline!: GPURenderPipeline;
   private demo!: Pipeline;
+  private edlPipeline!: GPURenderPipeline;
   private upscalePipeline!: GPURenderPipeline;
   private overlayPipeline!: GPURenderPipeline;
   private boxes: InstanceScene | null = null;
@@ -89,6 +95,7 @@ export class Renderer {
   private latencyInFlight = false;
   private splats: SplatPipeline | null = null;
   private occluders: Pipeline | null = null;
+  private streaming: StreamingScene | null = null;
 
   constructor(
     readonly device: GPUDevice,
@@ -96,14 +103,17 @@ export class Renderer {
     private readonly sortPort: MessagePort | null,
     private readonly shareSortBuffers: boolean,
     private readonly onCpuSortReady: () => void,
+    private readonly streamServices?: StreamServices,
+    public arenaReallocationCount = 0,
   ) {
     this.tracker = new GpuResourceTracker(device);
   }
 
   async initialize(diagnostics: string[]): Promise<void> {
     const device = this.device;
-    const [scene, upscale, overlay] = await Promise.all([
+    const [scene, edl, upscale, overlay] = await Promise.all([
       compile(device, 'scene.wgsl', sceneWgsl, diagnostics),
+      compile(device, 'edl.wgsl', edlWgsl, diagnostics),
       compile(device, 'upscale.wgsl', upscaleWgsl, diagnostics),
       compile(device, 'overlay.wgsl', overlayWgsl, diagnostics),
     ]);
@@ -118,10 +128,15 @@ export class Renderer {
       depthStencil: { format: depth.format, depthWriteEnabled: true, depthCompare: depth.compare },
       multisample: { count: depth.sampleCount },
     });
-    const [boxes, points, demo, upscalePass, overlayPass] = await Promise.all([
+    const [boxes, points, demo, edlPass, upscalePass, overlayPass] = await Promise.all([
       scenePipeline('vsBoxes', 'back'),
       scenePipeline('vsPoints'),
       scenePipeline('vsDemo'),
+      device.createRenderPipelineAsync({
+        label: 'Eye-dome lighting', layout: 'auto',
+        vertex: { module: edl, entryPoint: 'vsFullscreen' },
+        fragment: { module: edl, entryPoint: 'fsEdl', targets: [{ format: colorFormat }] },
+      }),
       device.createRenderPipelineAsync({
         label: 'Upscale', layout: 'auto',
         vertex: { module: upscale, entryPoint: 'vsFullscreen' },
@@ -136,6 +151,7 @@ export class Renderer {
     ]);
     this.boxPipeline = boxes;
     this.pointPipeline = points;
+    this.edlPipeline = edlPass;
     this.upscalePipeline = upscalePass;
     this.overlayPipeline = overlayPass;
     this.frameUniform = await this.tracker.createBuffer({
@@ -161,21 +177,48 @@ export class Renderer {
     return this.tracker.bytes;
   }
 
-  isPrepared(width: number, height: number, settings: ViewerSettings, loaded: SplatDataset | null): boolean {
+  isPrepared(width: number, height: number, settings: ViewerSettings, loaded: SplatDataset | null, assets = noSceneAssets): boolean {
     return this.targets?.width === width && this.targets.height === height && !this.needsInstances(settings) &&
-      (!isSplatScene(settings.scene) || this.splats?.isPrepared(settings, loaded) === true);
+      (!usesStreaming(settings, assets) || this.streaming?.budgetMb === settings.vramBudgetMb) &&
+      (!isSplatScene(settings.scene) || (this.splats?.arenaBudgetMb === this.splatArenaBudget(settings) &&
+        this.splats.isPrepared(settings, loaded)));
+  }
+
+  private splatArenaBudget(settings: ViewerSettings): number | null {
+    return settings.scene === 'integrated' ? settings.vramBudgetMb : null;
   }
 
   async prepare(
     width: number, height: number, settings: ViewerSettings, canvas: GpuCanvasSurface,
-    loaded: SplatDataset | null, diagnostics: string[],
+    loaded: SplatDataset | null, diagnostics: string[], assets = noSceneAssets,
   ): Promise<boolean> {
     if (this.needsInstances(settings)) await this.prepareInstances(settings);
+    if (usesStreaming(settings, assets) && this.streaming?.budgetMb !== settings.vramBudgetMb) {
+      if (!this.streamServices) throw new Error('Streaming services were not configured.');
+      const prior = this.streaming;
+      if (prior) {
+        prior.dispose();
+        this.streaming = null;
+        this.arenaReallocationCount++;
+      }
+      const streaming = await StreamingScene.create(this.device, this.tracker, this.frameUniform, colorFormat,
+        settings.vramBudgetMb, this.streamServices);
+      if (this.disposed) {
+        streaming.dispose();
+        throw new Error('Renderer was disposed during streaming initialization.');
+      }
+      this.streaming = streaming;
+    }
     if (isSplatScene(settings.scene)) {
+      const arenaBudget = this.splatArenaBudget(settings);
+      if (this.splats?.arenaBudgetMb !== arenaBudget) {
+        this.splats?.dispose();
+        this.splats = null;
+      }
       if (!this.splats) {
         const splats = await SplatPipeline.create(
           this.device, this.tracker, colorFormat, depth.format, diagnostics,
-          this.sortPort, this.shareSortBuffers, this.onCpuSortReady,
+          this.sortPort, this.shareSortBuffers, this.onCpuSortReady, arenaBudget,
         );
         if (this.disposed) {
           splats.dispose();
@@ -185,22 +228,35 @@ export class Renderer {
       }
       await this.splats.prepare(settings, loaded);
     }
+    return this.ensureTargets(width, height, canvas);
+  }
+
+  private async ensureTargets(width: number, height: number, canvas: GpuCanvasSurface): Promise<boolean> {
     if (this.targets?.width === width && this.targets.height === height) return false;
     const usage = GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING;
     const color = await this.tracker.createTexture({
-      label: 'Internal color', size: [width, height], format: colorFormat, usage: usage | GPUTextureUsage.COPY_SRC, sampleCount: depth.sampleCount,
+      label: 'Internal color A', size: [width, height], format: colorFormat, usage: usage | GPUTextureUsage.COPY_SRC, sampleCount: depth.sampleCount,
     }, 'render-target', width * height * colorSize);
     let depthTexture: GPUTexture | null = null;
+    let colorB: GPUTexture | null = null;
     try {
+      colorB = await this.tracker.createTexture({
+        label: 'Internal color B', size: [width, height], format: colorFormat,
+        usage: usage | GPUTextureUsage.COPY_SRC, sampleCount: depth.sampleCount,
+      }, 'render-target', width * height * colorSize);
       depthTexture = await this.tracker.createTexture({
         label: 'Internal depth', size: [width, height], format: depth.format,
         usage: usage | GPUTextureUsage.COPY_SRC, sampleCount: depth.sampleCount,
       }, 'render-target', width * height * depthSize);
-      const colorView = color.createView();
+      const colorViews = [color.createView(), colorB.createView()] as const;
       const depthView = depthTexture.createView();
       const uniform = { binding: 0, resource: { buffer: this.frameUniform } };
-      const upscale = this.pipelineWithBindings(this.upscalePipeline, [
+      const upscaleFor = (colorView: GPUTextureView) => this.pipelineWithBindings(this.upscalePipeline, [
         uniform, { binding: 1, resource: colorView }, { binding: 2, resource: this.sampler },
+      ]);
+      const upscale = [upscaleFor(colorViews[0]), upscaleFor(colorViews[1])] as const;
+      const edl = this.pipelineWithBindings(this.edlPipeline, [
+        uniform, { binding: 1, resource: colorViews[0] }, { binding: 2, resource: depthView },
       ]);
       const overlay = this.pipelineWithBindings(this.overlayPipeline, [
         uniform, { binding: 1, resource: depthView }, { binding: 2, resource: { buffer: this.chunkTable } },
@@ -208,10 +264,11 @@ export class Renderer {
       if (canvas.width !== width) canvas.width = width;
       if (canvas.height !== height) canvas.height = height;
       this.releaseTargets();
-      this.targets = { width, height, color, depth: depthTexture, colorView, depthView, upscale, overlay };
+      this.targets = { width, height, colors: [color, colorB], depth: depthTexture, colorViews, depthView, edl, upscale, overlay };
       return true;
     } catch (error) {
       this.tracker.destroy(color);
+      if (colorB) this.tracker.destroy(colorB);
       if (depthTexture) this.tracker.destroy(depthTexture);
       throw error;
     }
@@ -219,22 +276,22 @@ export class Renderer {
 
   render(
     camera: Camera64, settings: ViewerSettings, activeScale: number, now: number, state: SchedulerState,
-    simulateInteraction: boolean, forceSort: boolean,
+    simulateInteraction: boolean, forceSort: boolean, assets = noSceneAssets, highlight: number | null = null,
   ): RenderedFrame {
     const targets = this.targets;
     const context = this.context;
     if (!targets || !context) throw new Error('Renderer has no canvas or render targets.');
-    const { width, height, colorView, depthView, upscale, overlay } = targets;
+    const { width, height, colorViews, depthView, edl, upscale, overlay } = targets;
     const internalWidth = Math.max(1, Math.round(width * activeScale));
     const internalHeight = Math.max(1, Math.round(height * activeScale));
-    this.updateFrameData(camera, settings, width, height, internalWidth, internalHeight);
+    this.updateFrameData(camera, settings, width, height, internalWidth, internalHeight, activeScale);
 
     const encoder = this.device.createCommandEncoder({ label: 'Viewer frame' });
-    const frame = new FrameContext(now, state, simulateInteraction, forceSort, this.timestamps);
+    const frame = new FrameContext(now, state, simulateInteraction, forceSort, this.timestamps, colorViews);
     const scene = encoder.beginRenderPass({
       label: 'Scene',
       colorAttachments: [{
-        view: colorView, clearValue: { r: 0.022, g: 0.033, b: 0.055, a: 0 }, loadOp: 'clear', storeOp: 'store',
+        view: frame.currentColorView, clearValue: { r: 0.022, g: 0.033, b: 0.055, a: 0 }, loadOp: 'clear', storeOp: 'store',
       }],
       depthStencilAttachment: {
         view: depthView, depthClearValue: depth.clearValue, depthLoadOp: 'clear', depthStoreOp: 'store',
@@ -248,17 +305,35 @@ export class Renderer {
       scene.setBindGroup(0, draw.group);
       scene.draw(vertices, instances);
     }
+    const streams = usesStreaming(settings, assets)
+      ? this.streaming?.draw(scene, camera, settings, assets, highlight, width, height, now, this.arenaReallocationCount)
+      : undefined;
+    if (!streams) this.streaming?.clear();
     scene.end();
+    const runEdl = settings.edlEnabled && points + (streams?.points ?? 0) > 0;
+    if (runEdl) {
+      frame.currentColorIndex = 1;
+      const pass = encoder.beginRenderPass({
+        label: 'Eye-dome lighting',
+        colorAttachments: [{ view: frame.currentColorView, clearValue: [0, 0, 0, 0], loadOp: 'clear', storeOp: 'store' }],
+        timestampWrites: frame.writes('edl'),
+      });
+      pass.setViewport(0, 0, internalWidth, internalHeight, 0, 1);
+      pass.setPipeline(edl.pipeline);
+      pass.setBindGroup(0, edl.group);
+      pass.draw(3);
+      pass.end();
+    }
     const splat = isSplatScene(settings.scene) ? this.splats : null;
-    const splatOrderUpdated = splat?.encode(encoder, camera, settings, frame, colorView, depthView, internalWidth, internalHeight) ?? false;
+    const splatOrderUpdated = splat?.encode(encoder, camera, settings, frame, depthView, internalWidth, internalHeight) ?? false;
     const swapchain = context.getCurrentTexture().createView();
     const up = encoder.beginRenderPass({
       label: 'Upscale',
       colorAttachments: [{ view: swapchain, clearValue: [0, 0, 0, 1], loadOp: 'clear', storeOp: 'store' }],
       timestampWrites: frame.writes('upscale'),
     });
-    up.setPipeline(upscale.pipeline);
-    up.setBindGroup(0, upscale.group);
+    up.setPipeline(upscale[frame.currentColorIndex].pipeline);
+    up.setBindGroup(0, upscale[frame.currentColorIndex].group);
     up.draw(3);
     up.end();
 
@@ -280,7 +355,12 @@ export class Renderer {
       : this.measureSubmitLatency();
     return {
       resolution: { canvasWidth: width, canvasHeight: height, internalWidth, internalHeight, activeScale },
-      counts: { drawCalls: 2 + Number(draw !== null) + Number((frame.passMask & passBit('splatRaster')) !== 0), vertices: vertices * instances + 13, instances, points },
+      counts: {
+        drawCalls: 2 + Number(runEdl) + Number(draw !== null) + (streams?.drawCalls ?? 0) + Number((frame.passMask & passBit('splatRaster')) !== 0),
+        vertices: vertices * instances + (streams?.vertices ?? 0) + 13 + Number(runEdl) * 3,
+        instances, points: points + (streams?.points ?? 0),
+      },
+      budget: streams?.budget ?? null,
       passMask: frame.passMask,
       splatScene: splat !== null,
       splatOrderUpdated,
@@ -311,6 +391,7 @@ export class Renderer {
     this.targets = null;
     this.timestamps?.dispose();
     this.splats?.dispose();
+    this.streaming?.dispose();
     this.tracker.dispose();
   }
 
@@ -322,7 +403,10 @@ export class Renderer {
       case 'points': return { draw: this.points!, vertices: settings.pointCount * 6, instances: 1, points: settings.pointCount };
       case 'jitter': return { draw: this.demo, vertices: 6, instances: JitterGridQuadCount, points: 0 };
       case 'zfight': return { draw: this.demo, vertices: 6, instances: 2, points: 0 };
-      case 'splats': return { draw: null, vertices: 0, instances: 0, points: 0 };
+      case 'splats':
+      case 'point_octree':
+      case 'city_hlod':
+      case 'integrated': return { draw: null, vertices: 0, instances: 0, points: 0 };
       case 'splats_occluded': return { draw: this.occluders!, vertices: 36, instances: OcclusionBoxes.length / 4, points: 0 };
     }
   }
@@ -370,7 +454,7 @@ export class Renderer {
 
   private releaseTargets(): void {
     if (this.targets) {
-      this.tracker.destroy(this.targets.color);
+      for (const color of this.targets.colors) this.tracker.destroy(color);
       this.tracker.destroy(this.targets.depth);
     }
   }
@@ -390,6 +474,7 @@ export class Renderer {
 
   private updateFrameData(
     camera: Camera64, settings: ViewerSettings, width: number, height: number, internalWidth: number, internalHeight: number,
+    activeScale: number,
   ): void {
     const floats = this.frameFloats;
     floats.set(createReversedZPerspective(camera.fovYRad, width / height, camera.near));
@@ -402,6 +487,9 @@ export class Renderer {
     floats[39] = internalHeight;
     this.frameFlags[40] = SceneIds[settings.scene];
     this.frameFlags[41] = settings.useRtc ? 1 : 0;
+    floats[44] = settings.edlStrength;
+    floats[45] = settings.edlRadiusPx;
+    floats[46] = activeScale;
     writeSceneChunks(settings, camera, this.tableData);
     this.device.queue.writeBuffer(this.frameUniform, 0, this.frameData);
     this.device.queue.writeBuffer(this.chunkTable, 0, this.tableData);

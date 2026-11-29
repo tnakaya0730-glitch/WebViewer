@@ -7,6 +7,7 @@ import { emptyCapabilities, errorMessage, type DeviceOptions } from '../gpu/devi
 import { RenderEngine } from './renderEngine';
 import type { HostEvents, RenderHost } from './renderHost';
 import type { HostToWorker, WorkerToHost } from './workerProtocol';
+import type { LazChunkDecoder } from '../pointcloud/copcLoader';
 
 export interface ViewerInitOptions {
   canvas: HTMLCanvasElement;
@@ -22,6 +23,14 @@ export interface ViewerInitOptions {
   initialPointCount?: number;
   initialBoxCount?: number;
   initialScale?: number;
+  initialEdlEnabled?: boolean;
+  initialEdlStrength?: number;
+  initialEdlRadiusPx?: number;
+  initialVramBudgetMb?: number;
+  initialPointBudget?: number;
+  initialPointSsePx?: number;
+  initialTileSsePx?: number;
+  lazDecoder?: LazChunkDecoder;
   continuous?: boolean;
 }
 
@@ -57,6 +66,13 @@ export async function createViewer(options: ViewerInitOptions): Promise<ViewerCo
         pointCount: options.initialPointCount,
         boxCount: options.initialBoxCount,
         interactingScale: options.initialScale,
+        edlEnabled: options.initialEdlEnabled,
+        edlStrength: options.initialEdlStrength,
+        edlRadiusPx: options.initialEdlRadiusPx,
+        vramBudgetMb: options.initialVramBudgetMb,
+        pointBudget: options.initialPointBudget,
+        pointSsePx: options.initialPointSsePx,
+        tileSsePx: options.initialTileSsePx,
         continuous: options.continuous,
       }),
       latest: null,
@@ -162,18 +178,20 @@ async function startHost(options: ViewerInitOptions, settings: ViewerSettings, e
     limitsMode: options.limitsMode ?? 'adapter',
     powerPreference: options.powerPreference ?? 'low',
   };
-  if (requested === 'worker' && typeof Worker !== 'undefined' && typeof OffscreenCanvas !== 'undefined'
+  if (requested === 'worker' && !options.lazDecoder && typeof Worker !== 'undefined' && typeof OffscreenCanvas !== 'undefined'
     && typeof options.canvas.transferControlToOffscreen === 'function') {
     const host = await startWorker(options.canvas, { ...deviceOptions, hostModeActual: 'worker' }, settings, events);
     if (host) return host;
   }
   const sort = createSortWorker();
-  const host = new RenderEngine(deviceOptions, settings, events, sort?.port ?? null);
+  const decode = createDecodeWorkers();
+  const host = new RenderEngine(deviceOptions, settings, events, sort?.port ?? null, decode.ports, document.baseURI, options.lazDecoder);
   try {
     host.attach(options.canvas);
     await host.initialize();
   } catch (error) {
     sort?.dispose();
+    decode.dispose();
     throw error;
   }
   return {
@@ -182,6 +200,7 @@ async function startHost(options: ViewerInitOptions, settings: ViewerSettings, e
     dispose() {
       host.dispose();
       sort?.dispose();
+      decode.dispose();
     },
   };
 }
@@ -236,6 +255,28 @@ function createSortWorker() {
   }
 }
 
+function createDecodeWorkers() {
+  const ports: MessagePort[] = [];
+  const workers: Worker[] = [];
+  const dispose = () => {
+    for (const port of ports) port.close();
+    for (const worker of workers) worker.terminate();
+  };
+  try {
+    for (let i = 0; i < 2; i++) {
+      const worker = new Worker(new URL('../workers/decode.worker.ts', import.meta.url), { type: 'module' });
+      workers.push(worker);
+      const { port1, port2 } = new MessageChannel();
+      ports.push(port1);
+      worker.postMessage(port2, [port2]);
+    }
+    return { ports, dispose };
+  } catch {
+    dispose();
+    return { ports: [], dispose() {} };
+  }
+}
+
 async function startWorker(
   canvas: HTMLCanvasElement, options: DeviceOptions, settings: ViewerSettings, events: HostEvents,
 ): Promise<RenderHost | null> {
@@ -243,18 +284,24 @@ async function startWorker(
   let worker: Worker | null = null;
   let report: CapabilityReport | null = null;
   let sort: ReturnType<typeof createSortWorker> = null;
+  let decode: ReturnType<typeof createDecodeWorkers> | undefined;
   try {
     const thread = new Worker(new URL('./render.worker.ts', import.meta.url), { type: 'module' });
     worker = thread;
     sort = createSortWorker();
+    decode = createDecodeWorkers();
+    const decodePorts = decode.ports;
     const sortPort = sort?.port ?? null;
     const send = (message: HostToWorker, transfer?: Transferable[]) => thread.postMessage(message, transfer ?? []);
-    const ready = await waitForWorker(thread, 'ready', () => send({ type: 'boot', options, settings, sortPort }, sortPort ? [sortPort] : []));
+    const ready = await waitForWorker(thread, 'ready', () =>
+      send({ type: 'boot', options, settings, sortPort, decodePorts, assetBaseUrl: document.baseURI },
+        sortPort ? [sortPort, ...decodePorts] : decodePorts));
     let capabilities = ready.capabilities;
     report = capabilities;
     if (!capabilities.supported) {
       thread.terminate();
       sort?.dispose();
+      decode.dispose();
       return null;
     }
     let attached = false;
@@ -264,6 +311,7 @@ async function startWorker(
       capabilities = { ...capabilities, supported: false, reason };
       thread.terminate();
       sort?.dispose();
+      decode?.dispose();
       events.fatal(reason);
     };
     thread.addEventListener('message', ({ data }: MessageEvent<WorkerToHost>) => {
@@ -297,6 +345,7 @@ async function startWorker(
       dispose() {
         disposed = true;
         sort?.dispose();
+        decode?.dispose();
         if (!capabilities.supported) return;
         const terminate = () => {
           clearTimeout(timeout);
@@ -312,6 +361,7 @@ async function startWorker(
   } catch (error) {
     worker?.terminate();
     sort?.dispose();
+    decode?.dispose();
     if (!transferred) return null;
     const capabilities = { ...(report ?? emptyCapabilities(options)), supported: false, reason: errorMessage(error) };
     return { capabilities, dispatch() {}, dispose() {} };

@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { createServer } from 'vite';
 
 const coreRoot = fileURLToPath(new URL('../../', import.meta.url));
-const modes = process.env.CORE_SMOKE_MODES?.split(',') ?? ['worker', 'main', 'fallback', 'phase0b'];
+const modes = process.env.CORE_SMOKE_MODES?.split(',') ?? ['worker', 'main', 'fallback', 'phase0b', 'phase0c'];
 
 async function chromePath() {
   const { CHROME_PATH, LOCALAPPDATA, PATH, ProgramFiles } = process.env;
@@ -76,7 +76,7 @@ async function connect(url) {
       const id = ++nextId;
       let timer;
       return new Promise((resolve, reject) => {
-        timer = setTimeout(() => reject(new Error(method + ' timed out.')), 120_000);
+        timer = setTimeout(() => reject(new Error(method + ' timed out.')), 180_000);
         pending.set(id, { resolve, reject });
         socket.send(JSON.stringify({ id, method, params }));
       }).finally(() => {
@@ -435,6 +435,7 @@ async function runPhase0b() {
     }
     const gpu = await bench('gpu', '1-gpu');
     const cpu = await bench('cpu', '2-cpu');
+    expect(gpu.passExecutedCounts.edl === 0 && cpu.passExecutedCounts.edl === 0, 'EDL ran without point draws.');
     expect(gpu.splat.runOrderLabel === '1-gpu' && cpu.splat.runOrderLabel === '2-cpu', 'Benchmark order missing.');
     expect(gpu.passExecutedCounts.splatOrder === gpu.passExecutedCounts.splatSort &&
       gpu.passExecutedCounts.splatSort > 0 && gpu.passExecutedCounts.splatSort < gpu.totalFrames &&
@@ -554,7 +555,7 @@ async function main() {
     assert.ok(target, 'Chrome DevTools did not expose a page.');
     cdp = await connect(target.webSocketDebuggerUrl);
     for (const mode of modes) {
-      const url = 'http://127.0.0.1:' + vitePort + '/__core_smoke__?mode=' + mode + (mode === 'phase0b' ? '&limits=default' : '');
+      const url = 'http://127.0.0.1:' + vitePort + '/__core_smoke__?mode=' + mode + (mode.startsWith('phase0') ? '&limits=default' : '');
       const response = await fetch(url);
       assert.ok(response.ok, `Smoke test server returned HTTP ${response.status} for ${url}`);
       const navigation = await cdp.send('Page.navigate', { url });
@@ -567,7 +568,9 @@ async function main() {
         return evaluation.result.value === true;
       }, mode + ' page');
       const evaluation = await cdp.send('Runtime.evaluate', {
-        expression: '(' + (mode === 'phase0b' ? runPhase0b : runInBrowser).toString() + ')(' + JSON.stringify(mode) + ')',
+        expression: mode === 'phase0c' ? "import('/test/browser/phase0c.mjs').then((module) => module.runPhase0c(" +
+          JSON.stringify(Math.max(10, Number(process.env.CORE_SMOKE_ORBIT_SECONDS) || 13)) + '))'
+          : '(' + (mode === 'phase0b' ? runPhase0b : runInBrowser).toString() + ')(' + JSON.stringify(mode) + ')',
         awaitPromise: true, returnByValue: true,
       });
       if (evaluation.exceptionDetails) {

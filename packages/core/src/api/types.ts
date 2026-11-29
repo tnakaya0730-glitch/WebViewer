@@ -3,12 +3,13 @@ export type LimitsMode = 'adapter' | 'default';
 export type PowerPreferenceMode = 'low' | 'high';
 export type QualityPreset = 'performance' | 'balanced' | 'quality';
 export type SchedulerState = 'idle' | 'interacting' | 'settling' | 'continuous';
-export type SceneMode = 'boxes' | 'points' | 'jitter' | 'zfight' | 'splats' | 'splats_occluded';
+export type SceneMode = 'boxes' | 'points' | 'jitter' | 'zfight' | 'splats' | 'splats_occluded'
+  | 'point_octree' | 'city_hlod' | 'integrated';
 
 export type SplatSortBackend = 'gpu' | 'cpu';
 export type SplatSortKeyBits = 16 | 24 | 32;
 export type SplatShDegree = 0 | 3;
-export type AssetLoadErrorCode = 'too_large' | 'unsupported_format' | 'bad_header' | 'truncated';
+export type AssetLoadErrorCode = 'too_large' | 'unsupported_format' | 'bad_header' | 'truncated' | 'network';
 
 export interface AssetLoadEvent {
   ok: boolean;
@@ -40,6 +41,13 @@ export interface ViewerSettings {
   boxCount: number;
   useRtc: boolean;
   jitterOffsetMeters: 100_000 | 10_000_000;
+  edlEnabled: boolean;
+  edlStrength: number;
+  edlRadiusPx: number;
+  vramBudgetMb: number;
+  pointBudget: number;
+  pointSsePx: number;
+  tileSsePx: number;
 }
 
 export interface CapabilityReport {
@@ -61,7 +69,7 @@ export interface CapabilityReport {
 }
 
 export interface PassTimingMs {
-  name: 'scene' | 'splatOrder' | 'splatSort' | 'splatProject' | 'splatRaster' | 'upscale' | 'overlay';
+  name: 'scene' | 'edl' | 'splatOrder' | 'splatSort' | 'splatProject' | 'splatRaster' | 'upscale' | 'overlay';
   gpuMs: number | null;
 }
 
@@ -85,7 +93,30 @@ export interface SplatTelemetry {
   loadedAssetName: string | null;
 }
 
+export interface BudgetTelemetry {
+  physicalBytes: number;
+  vramBudgetBytes: number;
+  pointOccupancyRatio: number;
+  meshOccupancyRatio: number;
+  residentPointNodes: number;
+  renderedPoints: number;
+  pointDatasetTotal: number;
+  residentMeshTiles: number;
+  renderedMeshParts: number;
+  meshDrawCalls: number;
+  loadQueueLength: number;
+  lruEvictionsTotal: number;
+  lruEvictionsPerSec: number;
+  uploadBytesThisFrame: number;
+  bundleRecordCount: number;
+  bundleReuseRatio: number;
+  chunkTableUsed: number;
+  chunkTableCapacity: number;
+  arenaReallocationCount: number;
+}
+
 export interface FrameTelemetry {
+  budget: BudgetTelemetry | null;
   splat: SplatTelemetry | null;
   timestamp: number;
   schedulerState: SchedulerState;
@@ -141,6 +172,11 @@ export interface BenchmarkConfig {
   splatSortThrottleHz?: 0 | 30;
   simulateInteraction?: boolean;
   runOrderLabel?: string;
+  edlEnabled?: boolean;
+  vramBudgetMb?: number;
+  pointBudget?: number;
+  pointSsePx?: number;
+  tileSsePx?: number;
 }
 
 export interface BenchmarkResult {
@@ -165,6 +201,18 @@ export interface BenchmarkResult {
     over33msCount: number;
   };
   passExecutedCounts?: Record<string, number>;
+  budget?: {
+    pointOccupancyP50: number;
+    pointOccupancyMax: number;
+    meshOccupancyP50: number;
+    meshOccupancyMax: number;
+    renderedPointsMax: number;
+    meshDrawCallsMax: number;
+    lruEvictionsTotal: number;
+    bundleRecordCount: number;
+    bundleReuseRatio: number;
+    arenaReallocationCount: number;
+  };
   splat?: {
     sortBackend: SplatSortBackend;
     keyBits: SplatSortKeyBits;
@@ -208,7 +256,12 @@ export type ViewerCommand =
   | { type: 'startBenchmark'; config: BenchmarkConfig }
   | { type: 'cancelBenchmark' }
   | { type: 'loadSplatFile'; name: string; file: Blob }
-  | { type: 'clearLoadedSplat' };
+  | { type: 'clearLoadedSplat' }
+  | { type: 'loadGlbFile'; name: string; file: Blob }
+  | { type: 'loadCopcUrl'; url: string }
+  | { type: 'loadTilesetUrl'; url: string }
+  | { type: 'clearLoadedSceneAssets' }
+  | { type: 'setFeatureHighlight'; featureId: number | null };
 
 export interface ViewerController {
   readonly capabilities: CapabilityReport;

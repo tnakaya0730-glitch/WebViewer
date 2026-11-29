@@ -31,7 +31,7 @@ interface State {
   order: RadixWork;
   prepass: Record<typeof prepassEntries[number], GPUBindGroup>;
   project: Map<GPUBuffer, GPUBindGroup>;
-  raster: GPUBindGroup;
+  raster: readonly [GPUBindGroup, GPUBindGroup];
   chunkTable: GPUBuffer;
   cpuRefs: GPUBuffer;
   dispose(): void;
@@ -46,6 +46,7 @@ export class SplatPipeline {
   private readonly a: ArenaPageAllocator;
   private readonly b: ArenaPageAllocator;
   private readonly c: ArenaPageAllocator;
+  private readonly fixedCount: number | null;
   private pageSlots: number[] = [];
   private spareSlots: number[] = [];
   private retire: Promise<void> | null = null;
@@ -103,17 +104,20 @@ export class SplatPipeline {
     private readonly port: MessagePort | null,
     private readonly useShared: boolean,
     private readonly wake: () => void,
+    readonly arenaBudgetMb: number | null,
   ) {
-    this.a = new ArenaPageAllocator(device, tracker, 'Splat Stream A', layout.streamABytes);
-    this.b = new ArenaPageAllocator(device, tracker, 'Splat Stream B', layout.streamBBytes);
-    this.c = new ArenaPageAllocator(device, tracker, 'Splat Stream C', layout.streamCSh3StrideBytes);
+    this.fixedCount = arenaBudgetMb === null ? null : Math.floor(1_000_000 + Math.max(0, arenaBudgetMb - 512) / 512 * 1_500_000);
+    const options = { fixed: this.fixedCount !== null };
+    this.a = new ArenaPageAllocator(device, tracker, 'Splat Stream A', layout.streamABytes, options);
+    this.b = new ArenaPageAllocator(device, tracker, 'Splat Stream B', layout.streamBBytes, options);
+    this.c = new ArenaPageAllocator(device, tracker, 'Splat Stream C', layout.streamCSh3StrideBytes, options);
     port?.addEventListener('message', this.acceptSort);
     port?.start();
   }
 
   static async create(
     device: GPUDevice, tracker: GpuResourceTracker, color: GPUTextureFormat, depth: GPUTextureFormat,
-    diagnostics: string[], port: MessagePort | null, useShared: boolean, wake: () => void,
+    diagnostics: string[], port: MessagePort | null, useShared: boolean, wake: () => void, arenaBudgetMb: number | null,
   ): Promise<SplatPipeline> {
     const [radix, cullPipelines, scans, projection, rasterModule] = await Promise.all([
       GpuRadixSort.create(device, tracker, diagnostics),
@@ -146,25 +150,37 @@ export class SplatPipeline {
       }))),
     ]);
     return new SplatPipeline(device, tracker, radix, { ...cullPipelines, ...scans }, projection, rasterPipeline,
-      control, dispatchArgs, frameUniform, splatUniform, pageUniform, activePageUniform, readbacks, port, useShared, wake);
+      control, dispatchArgs, frameUniform, splatUniform, pageUniform, activePageUniform, readbacks, port, useShared, wake, arenaBudgetMb);
   }
 
   isPrepared(settings: ViewerSettings, loaded: SplatDataset | null): boolean {
     const state = this.state;
-    const count = loaded?.count ?? settings.splatCount;
+    const count = this.count(settings, loaded);
     const degree = this.degree(settings, loaded);
     return state !== null && this.source === loaded && state.data.count === count && state.degree === degree;
   }
 
+  private count(settings: ViewerSettings, loaded: SplatDataset | null): number {
+    const requested = loaded?.count ?? settings.splatCount;
+    return this.fixedCount === null ? requested : Math.min(requested, settings.splatCount, this.fixedCount);
+  }
+
   private degree(settings: ViewerSettings, loaded: SplatDataset | null): SplatShDegree {
     const requested = loaded && !loaded.c ? 0 : settings.splatShDegree;
-    return actualShDegree(requested, Math.ceil((loaded?.count ?? settings.splatCount) / PAGE_ELEMENTS), this.device.limits);
+    return actualShDegree(requested, Math.ceil((this.fixedCount ?? this.count(settings, loaded)) / PAGE_ELEMENTS), this.device.limits);
   }
 
   async prepare(settings: ViewerSettings, loaded: SplatDataset | null): Promise<void> {
     if (this.isPrepared(settings, loaded)) return;
     const degree = this.degree(settings, loaded);
-    const data = loaded ?? createSyntheticSplats(settings.splatCount, degree);
+    const count = this.count(settings, loaded);
+    const data = loaded
+      ? count === loaded.count ? loaded : {
+        ...loaded, count, a: loaded.a.subarray(0, count * 4), b: loaded.b.subarray(0, count * 4),
+        c: loaded.c?.subarray(0, count * layout.streamCSh3StrideBytes) ?? null,
+        pageChunks: loaded.pageChunks.slice(0, Math.ceil(count / PAGE_ELEMENTS)),
+      }
+      : createSyntheticSplats(count, degree);
     const pageCount = data.pageChunks.length;
     const totalSlots = pageCount * PAGE_ELEMENTS;
     if (totalSlots > MAX_SCAN_ELEMENTS) throw new RangeError('Splat dataset exceeds the 4,194,304 element scan limit.');
@@ -172,7 +188,10 @@ export class SplatPipeline {
     const need = pageCount - available.length;
     if (need > this.a.reusablePages && this.retire) await this.retire;
     if (need > 0) {
-      await this.a.reserve(this.a.pageCapacity + Math.max(0, need - this.a.reusablePages));
+      const capacity = this.fixedCount === null
+        ? this.a.pageCapacity + Math.max(0, need - this.a.reusablePages)
+        : Math.ceil(this.fixedCount / PAGE_ELEMENTS);
+      await this.a.reserve(capacity);
       await this.b.reserve(this.a.pageCapacity);
     }
     // Hold spare pages when preparation is superseded before a new order is submitted.
@@ -195,7 +214,7 @@ export class SplatPipeline {
     };
     try {
 
-      if (degree === 3) await this.c.reserve(highestSlot + 1);
+      if (degree === 3) await this.c.reserve(this.fixedCount === null ? highestSlot + 1 : this.a.pageCapacity);
       const usage = GPUBufferUsage;
       const s = usage.STORAGE;
       const make = async (label: string, bytes: number, flags = s) => {
@@ -243,9 +262,10 @@ export class SplatPipeline {
         if (degree === 3) bindings[10] = this.c.buffer;
         project.set(refs, group(pipeline, bindings));
       }
-      const raster = group(this.rasterPipeline, { 0: this.frameUniform, 4: projected });
+      const rasterBindings = { 0: this.frameUniform, 4: projected };
+      const raster = [group(this.rasterPipeline, rasterBindings), group(this.rasterPipeline, rasterBindings)] as const;
       this.uploadData(data, degree, slots);
-      if (degree === 0) this.c.dispose();
+      if (degree === 0 && this.fixedCount === null) this.c.dispose();
       this.pageSlots = slots;
       this.spareSlots = available.slice(pageCount);
       this.state = { data, degree, order, prepass, project, raster, chunkTable, cpuRefs, dispose };
@@ -394,7 +414,7 @@ export class SplatPipeline {
 
   encode(
     encoder: GPUCommandEncoder, camera: Camera64, settings: ViewerSettings, context: FrameContext,
-    color: GPUTextureView, depth: GPUTextureView, width: number, height: number,
+    depth: GPUTextureView, width: number, height: number,
   ): boolean {
     const state = this.state!;
     this.frame++;
@@ -412,7 +432,8 @@ export class SplatPipeline {
       this.uploadMs = null;
     }
     const view = this.writeView(state, camera, settings, width, height);
-    const interacting = context.state === 'interacting' || context.simulateInteraction;
+    const interacting = context.state === 'interacting' || context.simulateInteraction ||
+      (settings.scene === 'integrated' && context.state === 'continuous');
     const interval = interacting && settings.splatSortThrottleHz ? 1000 / settings.splatSortThrottleHz : 0;
     const force = context.forceSort || context.state === 'settling';
     const due = force || context.now - this.lastSortAt >= interval;
@@ -461,13 +482,13 @@ export class SplatPipeline {
       projection.end();
       const draw = encoder.beginRenderPass({
         label: 'Splat raster',
-        colorAttachments: [{ view: color, loadOp: 'load', storeOp: 'store' }],
+        colorAttachments: [{ view: context.currentColorView, loadOp: 'load', storeOp: 'store' }],
         depthStencilAttachment: { view: depth, depthReadOnly: true },
         timestampWrites: context.writes('splatRaster'),
       });
       draw.setViewport(0, 0, width, height, 0, 1);
       draw.setPipeline(this.rasterPipeline);
-      draw.setBindGroup(0, state.raster);
+      draw.setBindGroup(0, state.raster[context.currentColorIndex]);
       draw.drawIndirect(this.control, DRAW_OFFSET);
       draw.end();
     }
@@ -537,5 +558,7 @@ export class SplatPipeline {
     this.a.dispose();
     this.b.dispose();
     this.c.dispose();
+    for (const buffer of [this.control, this.dispatchArgs, this.frameUniform, this.splatUniform, this.pageUniform, this.activePageUniform,
+      ...this.readbacks.map(({ buffer }) => buffer)]) this.tracker.destroy(buffer);
   }
 }

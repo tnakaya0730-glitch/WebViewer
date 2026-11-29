@@ -1,5 +1,5 @@
-import { useEffect, useState } from 'react';
-import type { AssetLoadEvent, BenchmarkConfig, SceneMode, ViewerController, ViewerSettings } from '@webviewer/core';
+import { useEffect, useState, type FocusEvent, type KeyboardEvent, type PointerEvent } from 'react';
+import type { AssetLoadEvent, BenchmarkConfig, SceneMode, ViewerCommand, ViewerController, ViewerSettings } from '@webviewer/core';
 import type { UrlOptions } from '../urlParams';
 import type { WebBenchmarkResult } from '../hooks/useBenchmarkProbe';
 
@@ -15,16 +15,24 @@ interface ControlPanelProps {
   onClearAsset?: () => void;
 }
 type SettingsPatch = Partial<ViewerSettings>;
-const scenes: SceneMode[] = ['points', 'boxes', 'jitter', 'zfight', 'splats', 'splats_occluded'];
+const scenes: SceneMode[] = ['points', 'boxes', 'jitter', 'zfight', 'splats', 'splats_occluded', 'point_octree', 'city_hlod', 'integrated'];
 const scales = [0.5, 0.67, 0.75, 1];
 
 export function ControlPanel({ viewer, options, benchmarkResult, running, onStartBenchmark, onCancelBenchmark, assetEvent, loadedAssetName, onClearAsset }: ControlPanelProps) {
   const [open, setOpen] = useState(true);
   const [settings, setSettings] = useState(() => viewer.getSettings());
+  const currentScene = settings.scene;
   const [simulateInteraction, setSimulateInteraction] = useState(options.simulateInteraction);
   const [splatCountDraft, setSplatCountDraft] = useState(settings.splatCount);
+  const [vramDraft, setVramDraft] = useState(settings.vramBudgetMb);
+  const [pointBudgetDraft, setPointBudgetDraft] = useState(settings.pointBudget);
+  const [featureId, setFeatureId] = useState('');
+  const [copcUrl, setCopcUrl] = useState('');
+  const [tilesetUrl, setTilesetUrl] = useState('');
   useEffect(() => setSettings(viewer.getSettings()), [viewer, assetEvent]);
   useEffect(() => setSplatCountDraft(settings.splatCount), [settings.splatCount]);
+  useEffect(() => setVramDraft(settings.vramBudgetMb), [settings]);
+  useEffect(() => setPointBudgetDraft(settings.pointBudget), [settings]);
 
   function update(patch: SettingsPatch) {
     viewer.dispatch({ type: 'setSettings', patch });
@@ -38,6 +46,11 @@ export function ControlPanel({ viewer, options, benchmarkResult, running, onStar
       splatCount: current.splatCount, splatSortBackend: current.splatSortBackend,
       splatSortKeyBits: current.splatSortKeyBits, splatShDegree: current.splatShDegree,
       splatSortThrottleHz: current.splatSortThrottleHz, simulateInteraction,
+      edlEnabled: current.edlEnabled,
+      vramBudgetMb: current.vramBudgetMb,
+      pointBudget: current.pointBudget,
+      pointSsePx: current.pointSsePx,
+      tileSsePx: current.tileSsePx,
       runOrderLabel: options.runOrder,
     });
   }
@@ -60,12 +73,17 @@ export function ControlPanel({ viewer, options, benchmarkResult, running, onStar
     const link = document.createElement('a'); link.href = url; link.download = 'webviewer-benchmark.json'; link.click();
     window.setTimeout(() => URL.revokeObjectURL(url), 1_000);
   }
+  function dispatchCommand(command: ViewerCommand) {
+    viewer.dispatch(command);
+    setSettings(viewer.getSettings());
+  }
+  const benchmarkBudget = benchmarkResult?.budget;
 
   return <aside className={`control-panel ${open ? '' : 'collapsed'}`}>
     <button className="panel-toggle" onClick={() => setOpen((value) => !value)} aria-expanded={open}>{open ? 'Hide controls' : 'Controls'} <span>{open ? '-' : '+'}</span></button>
     {open && <div className="panel-content">
       <div className="panel-heading"><span className="eyebrow">WEBGPU LAB</span><h2>Viewer controls</h2></div>
-      <label>Scene<select value={settings.scene} onChange={(event) => update({ scene: event.target.value as SceneMode })}>{scenes.map((scene) => <option key={scene} value={scene}>{scene === 'points' ? 'Point cloud' : scene === 'boxes' ? 'Instanced boxes' : scene === 'jitter' ? '1e7 m jitter test' : scene === 'zfight' ? '5 km / 1 cm Z-fight' : scene === 'splats' ? '3DGS splats' : '3DGS + opaque depth'}</option>)}</select></label>
+      <label>Scene<select value={currentScene} onChange={(event) => { const scene = scenes.find((candidate) => candidate === event.target.value); if (scene) update({ scene }); }}>{scenes.map((scene) => <option key={scene} value={scene}>{scene === 'points' ? 'Point cloud' : scene === 'boxes' ? 'Instanced boxes' : scene === 'jitter' ? '1e7 m jitter test' : scene === 'zfight' ? '5 km / 1 cm Z-fight' : scene === 'splats' ? '3DGS splats' : scene === 'splats_occluded' ? '3DGS + opaque depth' : scene === 'point_octree' ? 'Point Octree (100M)' : scene === 'city_hlod' ? 'City HLOD (50k parts)' : 'Integrated (All 3)'}</option>)}</select></label>
       <section className={`splat-controls ${settings.scene === 'splats' || settings.scene === 'splats_occluded' ? 'active' : ''}`} aria-label="3DGS controls">
         <h3>3DGS</h3>
         <Slider label="Splat count" value={splatCountDraft} min={100_000} max={2_500_000} step={50_000} disabled={Boolean(loadedAssetName)} format={(value) => value.toLocaleString()} onChange={setSplatCountDraft} onCommit={commitSplatCount}/>
@@ -77,6 +95,24 @@ export function ControlPanel({ viewer, options, benchmarkResult, running, onStar
         <label className="file-picker">Load .ply / .spz<input type="file" accept=".ply,.spz" onChange={(event) => { const file = event.target.files?.[0]; if (file) { update({ scene: 'splats' }); viewer.dispatch({ type: 'loadSplatFile', name: file.name, file }); setSettings(viewer.getSettings()); } event.currentTarget.value = ''; }}/></label>
         {loadedAssetName && <div className="asset-loaded"><span>{loadedAssetName}</span><button onClick={() => { viewer.dispatch({ type: 'clearLoadedSplat' }); setSettings(viewer.getSettings()); onClearAsset?.(); }}>Clear asset</button></div>}
       </section>
+      {['point_octree', 'city_hlod', 'integrated'].includes(currentScene) && <section className="streaming-controls active" aria-label="Streaming and EDL">
+        <h3>Streaming &amp; EDL</h3>
+        <Toggle label="EDL enabled" checked={settings.edlEnabled} onChange={(value) => update({ edlEnabled: value })}/>
+        <Slider label="EDL strength" value={settings.edlStrength} min={0} max={3} step={0.1} format={(value) => value.toFixed(1)} onChange={(value) => update({ edlStrength: value })}/>
+        <Slider label="EDL radius px" value={settings.edlRadiusPx} min={0.5} max={4} step={0.1} format={(value) => value.toFixed(1)} onChange={(value) => update({ edlRadiusPx: value })}/>
+        <Slider label="VRAM budget (MB)" value={vramDraft} min={256} max={1024} step={16} format={(value) => `${value} MB`} onChange={setVramDraft} onCommit={(value) => update({ vramBudgetMb: value ?? vramDraft })}/>
+        <Slider label="Point budget" value={pointBudgetDraft} min={500_000} max={3_000_000} step={50_000} format={(value) => value.toLocaleString()} onChange={setPointBudgetDraft} onCommit={(value) => update({ pointBudget: value ?? pointBudgetDraft })}/>
+        <Slider label="Point SSE (px)" value={settings.pointSsePx} min={0.5} max={8} step={0.1} format={(value) => value.toFixed(1)} onChange={(value) => update({ pointSsePx: value })}/>
+        <Slider label="Tile SSE (px)" value={settings.tileSsePx} min={4} max={64} step={1} format={(value) => value.toFixed(0)} onChange={(value) => update({ tileSsePx: value })}/>
+        <label>Feature highlight ID<input type="number" min="0" value={featureId} onChange={(event) => setFeatureId(event.target.value)} /></label>
+        <div className="button-row"><button onClick={() => { const value = Number(featureId); if (Number.isSafeInteger(value) && value >= 0) dispatchCommand({ type: 'setFeatureHighlight', featureId: value }); }}>Apply highlight</button><button onClick={() => { setFeatureId(''); dispatchCommand({ type: 'setFeatureHighlight', featureId: null }); }}>Clear highlight</button></div>
+        <label className="file-picker">Load .glb<input type="file" accept=".glb" onChange={(event) => { const file = event.target.files?.[0]; if (file) dispatchCommand({ type: 'loadGlbFile', name: file.name, file }); event.currentTarget.value = ''; }}/></label>
+        <label>COPC URL<input type="url" value={copcUrl} onChange={(event) => setCopcUrl(event.target.value)} placeholder="https://.../cloud.copc.laz"/></label>
+        <div className="button-row"><button onClick={() => dispatchCommand({ type: 'loadCopcUrl', url: copcUrl })} disabled={!copcUrl.trim()}>Load COPC</button></div>
+        <label>3D Tiles tileset.json URL<input type="url" value={tilesetUrl} onChange={(event) => setTilesetUrl(event.target.value)} placeholder="https://.../tileset.json"/></label>
+        <div className="button-row"><button onClick={() => dispatchCommand({ type: 'loadTilesetUrl', url: tilesetUrl })} disabled={!tilesetUrl.trim()}>Load tileset</button></div>
+        <div className="button-row"><button onClick={() => { dispatchCommand({ type: 'clearLoadedSceneAssets' }); onClearAsset?.(); }}>Clear loaded assets</button></div>
+      </section>}
       <Slider label="Points" value={settings.pointCount} min={100_000} max={5_000_000} step={100_000} format={(value) => `${(value / 1_000_000).toFixed(1)} M`} onChange={(value) => update({ pointCount: value })}/>
       <Slider label="Boxes" value={settings.boxCount} min={10_000} max={50_000} step={1_000} format={(value) => value.toLocaleString()} onChange={(value) => update({ boxCount: value })}/>
       <Slider label="Point size" value={settings.pointSizePx} min={1} max={8} step={1} format={(value) => `${value} px`} onChange={(value) => update({ pointSizePx: value })}/>
@@ -91,13 +127,14 @@ export function ControlPanel({ viewer, options, benchmarkResult, running, onStar
       <div className="benchmark-block"><div className="benchmark-title"><h3>Orbit benchmark</h3><span>{options.warmup}s warmup | {options.duration}s</span></div><div className="button-row"><button className="primary" onClick={runBenchmark} disabled={running}>Run</button><button onClick={onCancelBenchmark} disabled={!running}>Cancel</button></div>
         <Toggle label="Simulate interaction (throttle test)" checked={simulateInteraction} onChange={setSimulateInteraction}/>
         {running && <p className="submetric">Benchmark running...</p>}
-        {benchmarkResult && <><p className="result-summary">p50 {benchmarkResult.frameTimeMs.p50.toFixed(2)} ms | p95 {benchmarkResult.frameTimeMs.p95.toFixed(2)} ms | p99 {benchmarkResult.frameTimeMs.p99.toFixed(2)} ms<br/>long tasks {benchmarkResult.longTaskSupported ? benchmarkResult.longTaskCount : 'N/A'} | hidden {benchmarkResult.hiddenDuringRun ? 'yes' : 'no'} | heap {benchmarkResult.jsHeapBytes === null ? 'N/A' : `${(benchmarkResult.jsHeapBytes / 1_048_576).toFixed(1)} MB`}<br/>{benchmarkResult.totalFrames.toLocaleString()} frames</p>{benchmarkResult.splat && <p className="result-summary">Splat {benchmarkResult.splat.sortBackend.toUpperCase()} order p50 {benchmarkResult.splat.orderMsP50 === null ? 'N/A' : `${benchmarkResult.splat.orderMsP50.toFixed(2)} ms`} | sort p50 {benchmarkResult.splat.sortMsP50 === null ? 'N/A' : `${benchmarkResult.splat.sortMsP50.toFixed(2)} ms`} | overdraw p50 {benchmarkResult.splat.overdrawRatioP50.toFixed(2)}x | sorts/sec {benchmarkResult.splat.sortsPerSec.toFixed(1)}</p>}<button className="download-result" onClick={downloadResult}>Download benchmark JSON</button></>}
+        {benchmarkResult && <><p className="result-summary">p50 {benchmarkResult.frameTimeMs.p50.toFixed(2)} ms | p95 {benchmarkResult.frameTimeMs.p95.toFixed(2)} ms | p99 {benchmarkResult.frameTimeMs.p99.toFixed(2)} ms<br/>long tasks {benchmarkResult.longTaskSupported ? benchmarkResult.longTaskCount : 'N/A'} | hidden {benchmarkResult.hiddenDuringRun ? 'yes' : 'no'} | heap {benchmarkResult.jsHeapBytes === null ? 'N/A' : `${(benchmarkResult.jsHeapBytes / 1_048_576).toFixed(1)} MB`}<br/>{benchmarkResult.totalFrames.toLocaleString()} frames</p>{benchmarkBudget && <p className="result-summary">Budget point occupancy max {(benchmarkBudget.pointOccupancyMax * 100).toFixed(1)}% | mesh draws max {benchmarkBudget.meshDrawCallsMax} | LRU evictions {benchmarkBudget.lruEvictionsTotal} | bundle reuse {(benchmarkBudget.bundleReuseRatio * 100).toFixed(1)}%</p>}{benchmarkResult.splat && <p className="result-summary">Splat {benchmarkResult.splat.sortBackend.toUpperCase()} order p50 {benchmarkResult.splat.orderMsP50 === null ? 'N/A' : `${benchmarkResult.splat.orderMsP50.toFixed(2)} ms`} | sort p50 {benchmarkResult.splat.sortMsP50 === null ? 'N/A' : `${benchmarkResult.splat.sortMsP50.toFixed(2)} ms`} | overdraw p50 {benchmarkResult.splat.overdrawRatioP50.toFixed(2)}x | sorts/sec {benchmarkResult.splat.sortsPerSec.toFixed(1)}</p>}<button className="download-result" onClick={downloadResult}>Download benchmark JSON</button></>}
       </div>
     </div>}
   </aside>;
 }
-function Slider({ label, value, min, max, step, format, onChange, onCommit, disabled = false }: { label: string; value: number; min: number; max: number; step: number; format: (value: number) => string; onChange: (value: number) => void; onCommit?: () => void; disabled?: boolean }) {
-  return <label className="slider-label"><span>{label}<strong>{format(value)}</strong></span><input type="range" min={min} max={max} step={step} value={value} disabled={disabled} onChange={(event) => onChange(Number(event.target.value))} onPointerUp={onCommit} onKeyUp={onCommit} onBlur={onCommit}/></label>;
+function Slider({ label, value, min, max, step, format, onChange, onCommit, disabled = false }: { label: string; value: number; min: number; max: number; step: number; format: (value: number) => string; onChange: (value: number) => void; onCommit?: (value?: number) => void; disabled?: boolean }) {
+  const commit = (event: PointerEvent<HTMLInputElement> | KeyboardEvent<HTMLInputElement> | FocusEvent<HTMLInputElement>) => onCommit?.(Number(event.currentTarget.value));
+  return <label className="slider-label"><span>{label}<strong>{format(value)}</strong></span><input type="range" min={min} max={max} step={step} value={value} disabled={disabled} onChange={(event) => onChange(Number(event.target.value))} onPointerUp={commit} onKeyUp={commit} onBlur={commit}/></label>;
 }
 function Toggle({ label, checked, disabled = false, onChange }: { label: string; checked: boolean; disabled?: boolean; onChange: (value: boolean) => void }) {
   return <label className="toggle-row"><span>{label}</span><input type="checkbox" checked={checked} disabled={disabled} onChange={(event) => onChange(event.target.checked)}/></label>;

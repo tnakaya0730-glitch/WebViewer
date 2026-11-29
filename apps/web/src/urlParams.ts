@@ -15,6 +15,13 @@ export interface UrlOptions {
   warmup: number;
   duration: number;
   splatCount: number;
+  edlEnabled: boolean;
+  edlStrength: number;
+  edlRadiusPx: number;
+  vramBudgetMb: number;
+  pointBudget: number;
+  pointSsePx: number;
+  tileSsePx: number;
   sort: SplatSortBackend;
   sortBits: SplatSortKeyBits;
   sh: SplatShDegree;
@@ -48,7 +55,7 @@ export function parseUrlOptions(search: string): UrlOptions {
     host: host === 'main' ? 'main' : 'worker',
     limits: limits === 'default' ? 'default' : 'adapter',
     power: power === 'high' ? 'high' : 'low',
-    scene: scene === 'boxes' || scene === 'jitter' || scene === 'zfight' || scene === 'splats' || scene === 'splats_occluded' ? scene : 'points',
+    scene: scene === 'boxes' || scene === 'jitter' || scene === 'zfight' || scene === 'splats' || scene === 'splats_occluded' || scene === 'point_octree' || scene === 'city_hlod' || scene === 'integrated' ? scene : 'points',
     points: Math.round(numberParam(params, 'points', 1_000_000, 100_000, 5_000_000)),
     boxes: Math.round(numberParam(params, 'boxes', 20_000, 10_000, 50_000)),
     pointSize: numberParam(params, 'pointSize', 2, 1, 8),
@@ -59,6 +66,13 @@ export function parseUrlOptions(search: string): UrlOptions {
     warmup: Math.round(numberParam(params, 'warmup', 3, 0, 60)),
     duration: Math.round(numberParam(params, 'duration', 20, 1, 600)),
     splatCount: Math.round(numberParam(params, 'splatCount', 1_000_000, 100_000, 2_500_000)),
+    edlEnabled: booleanParam(params, 'edl', true),
+    edlStrength: numberParam(params, 'edlStrength', 1, 0, 3),
+    edlRadiusPx: numberParam(params, 'edlRadius', 1.5, 0.5, 4),
+    vramBudgetMb: Math.round(numberParam(params, 'vramBudget', 512, 256, 1024)),
+    pointBudget: Math.round(numberParam(params, 'pointBudget', 1_000_000, 500_000, 3_000_000)),
+    pointSsePx: numberParam(params, 'pointSse', 2, 0.5, 8),
+    tileSsePx: numberParam(params, 'tileSse', 16, 4, 64),
     sort: params.get('sort') === 'cpu' ? 'cpu' : 'gpu',
     sortBits: params.get('sortBits') === '24' ? 24 : params.get('sortBits') === '32' ? 32 : 16,
     sh: params.get('sh') === '3' ? 3 : 0,

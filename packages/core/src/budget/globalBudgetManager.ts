@@ -1,0 +1,345 @@
+import type { Camera64 } from '../camera/camera64';
+import { screenSpaceError, sphereInFrustum, type LodNode } from '../scene/streamingGeometry';
+
+export const HIGH_WATERMARK = 0.90;
+export const LOW_WATERMARK = 0.75;
+export const UPLOAD_BYTES_PER_FRAME = 8 * 1024 * 1024;
+const MAX_LOADS = 6;
+const MAX_STAGED_LOADS = MAX_LOADS * 3;
+const RETRY_DELAY_MS = 5_000;
+const MAX_RETRIES = 3;
+
+export type StreamKind = 'point' | 'mesh';
+interface Root<T> { node: LodNode<T>; kind: StreamKind }
+export interface Upload<R> {
+  value: R;
+  bytes: number;
+  write(offset: number, size: number): void;
+  commit?(generation: number): void;
+  release(generation: number): void;
+}
+export interface StreamBackend<T, D, R> {
+  load(node: LodNode<T>, signal: AbortSignal): Promise<D>;
+  reserve(node: LodNode<T>, data: D): Upload<R> | null;
+  occupancy(kind: StreamKind): number;
+  canLoad(node: LodNode<T>): boolean;
+  pointCount(node: LodNode<T>): number;
+  ready(): void;
+  error(node: LodNode<T>, error: unknown): void;
+}
+interface Entry<T, D, R> {
+  node: LodNode<T>;
+  kind: StreamKind;
+  ancestors: readonly LodNode<T>[];
+  phase: 'loading' | 'queued' | 'resident' | 'failed';
+  abort: AbortController;
+  data?: D;
+  upload?: Upload<R>;
+  resident?: Pick<Upload<R>, 'value' | 'release'>;
+  uploaded: number;
+  lastVisibleFrame: number;
+  lastVisibleAt: number;
+  attempts: number;
+  retryAt: number;
+  retryTimer?: ReturnType<typeof setTimeout>;
+}
+interface Demand<T> extends Root<T> {
+  ancestors: readonly LodNode<T>[];
+  sse: number;
+}
+interface View {
+  camera: Camera64;
+  width: number;
+  height: number;
+  now: number;
+  pointThreshold: number;
+  tileThreshold: number;
+}
+export interface VisibleNode<T, R> {
+  node: LodNode<T>;
+  kind: StreamKind;
+  value: R;
+}
+
+function compareDemand<T>(a: Demand<T>, b: Demand<T>): number {
+  return b.sse - a.sse || a.node.lodLevel - b.node.lodLevel;
+}
+
+class PointQueue<T> {
+  private readonly heap: Demand<T>[] = [];
+
+  push(item: Demand<T>): void {
+    let index = this.heap.length;
+    this.heap.push(item);
+    while (index > 0) {
+      const parent = (index - 1) >>> 1;
+      if (compareDemand(this.heap[parent]!, item) <= 0) break;
+      this.heap[index] = this.heap[parent]!;
+      index = parent;
+    }
+    this.heap[index] = item;
+  }
+
+  pop(): Demand<T> | undefined {
+    const first = this.heap[0];
+    const last = this.heap.pop();
+    if (!last || !this.heap.length) return first;
+    let index = 0;
+    while (index * 2 + 1 < this.heap.length) {
+      let child = index * 2 + 1;
+      if (child + 1 < this.heap.length && compareDemand(this.heap[child + 1]!, this.heap[child]!) < 0) child++;
+      if (compareDemand(last, this.heap[child]!) <= 0) break;
+      this.heap[index] = this.heap[child]!;
+      index = child;
+    }
+    this.heap[index] = last;
+    return first;
+  }
+}
+
+export class GlobalBudgetManager<T, D, R> {
+  private roots: readonly Root<T>[] = [];
+  private readonly entries = new Map<LodNode<T>, Entry<T, D, R>>();
+  private readonly evictionTimes: number[] = [];
+  private readonly draining = new Set<StreamKind>();
+  private running = 0;
+  private frame = 0;
+  uploadBytesThisFrame = 0;
+  lruEvictionsTotal = 0;
+
+  constructor(private readonly backend: StreamBackend<T, D, R>) {}
+
+  setRoots(roots: readonly Root<T>[]): void {
+    if (roots.length === this.roots.length &&
+        roots.every(({ node, kind }, i) => node === this.roots[i]?.node && kind === this.roots[i]?.kind)) return;
+    const nodes = new Set(roots.map((root) => root.node));
+    const removed = [...this.entries.values()].filter((entry) => !nodes.has(entry.ancestors[0] ?? entry.node))
+      .sort((a, b) => b.node.lodLevel - a.node.lodLevel);
+    for (const entry of removed) this.release(entry);
+    this.roots = roots;
+  }
+
+  get loadQueueLength(): number {
+    let count = 0;
+    for (const entry of this.entries.values()) if (entry.phase === 'loading' || entry.phase === 'queued') count++;
+    return count;
+  }
+
+  residentCount(kind: StreamKind): number {
+    let count = 0;
+    for (const entry of this.entries.values()) if (entry.kind === kind && entry.phase === 'resident') count++;
+    return count;
+  }
+
+  evictionRate(now: number): number {
+    while (this.evictionTimes[0] !== undefined && this.evictionTimes[0] <= now - 1000) this.evictionTimes.shift();
+    return this.evictionTimes.length;
+  }
+
+  update(view: View, pointBudget: number): VisibleNode<T, R>[] {
+    ++this.frame;
+    const { desired } = this.traverse(view, pointBudget);
+    for (const entry of this.entries.values()) {
+      if (desired.has(entry.node) || (entry.phase !== 'loading' && entry.phase !== 'queued')) continue;
+      this.release(entry);
+      if (entry.attempts > 1) {
+        // A canceled retry retains its failure history and can resume on demand.
+        this.entries.set(entry.node, { ...entry, phase: 'failed', data: undefined, upload: undefined,
+          attempts: entry.attempts - 1, retryAt: view.now });
+      }
+    }
+    this.evict(view, 'point', desired);
+    this.evict(view, 'mesh', desired);
+    this.upload(desired, view);
+    const { selected, desired: next } = this.traverse(view, pointBudget);
+    const draw: VisibleNode<T, R>[] = [];
+    for (const entry of selected) {
+      const value = entry.resident!.value;
+      entry.lastVisibleFrame = this.frame;
+      entry.lastVisibleAt = view.now;
+      draw.push({ kind: entry.kind, node: entry.node, value });
+    }
+    let staged = this.loadQueueLength;
+    for (const demand of [...next.values()].sort(compareDemand)) {
+      if (this.running >= MAX_LOADS || staged >= MAX_STAGED_LOADS) break;
+      const existing = this.entries.get(demand.node);
+      const readyToRetry = existing?.phase === 'failed' && existing.retryAt <= view.now;
+      if ((!existing || readyToRetry) && this.backend.canLoad(demand.node) &&
+          (demand.node.lodLevel === 0 || !this.draining.has(demand.kind))) {
+        this.load(demand, view.now, existing);
+        staged++;
+      }
+    }
+    return draw;
+  }
+
+  private traverse(view: View, pointBudget: number) {
+    const desired = new Map<LodNode<T>, Demand<T>>();
+    const selected: Entry<T, D, R>[] = [];
+    const aspect = view.width / view.height;
+    const ready = (node: LodNode<T>): boolean => this.entries.get(node)?.phase === 'resident' ||
+      (node.content === null && node.children.every(ready));
+    const visitMesh = (node: LodNode<T>, ancestors: readonly LodNode<T>[],
+      siblingPriority: number | null, drawAllowed: boolean) => {
+      const visible = sphereInFrustum(node.sphere, view.camera, aspect);
+      if (!visible && siblingPriority === null) return;
+      const sse = visible ? this.sse(node, view) : 0;
+      if (node.content) desired.set(node, { node, kind: 'mesh', ancestors, sse: Math.max(sse, siblingPriority ?? 0) });
+      const entry = this.entries.get(node);
+      const resident = entry?.phase === 'resident';
+      if (node.content && !resident) return;
+      if (!visible && node.content) return;
+      const refine = node.children.length > 0 && (node.content === null || sse > view.tileThreshold);
+      const replace = node.refine !== 'add';
+      const replaced = refine && replace && node.children.every(ready);
+      if (visible && drawAllowed && resident && !replaced) selected.push(entry);
+      if (refine && (drawAllowed || !node.content)) {
+        const path = [...ancestors, node];
+        for (const child of node.children) {
+          visitMesh(child, path, replace ? sse : siblingPriority,
+            drawAllowed && (!resident || !replace || replaced));
+        }
+      }
+    };
+    const queue = new PointQueue<T>();
+    const enqueue = (node: LodNode<T>, ancestors: readonly LodNode<T>[]) => {
+      if (sphereInFrustum(node.sphere, view.camera, aspect)) {
+        queue.push({ kind: 'point', node, ancestors, sse: this.sse(node, view) });
+      }
+    };
+    for (const { node, kind } of this.roots) {
+      if (kind === 'point') enqueue(node, []);
+      else visitMesh(node, [], null, true);
+    }
+    let remaining = pointBudget;
+    while (remaining > 0) {
+      const demand = queue.pop();
+      if (!demand) break;
+      const { node, ancestors, sse } = demand;
+      if (node.content) {
+        const entry = this.entries.get(node);
+        if (!this.backend.canLoad(node) || (entry?.phase === 'failed' && entry.retryAt > view.now)) continue;
+        const count = this.backend.pointCount(node);
+        if (count > remaining) continue;
+        remaining -= count;
+        desired.set(node, demand);
+        if (entry?.phase !== 'resident') continue;
+        selected.push(entry);
+        if (sse <= view.pointThreshold || !remaining) continue;
+      }
+      const path = [...ancestors, node];
+      for (const child of node.children) enqueue(child, path);
+    }
+    return { desired, selected };
+  }
+
+  private threshold(kind: StreamKind, view: View): number {
+    return kind === 'point' ? view.pointThreshold : view.tileThreshold;
+  }
+
+  private sse(node: LodNode<T>, { camera, height }: View): number {
+    return screenSpaceError(node.error, node.sphere, camera.position, camera.near, height, camera.fovYRad);
+  }
+
+  private evict(view: View, kind: StreamKind, desired: ReadonlyMap<LodNode<T>, Demand<T>>): void {
+    if (this.backend.occupancy(kind) > HIGH_WATERMARK) this.draining.add(kind);
+    if (!this.draining.has(kind)) return;
+    const descendants = new Map<LodNode<T>, number>();
+    const ranked: { entry: Entry<T, D, R>; sse: number }[] = [];
+    for (const entry of this.entries.values()) {
+      if (entry.phase !== 'resident') continue;
+      for (const ancestor of entry.ancestors) descendants.set(ancestor, (descendants.get(ancestor) ?? 0) + 1);
+      if (entry.kind !== kind || entry.node.lodLevel === 0 || desired.has(entry.node) ||
+          this.frame - entry.lastVisibleFrame < 30 || view.now - entry.lastVisibleAt < 1000) continue;
+      const sse = sphereInFrustum(entry.node.sphere, view.camera, view.width / view.height) ? this.sse(entry.node, view) : 0;
+      if (sse < 0.75 * this.threshold(kind, view)) ranked.push({ entry, sse });
+    }
+    ranked.sort((a, b) => a.entry.lastVisibleFrame - b.entry.lastVisibleFrame || a.sse - b.sse || b.entry.node.lodLevel - a.entry.node.lodLevel);
+    while (this.backend.occupancy(kind) > LOW_WATERMARK) {
+      const index = ranked.findIndex(({ entry }) => !descendants.get(entry.node));
+      if (index < 0) break;
+      const { entry } = ranked.splice(index, 1)[0]!;
+      this.release(entry);
+      for (const ancestor of entry.ancestors) descendants.set(ancestor, descendants.get(ancestor)! - 1);
+      this.lruEvictionsTotal++;
+      this.evictionTimes.push(view.now);
+    }
+    this.draining.delete(kind);
+  }
+
+  private load(demand: Demand<T>, now: number, previous?: Entry<T, D, R>): void {
+    if (previous?.retryTimer !== undefined) clearTimeout(previous.retryTimer);
+    const entry: Entry<T, D, R> = {
+      ...demand, phase: 'loading', abort: new AbortController(), uploaded: 0,
+      lastVisibleAt: now, lastVisibleFrame: this.frame, attempts: (previous?.attempts ?? 0) + 1, retryAt: Infinity,
+    };
+    this.entries.set(entry.node, entry);
+    ++this.running;
+    void this.backend.load(entry.node, entry.abort.signal).then((data) => {
+      if (entry.abort.signal.aborted) return;
+      entry.data = data;
+      entry.phase = 'queued';
+    }).catch((error: unknown) => {
+      if (entry.abort.signal.aborted) return;
+      this.fail(entry, error);
+    }).finally(() => {
+      --this.running;
+      this.backend.ready();
+    });
+  }
+
+  private fail(entry: Entry<T, D, R>, error: unknown): void {
+    entry.phase = 'failed';
+    entry.data = undefined;
+    if (entry.attempts === 1) this.backend.error(entry.node, error);
+    if (entry.attempts > MAX_RETRIES) return;
+    const delay = RETRY_DELAY_MS * 2 ** (entry.attempts - 1);
+    entry.retryAt = performance.now() + delay;
+    entry.retryTimer = setTimeout(() => {
+      entry.retryTimer = undefined;
+      this.backend.ready();
+    }, delay);
+  }
+
+  private upload(desired: ReadonlyMap<LodNode<T>, Demand<T>>, view: View): void {
+    this.uploadBytesThisFrame = 0;
+    const ranked = [...this.entries.values()].filter((entry) => entry.phase === 'queued')
+      .sort((a, b) => (desired.get(b.node)?.sse ?? 0) - (desired.get(a.node)?.sse ?? 0));
+    for (const entry of ranked) {
+      if (this.uploadBytesThisFrame === UPLOAD_BYTES_PER_FRAME) break;
+      if (!entry.upload) {
+        this.evict(view, entry.kind, desired);
+        if (this.draining.has(entry.kind) && entry.node.lodLevel > 0) continue;
+        try {
+          entry.upload = this.backend.reserve(entry.node, entry.data!) ?? undefined;
+          if (!entry.upload) continue;
+          entry.data = undefined;
+        } catch (error) {
+          this.fail(entry, error);
+          continue;
+        }
+      }
+      const bytes = Math.min(entry.upload.bytes - entry.uploaded, UPLOAD_BYTES_PER_FRAME - this.uploadBytesThisFrame);
+      if (bytes) entry.upload.write(entry.uploaded, bytes);
+      entry.uploaded += bytes;
+      this.uploadBytesThisFrame += bytes;
+      if (entry.uploaded === entry.upload.bytes) {
+        const { value, release, commit } = entry.upload;
+        commit?.(this.frame);
+        entry.resident = { value, release };
+        entry.upload = undefined;
+        entry.phase = 'resident';
+        entry.lastVisibleFrame = this.frame;
+        entry.lastVisibleAt = view.now;
+      }
+    }
+    if (this.uploadBytesThisFrame === UPLOAD_BYTES_PER_FRAME && this.loadQueueLength) this.backend.ready();
+  }
+
+  private release(entry: Entry<T, D, R>): void {
+    this.entries.delete(entry.node);
+    entry.abort.abort();
+    if (entry.retryTimer !== undefined) clearTimeout(entry.retryTimer);
+    (entry.resident ?? entry.upload)?.release(this.frame);
+  }
+}

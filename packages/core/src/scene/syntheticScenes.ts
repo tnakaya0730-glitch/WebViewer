@@ -5,7 +5,10 @@ import { computeCameraRelativeMatrix } from './chunkTransform';
 
 const identity = new Float64Array([1, 0, 0, 0, 1, 0, 0, 0, 1]);
 const origin = [0, 0, 0] as const;
-export const SceneIds = { boxes: 0, points: 1, jitter: 2, zfight: 3, splats: 4, splats_occluded: 5 } as const;
+export const SceneIds = {
+  boxes: 0, points: 1, jitter: 2, zfight: 3, splats: 4, splats_occluded: 5,
+  point_octree: 6, city_hlod: 7, integrated: 8,
+} as const;
 export const ChunkCount = 2;
 export const OcclusionBoxes = new Float32Array([
   -1.15, -0.42, 2.85, 0.85,
@@ -39,6 +42,9 @@ export function resetSyntheticCamera(camera: Camera64, settings: SceneSettings):
     case 'zfight': camera.reset(nearPlane.translation, 5_000); break;
     case 'splats':
     case 'splats_occluded': camera.reset(origin, 9, 0.18, 0.12); break;
+    case 'point_octree':
+    case 'city_hlod':
+    case 'integrated': camera.reset(origin, 15, 0.35, 0.32); break;
   }
 }
 
