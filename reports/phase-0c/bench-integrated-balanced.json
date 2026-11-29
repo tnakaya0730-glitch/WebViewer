@@ -1,0 +1,222 @@
+{
+  "config": {
+    "name": "orbit",
+    "scene": "integrated",
+    "pointCount": 1000000,
+    "boxCount": 20000,
+    "scale": 0.75,
+    "warmupSeconds": 3,
+    "durationSeconds": 8,
+    "splatCount": 500000,
+    "splatSortBackend": "gpu",
+    "splatSortKeyBits": 16,
+    "splatShDegree": 0,
+    "splatSortThrottleHz": 30,
+    "simulateInteraction": true,
+    "edlEnabled": true,
+    "vramBudgetMb": 512,
+    "pointBudget": 1000000,
+    "pointSsePx": 2,
+    "tileSsePx": 16,
+    "runOrderLabel": "3-integrated-balanced"
+  },
+  "settings": {
+    "preset": "balanced",
+    "splatCount": 500000,
+    "splatSortBackend": "gpu",
+    "splatSortKeyBits": 16,
+    "splatShDegree": 0,
+    "splatSortThrottleHz": 30,
+    "interactingScale": 0.75,
+    "settledScale": 0.75,
+    "dynamicScaleEnabled": true,
+    "continuous": true,
+    "scene": "integrated",
+    "edlEnabled": true,
+    "edlStrength": 1,
+    "edlRadiusPx": 1.5,
+    "vramBudgetMb": 512,
+    "pointBudget": 1000000,
+    "pointSsePx": 2,
+    "tileSsePx": 16,
+    "pointCount": 1000000,
+    "pointSizePx": 2,
+    "boxCount": 20000,
+    "useRtc": true,
+    "jitterOffsetMeters": 10000000
+  },
+  "resolution": {
+    "canvasWidth": 1280,
+    "canvasHeight": 800,
+    "internalWidth": 960,
+    "internalHeight": 600,
+    "dpr": 1
+  },
+  "environment": {
+    "hostModeRequested": "worker",
+    "hostModeActual": "worker",
+    "limitsMode": "default",
+    "powerPreference": "low",
+    "supported": true,
+    "isFallbackAdapter": false,
+    "crossOriginIsolated": true,
+    "userAgent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/158.0.0.0 Safari/537.36",
+    "adapterInfo": {
+      "vendor": "nvidia",
+      "architecture": "blackwell",
+      "device": "",
+      "description": "",
+      "subgroupMinSize": 32,
+      "subgroupMaxSize": 32,
+      "isFallbackAdapter": false
+    },
+    "requestedFeatures": [
+      "timestamp-query",
+      "subgroups",
+      "shader-f16",
+      "indirect-first-instance",
+      "texture-compression-bc",
+      "float32-blendable",
+      "float32-filterable"
+    ],
+    "enabledFeatures": [
+      "float32-blendable",
+      "texture-compression-bc",
+      "shader-f16",
+      "timestamp-query",
+      "core-features-and-limits",
+      "float32-filterable",
+      "indirect-first-instance",
+      "subgroups"
+    ],
+    "limits": {
+      "maxTextureDimension1D": 8192,
+      "maxTextureDimension2D": 8192,
+      "maxTextureDimension3D": 2048,
+      "maxTextureArrayLayers": 256,
+      "maxBindGroups": 4,
+      "maxBindGroupsPlusVertexBuffers": 24,
+      "maxBindingsPerBindGroup": 1000,
+      "maxDynamicUniformBuffersPerPipelineLayout": 8,
+      "maxDynamicStorageBuffersPerPipelineLayout": 4,
+      "maxSampledTexturesPerShaderStage": 16,
+      "maxSamplersPerShaderStage": 16,
+      "maxStorageBuffersPerShaderStage": 8,
+      "maxStorageTexturesPerShaderStage": 4,
+      "maxUniformBuffersPerShaderStage": 12,
+      "maxUniformBufferBindingSize": 65536,
+      "maxStorageBufferBindingSize": 134217728,
+      "minUniformBufferOffsetAlignment": 256,
+      "minStorageBufferOffsetAlignment": 256,
+      "maxVertexBuffers": 8,
+      "maxBufferSize": 268435456,
+      "maxVertexAttributes": 16,
+      "maxVertexBufferArrayStride": 2048,
+      "maxInterStageShaderVariables": 16,
+      "maxColorAttachments": 8,
+      "maxColorAttachmentBytesPerSample": 32,
+      "maxComputeWorkgroupStorageSize": 16384,
+      "maxComputeInvocationsPerWorkgroup": 256,
+      "maxComputeWorkgroupSizeX": 256,
+      "maxComputeWorkgroupSizeY": 256,
+      "maxComputeWorkgroupSizeZ": 64,
+      "maxComputeWorkgroupsPerDimension": 65535
+    },
+    "timestampQuerySupported": true,
+    "preferredCanvasFormat": "bgra8unorm"
+  },
+  "startedAt": "2026-11-29T20:03:30.576Z",
+  "finishedAt": "2026-11-29T20:03:41.578Z",
+  "totalFrames": 455,
+  "frameTimeMs": {
+    "p50": 17.510000005364418,
+    "p95": 18.194999992847443,
+    "p99": 18.605000004172325,
+    "mean": 17.557610132161216,
+    "over33msCount": 0
+  },
+  "passGpuMs": {
+    "scene": {
+      "p50": 0.776704,
+      "p95": 0.792736
+    },
+    "edl": {
+      "p50": 0.012352,
+      "p95": 0.012832
+    },
+    "splatOrder": {
+      "p50": 0.073984,
+      "p95": 0.075232
+    },
+    "splatSort": {
+      "p50": 0.18992,
+      "p95": 0.191008
+    },
+    "splatProject": {
+      "p50": 0.501984,
+      "p95": 0.532352
+    },
+    "splatRaster": {
+      "p50": 0.351072,
+      "p95": 0.357248
+    },
+    "upscale": {
+      "p50": 0.016224,
+      "p95": 0.017952
+    },
+    "overlay": {
+      "p50": 0.00016,
+      "p95": 0.000544
+    }
+  },
+  "passExecutedCounts": {
+    "scene": 455,
+    "edl": 455,
+    "splatOrder": 227,
+    "splatSort": 227,
+    "splatProject": 455,
+    "splatRaster": 455,
+    "upscale": 455,
+    "overlay": 455
+  },
+  "splat": {
+    "sortBackend": "gpu",
+    "keyBits": 16,
+    "shDegree": 0,
+    "actualShDegree": 0,
+    "sortDomainCount": 500000,
+    "visibleSplatsP50": 500000,
+    "overdrawRatioP50": 21.6105,
+    "orderMsP50": 0.263936,
+    "orderMsP95": 0.265472,
+    "sortMsP50": 0.18992,
+    "sortMsP95": 0.191008,
+    "uploadMsP50": null,
+    "uploadMsP95": null,
+    "sortsPerSec": 28.47767983434848,
+    "sortSkipRatio": 0.5010989010989011,
+    "orderStalenessP95": 1,
+    "runOrderLabel": "3-integrated-balanced"
+  },
+  "budget": {
+    "pointOccupancyP50": 0.35546875,
+    "pointOccupancyMax": 0.4462890625,
+    "meshOccupancyP50": 0.7634408602150538,
+    "meshOccupancyMax": 0.7634408602150538,
+    "renderedPointsMax": 999312,
+    "meshDrawCallsMax": 213,
+    "lruEvictionsTotal": 0,
+    "bundleRecordCount": 20,
+    "bundleReuseRatio": 0.968,
+    "arenaReallocationCount": 0
+  },
+  "uncapturedErrorCount": 0,
+  "rtAllocationCount": 2,
+  "rtAllocationDelta": 2,
+  "deviceLostDuringRun": false,
+  "vramPeakBytes": 269099152,
+  "hiddenDuringRun": false,
+  "longTaskSupported": true,
+  "longTaskCount": 0,
+  "jsHeapBytes": null
+}
