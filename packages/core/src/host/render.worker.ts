@@ -15,10 +15,11 @@ async function receive(message: HostToWorker): Promise<void> {
   switch (message.type) {
     case 'boot':
       engine = new RenderEngine(message.options, message.settings, {
+        assetLoad: (event) => endpoint.postMessage({ type: 'assetLoad', event }),
         telemetry: (telemetry) => endpoint.postMessage({ type: 'telemetry', telemetry }),
         benchmark: (result) => endpoint.postMessage({ type: 'benchmark', result }),
         capabilities: (capabilities) => endpoint.postMessage({ type: 'capabilities', capabilities }),
-      });
+      }, message.sortPort);
       await engine.initialize(new OffscreenCanvas(1, 1));
       endpoint.postMessage({ type: 'ready', capabilities: engine.capabilities });
       break;

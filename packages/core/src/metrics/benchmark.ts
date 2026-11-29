@@ -1,14 +1,27 @@
-import { scaleOr, sceneOr } from '../api/settings';
-import type { BenchmarkConfig, BenchmarkResult, CapabilityReport, PassTimingMs, ViewerSettings } from '../api/types';
+import { mergeSettings, scaleOr, sceneOr } from '../api/settings';
+import type { BenchmarkConfig, BenchmarkResult, CapabilityReport, PassTimingMs, SplatTelemetry, ViewerSettings } from '../api/types';
 import { Camera64 } from '../camera/camera64';
 import { resetSyntheticCamera } from '../scene/syntheticScenes';
+import { passBit, passNames } from '../gpu/frameContext';
 import { summarizeSamples } from './rollingStats';
 
-const passNames = ['scene', 'upscale', 'overlay'] as const;
+type Pass = PassTimingMs['name'];
+const byPass = <T>(value: () => T): Record<Pass, T> =>
+  Object.fromEntries(passNames.map((name) => [name, value()])) as Record<Pass, T>;
+
+const percentile = (values: number[], key: 'p50' | 'p95') => summarizeSamples(values)[key];
+const timings = (ms: number[]) => ({ p50: ms.length ? percentile(ms, 'p50') : null, p95: ms.length ? percentile(ms, 'p95') : null });
 
 export function normalizeBenchmark(config: BenchmarkConfig, settings: ViewerSettings): BenchmarkConfig {
+  const splats = mergeSettings(settings, config);
   return {
     ...config,
+    splatCount: splats.splatCount,
+    splatSortBackend: splats.splatSortBackend,
+    splatSortKeyBits: splats.splatSortKeyBits,
+    splatShDegree: splats.splatShDegree,
+    splatSortThrottleHz: splats.splatSortThrottleHz,
+    simulateInteraction: config.simulateInteraction === true,
     scene: sceneOr(config.scene, settings.scene),
     pointCount: Math.min(5_000_000, Math.max(100_000, Math.round(
       Number.isFinite(config.pointCount) ? config.pointCount : settings.pointCount,
@@ -32,7 +45,15 @@ export class OrbitBenchmark {
   readonly camera = new Camera64();
   readonly settings: ViewerSettings;
   private readonly frameMs: number[] = [];
-  private readonly gpuMs: Record<PassTimingMs['name'], number[]> = { scene: [], upscale: [], overlay: [] };
+  private readonly gpuMs = byPass<number[]>(() => []);
+  private readonly executed = byPass(() => 0);
+  private readonly splats: SplatTelemetry[] = [];
+  private readonly gpuOrderMs: number[] = [];
+  private readonly cpuOrderMs: number[] = [];
+  private readonly cpuSortMs: number[] = [];
+  private readonly cpuUploadMs: number[] = [];
+  private sortCompletions = 0;
+  private sortedCount = 0;
   private timeline: { measureAt: number; finishAt: number; startedAt: string } | null = null;
   private lastMeasuredAt: number | null = null;
   private measuredFrames = 0;
@@ -50,14 +71,14 @@ export class OrbitBenchmark {
     private readonly environment: CapabilityReport,
     private readonly initialCounters: BenchmarkCounters,
   ) {
-    this.settings = {
-      ...settings,
+    this.settings = mergeSettings(settings, {
+      ...config,
       scene: config.scene,
       boxCount: config.boxCount,
       pointCount: config.pointCount,
       interactingScale: config.scale,
       continuous: true,
-    };
+    });
     resetSyntheticCamera(this.camera, this.settings);
   }
 
@@ -80,7 +101,7 @@ export class OrbitBenchmark {
   recordFrame(
     now: number, vramBytes: number,
     { canvasWidth, canvasHeight, internalWidth, internalHeight }: Omit<BenchmarkResult['resolution'], 'dpr'>,
-    dpr: number,
+    dpr: number, passMask: number, splat: SplatTelemetry | null, sortedCount: number, orderUpdated: boolean,
   ): boolean {
     this.resolution = { canvasWidth, canvasHeight, internalWidth, internalHeight, dpr };
     if (!this.timeline || now < this.timeline.measureAt) return false;
@@ -88,15 +109,33 @@ export class OrbitBenchmark {
     if (this.lastMeasuredAt !== null) this.frameMs.push(now - this.lastMeasuredAt);
     this.lastMeasuredAt = now;
     this.measuredFrames++;
+    for (const pass of passNames) if (passMask & passBit(pass)) this.executed[pass]++;
+    if (splat) {
+      this.splats.push(splat);
+      this.sortedCount = sortedCount;
+      if (orderUpdated) {
+        this.sortCompletions++;
+        if (this.settings.splatSortBackend === 'cpu' && splat.sortMs !== null && splat.uploadMs !== null) {
+          this.cpuSortMs.push(splat.sortMs);
+          this.cpuUploadMs.push(splat.uploadMs);
+          this.cpuOrderMs.push(splat.sortMs + splat.uploadMs);
+        }
+      }
+    }
     return true;
   }
 
   trackTiming(): (passes: PassTimingMs[]) => void {
     this.pendingTimings++;
     return (passes) => {
+      let cullMs: number | null = null;
+      let radixMs: number | null = null;
       for (const { name, gpuMs } of passes) {
         if (gpuMs !== null) this.gpuMs[name].push(gpuMs);
+        if (name === 'splatOrder') cullMs = gpuMs;
+        if (name === 'splatSort') radixMs = gpuMs;
       }
+      if (cullMs !== null && radixMs !== null) this.gpuOrderMs.push(cullMs + radixMs);
       this.pendingTimings--;
     };
   }
@@ -109,10 +148,34 @@ export class OrbitBenchmark {
   result(): BenchmarkResult | null {
     if (!this.timeline || this.finishedAt === null || !this.counters || this.pendingTimings > 0) return null;
     const { p50, p95, p99, mean, over33msCount } = summarizeSamples(this.frameMs);
-    const passGpuMs = Object.fromEntries(passNames.map((name) => {
-      const { count, p50, p95 } = summarizeSamples(this.gpuMs[name]);
-      return [name, count ? { p50, p95 } : { p50: null, p95: null }];
-    }));
+    const passGpuMs = Object.fromEntries(passNames.map((name) => [name, timings(this.gpuMs[name])]));
+    const cpu = this.settings.splatSortBackend === 'cpu';
+    const order = timings(cpu ? this.cpuOrderMs : this.gpuOrderMs);
+    const sort = timings(cpu ? this.cpuSortMs : this.gpuMs.splatSort);
+    const upload = timings(this.cpuUploadMs);
+    const latest = this.splats.at(-1);
+    const duration = this.frameMs.reduce((sum, ms) => sum + ms, 0) / 1000;
+    const sample = (key: keyof Pick<SplatTelemetry, 'visibleSplats' | 'overdrawRatio' | 'orderStalenessFrames'>, p: 'p50' | 'p95') =>
+      percentile(this.splats.map((splat) => splat[key]), p);
+    const splat: BenchmarkResult['splat'] = latest ? {
+      sortBackend: this.settings.splatSortBackend,
+      keyBits: this.settings.splatSortKeyBits,
+      shDegree: this.settings.splatShDegree,
+      actualShDegree: latest.actualShDegree,
+      sortDomainCount: this.sortedCount,
+      visibleSplatsP50: sample('visibleSplats', 'p50'),
+      overdrawRatioP50: sample('overdrawRatio', 'p50'),
+      orderMsP50: order.p50,
+      orderMsP95: order.p95,
+      sortMsP50: sort.p50,
+      sortMsP95: sort.p95,
+      uploadMsP50: upload.p50,
+      uploadMsP95: upload.p95,
+      sortsPerSec: duration > 0 ? this.sortCompletions / duration : latest.sortsPerSec,
+      sortSkipRatio: 1 - this.sortCompletions / this.splats.length,
+      orderStalenessP95: sample('orderStalenessFrames', 'p95'),
+      runOrderLabel: this.config.runOrderLabel,
+    } : undefined;
     return {
       config: this.config,
       settings: this.settings,
@@ -123,6 +186,8 @@ export class OrbitBenchmark {
       totalFrames: this.measuredFrames,
       frameTimeMs: { p50, p95, p99, mean, over33msCount },
       passGpuMs,
+      passExecutedCounts: this.executed,
+      splat,
       uncapturedErrorCount: this.counters.errors - this.initialCounters.errors,
       rtAllocationCount: this.counters.allocations,
       rtAllocationDelta: this.counters.allocations - this.initialCounters.allocations,

@@ -1,4 +1,4 @@
-import type { LimitsMode, PowerPreferenceMode, RenderHostMode, SceneMode } from '@webviewer/core';
+import type { LimitsMode, PowerPreferenceMode, RenderHostMode, SceneMode, SplatShDegree, SplatSortBackend, SplatSortKeyBits } from '@webviewer/core';
 
 export interface UrlOptions {
   host: RenderHostMode;
@@ -14,6 +14,13 @@ export interface UrlOptions {
   bench: boolean;
   warmup: number;
   duration: number;
+  splatCount: number;
+  sort: SplatSortBackend;
+  sortBits: SplatSortKeyBits;
+  sh: SplatShDegree;
+  sortThrottle: 0 | 30;
+  simulateInteraction: boolean;
+  runOrder?: string;
 }
 
 function numberParam(params: URLSearchParams, name: string, fallback: number, min: number, max: number): number {
@@ -41,7 +48,7 @@ export function parseUrlOptions(search: string): UrlOptions {
     host: host === 'main' ? 'main' : 'worker',
     limits: limits === 'default' ? 'default' : 'adapter',
     power: power === 'high' ? 'high' : 'low',
-    scene: scene === 'boxes' || scene === 'jitter' || scene === 'zfight' ? scene : 'points',
+    scene: scene === 'boxes' || scene === 'jitter' || scene === 'zfight' || scene === 'splats' || scene === 'splats_occluded' ? scene : 'points',
     points: Math.round(numberParam(params, 'points', 1_000_000, 100_000, 5_000_000)),
     boxes: Math.round(numberParam(params, 'boxes', 20_000, 10_000, 50_000)),
     pointSize: numberParam(params, 'pointSize', 2, 1, 8),
@@ -51,5 +58,12 @@ export function parseUrlOptions(search: string): UrlOptions {
     bench: params.get('bench') === 'orbit',
     warmup: Math.round(numberParam(params, 'warmup', 3, 0, 60)),
     duration: Math.round(numberParam(params, 'duration', 20, 1, 600)),
+    splatCount: Math.round(numberParam(params, 'splatCount', 1_000_000, 100_000, 2_500_000)),
+    sort: params.get('sort') === 'cpu' ? 'cpu' : 'gpu',
+    sortBits: params.get('sortBits') === '24' ? 24 : params.get('sortBits') === '32' ? 32 : 16,
+    sh: params.get('sh') === '3' ? 3 : 0,
+    sortThrottle: params.get('sortThrottle') === '30' ? 30 : 0,
+    simulateInteraction: booleanParam(params, 'simulateInteraction', false),
+    runOrder: params.has('runOrder') ? params.get('runOrder') ?? '' : undefined,
   };
 }

@@ -1,6 +1,6 @@
 import type { VramBreakdown } from '../api/types';
 
-export type ResourceCategory = 'render-target' | 'scene-mesh' | 'scene-points' | 'chunk-table' | 'metrics' | 'uniform';
+export type ResourceCategory = 'render-target' | 'scene-mesh' | 'scene-points' | 'chunk-table' | 'metrics' | 'uniform' | 'splat-arena' | 'splat-work';
 
 type TrackedResource = GPUBuffer | GPUTexture;
 
@@ -56,7 +56,7 @@ export class GpuResourceTracker {
     label: string, category: ResourceCategory, bytes: number, create: () => T,
   ): Promise<T> {
     if (this.disposed) throw new Error('GPU resource tracker is disposed.');
-    const guard = category === 'render-target' || bytes >= largeAllocationBytes;
+    const guard = category === 'render-target' || category === 'splat-arena' || category === 'splat-work' || bytes >= largeAllocationBytes;
     if (guard) this.device.pushErrorScope('out-of-memory');
     let resource: T;
     try {

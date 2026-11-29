@@ -36,6 +36,10 @@ export function TelemetryHud({ viewer, capabilities, jsHeapBytes }: TelemetryHud
         cpu: ms(telemetry.cpuEncodeMs), raf: ms(telemetry.rafIntervalMs),
         gpu: telemetry.gpuTotalMs === null ? `N/A (submit latency: ${ms(telemetry.submitLatencyMs)})` : ms(telemetry.gpuTotalMs),
         sceneGpu: ms(telemetry.passes.find((pass) => pass.name === 'scene')?.gpuMs ?? null),
+        splatOrderGpu: ms(telemetry.passes.find((pass) => pass.name === 'splatOrder')?.gpuMs ?? null),
+        splatSortGpu: ms(telemetry.passes.find((pass) => pass.name === 'splatSort')?.gpuMs ?? null),
+        splatProjectGpu: ms(telemetry.passes.find((pass) => pass.name === 'splatProject')?.gpuMs ?? null),
+        splatRasterGpu: ms(telemetry.passes.find((pass) => pass.name === 'splatRaster')?.gpuMs ?? null),
         upscaleGpu: ms(telemetry.passes.find((pass) => pass.name === 'upscale')?.gpuMs ?? null),
         overlayGpu: ms(telemetry.passes.find((pass) => pass.name === 'overlay')?.gpuMs ?? null),
         p50: ms(telemetry.frameTimeStats.p50Ms), p95: ms(telemetry.frameTimeStats.p95Ms), p99: ms(telemetry.frameTimeStats.p99Ms),
@@ -48,7 +52,15 @@ export function TelemetryHud({ viewer, capabilities, jsHeapBytes }: TelemetryHud
         errors: String(telemetry.uncapturedErrorCount), lastError: telemetry.lastError ?? 'none',
         lost: String(telemetry.deviceLostCount), recovered: String(telemetry.recoveredCount),
         diagnostics: telemetry.shaderDiagnostics.length ? telemetry.shaderDiagnostics.join(' | ') : 'none',
-        scene: settings.scene
+        scene: settings.scene,
+        splatTotal: telemetry.splat ? telemetry.splat.totalSplats.toLocaleString() : '-',
+        splatVisible: telemetry.splat ? `${telemetry.splat.visibleSplats.toLocaleString()} / ${telemetry.splat.culledSplats.toLocaleString()}` : '-',
+        splatArea: telemetry.splat ? `${telemetry.splat.quadAreaPx.toFixed(0)} px | ${telemetry.splat.overdrawRatio.toFixed(2)}x` : '-',
+        splatSh: telemetry.splat ? `SH${telemetry.splat.actualShDegree}${telemetry.splat.actualShDegree === settings.splatShDegree ? '' : ` (requested SH${settings.splatShDegree})`}` : '-',
+        splatSortUpload: telemetry.splat ? `${ms(telemetry.splat.sortMs)} | ${ms(telemetry.splat.uploadMs)}` : '-',
+        splatRateSkip: telemetry.splat ? `${telemetry.splat.sortsPerSec.toFixed(1)} / sec | ${(telemetry.splat.sortSkipRatio * 100).toFixed(1)}%` : '-',
+        splatStaleness: telemetry.splat ? String(telemetry.splat.orderStalenessFrames) : '-',
+        splatAsset: telemetry.splat?.loadedAssetName ?? '-',
       };
       for (const [key, value] of Object.entries(data)) {
         const node = root.querySelector<HTMLElement>(`[data-metric="${key}"]`);
@@ -90,7 +102,8 @@ export function TelemetryHud({ viewer, capabilities, jsHeapBytes }: TelemetryHud
       <StaticMetric label="subgroups" value={hasSubgroups ? 'Supported' : 'Unavailable'} />
       <StaticMetric label="Features requested / enabled" value={`${capabilities.requestedFeatures.length} / ${capabilities.enabledFeatures.length}`} />
     </div></section>
-    <section className="hud-section"><h3>Frame timing</h3><div className="metric-grid"><Metric label="CPU encode" id="cpu" /><Metric label="rAF interval" id="raf" /><Metric label="GPU total" id="gpu" /><Metric label="Scene pass" id="sceneGpu" /><Metric label="Upscale pass" id="upscaleGpu" /><Metric label="Overlay pass" id="overlayGpu" /><Metric label="p50" id="p50"/><Metric label="p95" id="p95"/><Metric label="p99" id="p99"/><Metric label="> 33 ms frames" id="slow"/></div><canvas className="sparkline" ref={sparkRef} width={260} height={44} aria-label="Recent frame time sparkline" /></section>
+    <section className="hud-section"><h3>Frame timing</h3><div className="metric-grid"><Metric label="CPU encode" id="cpu" /><Metric label="rAF interval" id="raf" /><Metric label="GPU total" id="gpu" /><Metric label="Scene pass" id="sceneGpu" /><Metric label="Splat order" id="splatOrderGpu" /><Metric label="Splat sort" id="splatSortGpu" /><Metric label="Splat project" id="splatProjectGpu" /><Metric label="Splat raster" id="splatRasterGpu" /><Metric label="Upscale pass" id="upscaleGpu" /><Metric label="Overlay pass" id="overlayGpu" /><Metric label="p50" id="p50"/><Metric label="p95" id="p95"/><Metric label="p99" id="p99"/><Metric label="> 33 ms frames" id="slow"/></div><canvas className="sparkline" ref={sparkRef} width={260} height={44} aria-label="Recent frame time sparkline" /></section>
+    <section className="hud-section"><h3>3DGS</h3><div className="metric-grid"><Metric label="Total" id="splatTotal"/><Metric label="Visible / Culled" id="splatVisible"/><Metric label="Quad area / Overdraw" id="splatArea"/><Metric label="Actual SH" id="splatSh"/><Metric label="Sort ms / Upload ms" id="splatSortUpload"/><Metric label="Sorts/sec / Skip %" id="splatRateSkip"/><Metric label="Order staleness (frames)" id="splatStaleness"/><Metric label="Loaded asset" id="splatAsset"/></div></section>
     <section className="hud-section"><h3>Workload</h3><div className="metric-grid"><Metric label="Scene" id="scene"/><Metric label="Draw calls" id="draws"/><Metric label="Vertices" id="vertices"/><Metric label="Instances" id="instances"/><Metric label="Points" id="points"/><Metric label="Canvas" id="canvas"/><Metric label="Internal" id="internal"/><Metric label="Scale" id="scale"/><Metric label="RT reallocations" id="rt"/></div></section>
     <section className="hud-section"><h3>Memory & recovery</h3><div className="metric-grid"><Metric label="Estimated VRAM" id="vram"/><Metric label="JS heap" id="heap"/><Metric label="Uncaptured errors" id="errors"/><Metric label="Device lost" id="lost"/><Metric label="Recoveries" id="recovered"/></div><p className="submetric" data-metric="vramCategories">none</p><p className="submetric error-text" data-metric="lastError">none</p><p className="submetric" data-metric="diagnostics">none</p></section>
     <div className="hud-actions"><button onClick={() => void copyCaps()}>Copy CapabilityReport JSON</button><button onClick={() => saveJson('webviewer-capabilities.json', capabilities)}>Download JSON</button></div>

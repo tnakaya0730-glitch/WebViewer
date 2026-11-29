@@ -35,3 +35,27 @@ describe('viewer settings validation', () => {
       .toMatchObject({ interactingScale: 0.67, continuous: false, useRtc: true });
   });
 });
+
+
+describe('splat settings', () => {
+  it('validates both scenes and defaults, clamps and rounds the synthetic count', () => {
+    const defaults = initialSettings({});
+    expect(defaults).toMatchObject({
+      splatCount: 1_000_000, splatSortBackend: 'gpu', splatSortKeyBits: 16, splatShDegree: 0, splatSortThrottleHz: 0,
+    });
+    const changed = mergeSettings(defaults, {
+      scene: 'splats_occluded', splatCount: 9_999_000, splatSortBackend: 'cpu',
+      splatSortKeyBits: 32, splatShDegree: 3, splatSortThrottleHz: 30,
+    });
+    expect(changed).toMatchObject({
+      scene: 'splats_occluded', splatCount: 2_500_000, splatSortBackend: 'cpu',
+      splatSortKeyBits: 32, splatShDegree: 3, splatSortThrottleHz: 30,
+    });
+    expect(mergeSettings(changed, { scene: 'splats', splatCount: 12 }).splatCount).toBe(100_000);
+    expect(mergeSettings(changed, { splatCount: 100_000.7 }).splatCount).toBe(100_001);
+    expect(mergeSettings(changed, {
+      scene: 'other', splatCount: NaN, splatSortBackend: 'worker', splatSortKeyBits: 8, splatShDegree: 2,
+      splatSortThrottleHz: 60,
+    } as unknown as Parameters<typeof mergeSettings>[1])).toEqual(changed);
+  });
+});

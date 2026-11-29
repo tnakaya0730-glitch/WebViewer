@@ -1,7 +1,7 @@
 import { initialSettings, mergeSettings } from '../api/settings';
 import type {
-  BenchmarkResult, CapabilityReport, FrameTelemetry, LimitsMode, PowerPreferenceMode, RenderHostMode,
-  SceneMode, ViewerCommand, ViewerController, ViewerSettings,
+  AssetLoadEvent, BenchmarkResult, CapabilityReport, FrameTelemetry, LimitsMode, PowerPreferenceMode, RenderHostMode,
+  SceneMode, SplatShDegree, SplatSortBackend, SplatSortKeyBits, ViewerCommand, ViewerController, ViewerSettings,
 } from '../api/types';
 import { emptyCapabilities, errorMessage, type DeviceOptions } from '../gpu/device';
 import { RenderEngine } from './renderEngine';
@@ -14,6 +14,11 @@ export interface ViewerInitOptions {
   limitsMode?: LimitsMode;
   powerPreference?: PowerPreferenceMode;
   initialScene?: SceneMode;
+  initialSplatCount?: number;
+  initialSplatSortBackend?: SplatSortBackend;
+  initialSplatSortKeyBits?: SplatSortKeyBits;
+  initialSplatShDegree?: SplatShDegree;
+  initialSplatSortThrottleHz?: 0 | 30;
   initialPointCount?: number;
   initialBoxCount?: number;
   initialScale?: number;
@@ -26,6 +31,7 @@ interface SharedViewer {
   latest: FrameTelemetry | null;
   references: number;
   telemetry: Set<(telemetry: FrameTelemetry) => void>;
+  assetLoads: Set<(event: AssetLoadEvent) => void>;
   benchmarks: Set<(result: BenchmarkResult) => void>;
   capabilities: Set<(capabilities: CapabilityReport) => void>;
   fatalListeners: Set<(reason: string) => void>;
@@ -43,6 +49,11 @@ export async function createViewer(options: ViewerInitOptions): Promise<ViewerCo
     const state: Omit<SharedViewer, 'host'> = {
       settings: initialSettings({
         scene: options.initialScene,
+        splatCount: options.initialSplatCount,
+        splatSortBackend: options.initialSplatSortBackend,
+        splatSortKeyBits: options.initialSplatSortKeyBits,
+        splatShDegree: options.initialSplatShDegree,
+        splatSortThrottleHz: options.initialSplatSortThrottleHz,
         pointCount: options.initialPointCount,
         boxCount: options.initialBoxCount,
         interactingScale: options.initialScale,
@@ -51,6 +62,7 @@ export async function createViewer(options: ViewerInitOptions): Promise<ViewerCo
       latest: null,
       references: 0,
       telemetry: new Set(),
+      assetLoads: new Set(),
       benchmarks: new Set(),
       capabilities: new Set(),
       fatalListeners: new Set(),
@@ -60,6 +72,9 @@ export async function createViewer(options: ViewerInitOptions): Promise<ViewerCo
       telemetry: (value) => {
         state.latest = value;
         for (const listener of state.telemetry) listener(value);
+      },
+      assetLoad: (value) => {
+        for (const listener of state.assetLoads) listener(value);
       },
       benchmark: (value) => {
         for (const listener of state.benchmarks) listener(value);
@@ -114,6 +129,7 @@ export async function createViewer(options: ViewerInitOptions): Promise<ViewerCo
     getSettings: () => ({ ...state.settings }),
     getLatestTelemetry: () => state.latest,
     onTelemetry: (listener) => subscribe(state.telemetry, listener),
+    onAssetLoad: (listener) => subscribe(state.assetLoads, listener),
     onBenchmarkComplete: (listener) => subscribe(state.benchmarks, listener),
     onCapabilities: (listener) => subscribe(state.capabilities, listener),
     onFatal(listener) {
@@ -151,10 +167,23 @@ async function startHost(options: ViewerInitOptions, settings: ViewerSettings, e
     const host = await startWorker(options.canvas, { ...deviceOptions, hostModeActual: 'worker' }, settings, events);
     if (host) return host;
   }
-  const host = new RenderEngine(deviceOptions, settings, events);
-  host.attach(options.canvas);
-  await host.initialize();
-  return host;
+  const sort = createSortWorker();
+  const host = new RenderEngine(deviceOptions, settings, events, sort?.port ?? null);
+  try {
+    host.attach(options.canvas);
+    await host.initialize();
+  } catch (error) {
+    sort?.dispose();
+    throw error;
+  }
+  return {
+    get capabilities() { return host.capabilities; },
+    dispatch: (command) => host.dispatch(command),
+    dispose() {
+      host.dispose();
+      sort?.dispose();
+    },
+  };
 }
 
 function waitForWorker<T extends 'ready' | 'attached'>(
@@ -193,21 +222,39 @@ function waitForWorker<T extends 'ready' | 'attached'>(
   });
 }
 
+function createSortWorker() {
+  if (typeof Worker === 'undefined' || typeof MessageChannel === 'undefined') return null;
+  let worker: Worker | null = null;
+  try {
+    worker = new Worker(new URL('../splat/splatSort.worker.ts', import.meta.url), { type: 'module' });
+    const { port1, port2 } = new MessageChannel();
+    worker.postMessage(port2, [port2]);
+    return { port: port1, dispose: () => { port1.close(); worker?.terminate(); } };
+  } catch {
+    worker?.terminate();
+    return null;
+  }
+}
+
 async function startWorker(
   canvas: HTMLCanvasElement, options: DeviceOptions, settings: ViewerSettings, events: HostEvents,
 ): Promise<RenderHost | null> {
   let transferred = false;
   let worker: Worker | null = null;
   let report: CapabilityReport | null = null;
+  let sort: ReturnType<typeof createSortWorker> = null;
   try {
     const thread = new Worker(new URL('./render.worker.ts', import.meta.url), { type: 'module' });
     worker = thread;
+    sort = createSortWorker();
+    const sortPort = sort?.port ?? null;
     const send = (message: HostToWorker, transfer?: Transferable[]) => thread.postMessage(message, transfer ?? []);
-    const ready = await waitForWorker(thread, 'ready', () => send({ type: 'boot', options, settings }));
+    const ready = await waitForWorker(thread, 'ready', () => send({ type: 'boot', options, settings, sortPort }, sortPort ? [sortPort] : []));
     let capabilities = ready.capabilities;
     report = capabilities;
     if (!capabilities.supported) {
       thread.terminate();
+      sort?.dispose();
       return null;
     }
     let attached = false;
@@ -216,6 +263,7 @@ async function startWorker(
       if (disposed || !capabilities.supported) return;
       capabilities = { ...capabilities, supported: false, reason };
       thread.terminate();
+      sort?.dispose();
       events.fatal(reason);
     };
     thread.addEventListener('message', ({ data }: MessageEvent<WorkerToHost>) => {
@@ -227,6 +275,7 @@ async function startWorker(
       }
       if (!attached) return;
       if (data.type === 'telemetry') events.telemetry(data.telemetry);
+      else if (data.type === 'assetLoad') events.assetLoad(data.event);
       else if (data.type === 'benchmark') events.benchmark(data.result);
       else if (data.type === 'failed') fail(data.reason);
     });
@@ -247,6 +296,7 @@ async function startWorker(
       },
       dispose() {
         disposed = true;
+        sort?.dispose();
         if (!capabilities.supported) return;
         const terminate = () => {
           clearTimeout(timeout);
@@ -261,6 +311,7 @@ async function startWorker(
     };
   } catch (error) {
     worker?.terminate();
+    sort?.dispose();
     if (!transferred) return null;
     const capabilities = { ...(report ?? emptyCapabilities(options)), supported: false, reason: errorMessage(error) };
     return { capabilities, dispatch() {}, dispose() {} };

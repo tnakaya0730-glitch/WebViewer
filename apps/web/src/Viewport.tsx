@@ -12,6 +12,7 @@ interface ViewportProps {
 export function Viewport({ options, onReady, onError }: ViewportProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [unsupported, setUnsupported] = useState('');
+  const [dragging, setDragging] = useState(false);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -34,6 +35,11 @@ export function Viewport({ options, onReady, onError }: ViewportProps) {
       initialBoxCount: options.boxes,
       initialScale: options.scale,
       continuous: options.continuous,
+      initialSplatCount: options.splatCount,
+      initialSplatSortBackend: options.sort,
+      initialSplatSortKeyBits: options.sortBits,
+      initialSplatShDegree: options.sh,
+      initialSplatSortThrottleHz: options.sortThrottle,
     }).then((controller) => {
       if (!active) { controller.dispose(); return; }
       viewer = controller;
@@ -43,7 +49,7 @@ export function Viewport({ options, onReady, onError }: ViewportProps) {
       if (!controller.capabilities.supported) {
         notifyError(controller.capabilities.reason ?? 'WebGPU is unavailable. Open this page in a WebGPU-compatible browser.');
       } else {
-        controller.dispatch({ type: 'setSettings', patch: { pointSizePx: options.pointSize, useRtc: options.rtc, continuous: options.continuous } });
+        controller.dispatch({ type: 'setSettings', patch: { scene: options.scene, pointSizePx: options.pointSize, useRtc: options.rtc, continuous: options.continuous, splatCount: options.splatCount, splatSortBackend: options.sort, splatSortKeyBits: options.sortBits, splatShDegree: options.sh, splatSortThrottleHz: options.sortThrottle } });
         setUnsupported('');
         onReady(controller);
       }
@@ -84,6 +90,22 @@ export function Viewport({ options, onReady, onError }: ViewportProps) {
     };
     const onDoubleClick = () => viewer?.dispatch({ type: 'cameraReset' });
     const onContext = (event: MouseEvent) => event.preventDefault();
+    const isSplatFile = (file: File) => /\.(ply|spz)$/i.test(file.name);
+    const onDragOver = (event: DragEvent) => {
+      if (!Array.from(event.dataTransfer?.items ?? []).some((item) => item.kind === 'file')) return;
+      event.preventDefault(); setDragging(true);
+    };
+    const onDragLeave = (event: DragEvent) => {
+      if (event.relatedTarget instanceof Node && canvas.contains(event.relatedTarget)) return;
+      setDragging(false);
+    };
+    const onDrop = (event: DragEvent) => {
+      event.preventDefault(); setDragging(false);
+      const file = Array.from(event.dataTransfer?.files ?? []).find(isSplatFile);
+      if (!viewer || !file) return;
+      viewer.dispatch({ type: 'setSettings', patch: { scene: 'splats' } });
+      viewer.dispatch({ type: 'loadSplatFile', name: file.name, file });
+    };
     const onKey = (event: KeyboardEvent) => {
       if (event.key.toLowerCase() === 'r' && !/input|textarea|select/i.test((event.target as HTMLElement | null)?.tagName ?? '')) viewer?.dispatch({ type: 'cameraReset' });
     };
@@ -94,6 +116,9 @@ export function Viewport({ options, onReady, onError }: ViewportProps) {
     canvas.addEventListener('wheel', onWheel, { passive: false });
     canvas.addEventListener('dblclick', onDoubleClick);
     canvas.addEventListener('contextmenu', onContext);
+    canvas.addEventListener('dragover', onDragOver);
+    canvas.addEventListener('dragleave', onDragLeave);
+    canvas.addEventListener('drop', onDrop);
     window.addEventListener('keydown', onKey);
     return () => {
       active = false;
@@ -106,6 +131,9 @@ export function Viewport({ options, onReady, onError }: ViewportProps) {
       canvas.removeEventListener('wheel', onWheel);
       canvas.removeEventListener('dblclick', onDoubleClick);
       canvas.removeEventListener('contextmenu', onContext);
+      canvas.removeEventListener('dragover', onDragOver);
+      canvas.removeEventListener('dragleave', onDragLeave);
+      canvas.removeEventListener('drop', onDrop);
       window.removeEventListener('keydown', onKey);
       viewer?.dispose();
     };
@@ -113,6 +141,7 @@ export function Viewport({ options, onReady, onError }: ViewportProps) {
 
   return <>
     <canvas ref={canvasRef} className="viewport-canvas" aria-label="WebGPU 3D viewer" />
+    {dragging && <div className="drop-hint">Drop a .ply or .spz file to load 3DGS</div>}
     {unsupported && <div className="notice unsupported"><strong>WebGPU unavailable</strong><span>{unsupported}</span><span>Check COOP / COEP headers and use a browser with WebGPU support.</span></div>}
   </>;
 }
