@@ -4,6 +4,6 @@
 
 | フェーズ | レポート | 主な成果物 | ステータス |
 |---|---|---|---|
-| **Phase 0-A** | [Phase 0-A 完了レポート](./phase-0a/report.md) | WebGPU 最小基盤・Reversed-Z・RTC・Worker RenderHost・ベンチマーク HUD・実画面スクショ 5 枚・ベンチマーク JSON | **完了（開発機 dGPU 検証済み／iGPU 実測待ち）** |
-| **Phase 0-B** | （予定）`./phase-0b/report.md` | 3DGS 前処理コンピュート ＋ GPU Radix Sort ＋ ラスタライズ単体ベンチマーク | 未着手 |
-| **Phase 0-C** | （予定）`./phase-0c/report.md` | 点群（COPC Octree）＋ 3D モデルバッチ化 ＋ 3 種深度合成・Arena/Page LRU | 未着手 |
+| **Phase 0-A** | [Phase 0-A 完了レポート](./phase-0a/report.md) | WebGPU 最小基盤・Reversed-Z・RTC・Worker RenderHost・ベンチマーク HUD・実画面スクショ 5 枚・ベンチマーク JSON | **完了（main マージ済み）** |
+| **Phase 0-B** | [Phase 0-B 完了レポート](./phase-0b/report.md) | 3DGS 前処理・GPU Radix Sort（CPU比 163倍高速）・Early-Z 合成・PLY/SPZ ローダ・実画面スクショ 4 枚・ベンチ 6 条件 | **完了（main マージ済み）** |
+| **Phase 0-C** | （予定）`./phase-0c/report.md` | 点群（COPC Octree・EDL）＋ 3D モデルバッチ化 ＋ 3 種深度合成・Arena/Page LRU | 次フェーズ |
