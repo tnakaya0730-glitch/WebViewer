@@ -1,0 +1,74 @@
+import { useState } from 'react';
+import type { BenchmarkConfig, SceneMode, ViewerController, ViewerSettings } from '@webviewer/core';
+import type { UrlOptions } from '../urlParams';
+import type { WebBenchmarkResult } from '../hooks/useBenchmarkProbe';
+
+interface ControlPanelProps {
+  viewer: ViewerController;
+  options: UrlOptions;
+  benchmarkResult: WebBenchmarkResult | null;
+  running: boolean;
+  onStartBenchmark: (config: BenchmarkConfig) => void;
+  onCancelBenchmark: () => void;
+}
+type SettingsPatch = Partial<ViewerSettings>;
+const scenes: SceneMode[] = ['points', 'boxes', 'jitter', 'zfight'];
+const scales = [0.5, 0.67, 0.75, 1];
+
+export function ControlPanel({ viewer, options, benchmarkResult, running, onStartBenchmark, onCancelBenchmark }: ControlPanelProps) {
+  const [open, setOpen] = useState(true);
+  const [settings, setSettings] = useState(() => viewer.getSettings());
+
+  function update(patch: SettingsPatch) {
+    viewer.dispatch({ type: 'setSettings', patch });
+    setSettings(viewer.getSettings());
+  }
+  function runBenchmark() {
+    const current = viewer.getSettings();
+    onStartBenchmark({
+      name: 'orbit', scene: current.scene, pointCount: current.pointCount, boxCount: current.boxCount,
+      scale: current.interactingScale, warmupSeconds: options.warmup, durationSeconds: options.duration,
+    });
+  }
+  function focusScene() {
+    const current = viewer.getSettings();
+    const offset = current.scene === 'jitter' ? current.jitterOffsetMeters : 0;
+    const span = current.scene === 'zfight' ? 5_100 : current.scene === 'jitter' ? 100 : 50;
+    viewer.dispatch({ type: 'cameraFocusAabb', min: [offset - span, -span, -span], max: [offset + span, span, span] });
+  }
+  function downloadResult() {
+    if (!benchmarkResult) return;
+    const url = URL.createObjectURL(new Blob([JSON.stringify(benchmarkResult, null, 2)], { type: 'application/json' }));
+    const link = document.createElement('a'); link.href = url; link.download = 'webviewer-benchmark.json'; link.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1_000);
+  }
+
+  return <aside className={`control-panel ${open ? '' : 'collapsed'}`}>
+    <button className="panel-toggle" onClick={() => setOpen((value) => !value)} aria-expanded={open}>{open ? 'Hide controls' : 'Controls'} <span>{open ? '-' : '+'}</span></button>
+    {open && <div className="panel-content">
+      <div className="panel-heading"><span className="eyebrow">WEBGPU LAB</span><h2>Viewer controls</h2></div>
+      <label>Scene<select value={settings.scene} onChange={(event) => update({ scene: event.target.value as SceneMode })}>{scenes.map((scene) => <option key={scene} value={scene}>{scene === 'points' ? 'Point cloud' : scene === 'boxes' ? 'Instanced boxes' : scene === 'jitter' ? '1e7 m jitter test' : '5 km / 1 cm Z-fight'}</option>)}</select></label>
+      <Slider label="Points" value={settings.pointCount} min={100_000} max={5_000_000} step={100_000} format={(value) => `${(value / 1_000_000).toFixed(1)} M`} onChange={(value) => update({ pointCount: value })}/>
+      <Slider label="Boxes" value={settings.boxCount} min={10_000} max={50_000} step={1_000} format={(value) => value.toLocaleString()} onChange={(value) => update({ boxCount: value })}/>
+      <Slider label="Point size" value={settings.pointSizePx} min={1} max={8} step={1} format={(value) => `${value} px`} onChange={(value) => update({ pointSizePx: value })}/>
+      <label>Quality preset<select value={settings.preset} onChange={(event) => update({ preset: event.target.value as ViewerSettings['preset'] })}><option value="performance">Performance</option><option value="balanced">Balanced</option><option value="quality">Quality</option></select></label>
+      <label>Interaction scale<select value={settings.interactingScale} onChange={(event) => update({ interactingScale: Number(event.target.value) })}>{scales.map((scale) => <option key={scale} value={scale}>{scale.toFixed(scale === 1 ? 1 : 2)}x</option>)}</select></label>
+      <Toggle label="Dynamic scale" checked={settings.dynamicScaleEnabled} onChange={(value) => update({ dynamicScaleEnabled: value })}/>
+      <Toggle label="Continuous rendering" checked={settings.continuous} onChange={(value) => update({ continuous: value })}/>
+      <Toggle label="RTC coordinates" checked={settings.useRtc} disabled={settings.scene !== 'jitter'} onChange={(value) => update({ useRtc: value })}/>
+      <label>Jitter offset<select value={settings.jitterOffsetMeters} disabled={settings.scene !== 'jitter'} onChange={(event) => update({ jitterOffsetMeters: Number(event.target.value) as 100_000 | 10_000_000 })}><option value={100_000}>1e5 m</option><option value={10_000_000}>1e7 m</option></select></label>
+      <div className="button-row"><button onClick={() => viewer.dispatch({ type: 'cameraReset' })}>Reset camera</button><button onClick={focusScene}>Focus</button></div>
+      <button className="recovery-button" onClick={() => viewer.dispatch({ type: 'destroyDeviceForTest' })}>Test device recovery</button>
+      <div className="benchmark-block"><div className="benchmark-title"><h3>Orbit benchmark</h3><span>{options.warmup}s warmup | {options.duration}s</span></div><div className="button-row"><button className="primary" onClick={runBenchmark} disabled={running}>Run</button><button onClick={onCancelBenchmark} disabled={!running}>Cancel</button></div>
+        {running && <p className="submetric">Benchmark running...</p>}
+        {benchmarkResult && <><p className="result-summary">p50 {benchmarkResult.frameTimeMs.p50.toFixed(2)} ms | p95 {benchmarkResult.frameTimeMs.p95.toFixed(2)} ms | p99 {benchmarkResult.frameTimeMs.p99.toFixed(2)} ms<br/>long tasks {benchmarkResult.longTaskSupported ? benchmarkResult.longTaskCount : 'N/A'} | hidden {benchmarkResult.hiddenDuringRun ? 'yes' : 'no'} | heap {benchmarkResult.jsHeapBytes === null ? 'N/A' : `${(benchmarkResult.jsHeapBytes / 1_048_576).toFixed(1)} MB`}<br/>{benchmarkResult.totalFrames.toLocaleString()} frames</p><button className="download-result" onClick={downloadResult}>Download benchmark JSON</button></>}
+      </div>
+    </div>}
+  </aside>;
+}
+function Slider({ label, value, min, max, step, format, onChange }: { label: string; value: number; min: number; max: number; step: number; format: (value: number) => string; onChange: (value: number) => void }) {
+  return <label className="slider-label"><span>{label}<strong>{format(value)}</strong></span><input type="range" min={min} max={max} step={step} value={value} onChange={(event) => onChange(Number(event.target.value))}/></label>;
+}
+function Toggle({ label, checked, disabled = false, onChange }: { label: string; checked: boolean; disabled?: boolean; onChange: (value: boolean) => void }) {
+  return <label className="toggle-row"><span>{label}</span><input type="checkbox" checked={checked} disabled={disabled} onChange={(event) => onChange(event.target.checked)}/></label>;
+}

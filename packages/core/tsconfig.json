@@ -1,0 +1,9 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "lib": ["ES2022", "WebWorker"],
+    "types": ["@webgpu/types"]
+  },
+  "include": ["src", "test/**/*.test.ts", "vitest.config.ts"],
+  "exclude": ["src/index.ts", "src/host/createViewer.ts"]
+}

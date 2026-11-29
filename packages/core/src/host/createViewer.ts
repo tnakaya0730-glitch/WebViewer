@@ -1,0 +1,268 @@
+import { initialSettings, mergeSettings } from '../api/settings';
+import type {
+  BenchmarkResult, CapabilityReport, FrameTelemetry, LimitsMode, PowerPreferenceMode, RenderHostMode,
+  SceneMode, ViewerCommand, ViewerController, ViewerSettings,
+} from '../api/types';
+import { emptyCapabilities, errorMessage, type DeviceOptions } from '../gpu/device';
+import { RenderEngine } from './renderEngine';
+import type { HostEvents, RenderHost } from './renderHost';
+import type { HostToWorker, WorkerToHost } from './workerProtocol';
+
+export interface ViewerInitOptions {
+  canvas: HTMLCanvasElement;
+  hostMode?: RenderHostMode;
+  limitsMode?: LimitsMode;
+  powerPreference?: PowerPreferenceMode;
+  initialScene?: SceneMode;
+  initialPointCount?: number;
+  initialBoxCount?: number;
+  initialScale?: number;
+  continuous?: boolean;
+}
+
+interface SharedViewer {
+  host: Promise<RenderHost>;
+  settings: ViewerSettings;
+  latest: FrameTelemetry | null;
+  references: number;
+  telemetry: Set<(telemetry: FrameTelemetry) => void>;
+  benchmarks: Set<(result: BenchmarkResult) => void>;
+  capabilities: Set<(capabilities: CapabilityReport) => void>;
+  fatalListeners: Set<(reason: string) => void>;
+  fatalReason: string | null;
+}
+
+// A mount may be restarted before async initialization resolves (for example, React Strict Mode).
+// Share the startup so the same canvas is transferred exactly once.
+const viewers = new WeakMap<HTMLCanvasElement, SharedViewer>();
+
+export async function createViewer(options: ViewerInitOptions): Promise<ViewerController> {
+  const { canvas } = options;
+  let shared = viewers.get(canvas);
+  if (!shared) {
+    const state: Omit<SharedViewer, 'host'> = {
+      settings: initialSettings({
+        scene: options.initialScene,
+        pointCount: options.initialPointCount,
+        boxCount: options.initialBoxCount,
+        interactingScale: options.initialScale,
+        continuous: options.continuous,
+      }),
+      latest: null,
+      references: 0,
+      telemetry: new Set(),
+      benchmarks: new Set(),
+      capabilities: new Set(),
+      fatalListeners: new Set(),
+      fatalReason: null,
+    };
+    const host = startHost(options, state.settings, {
+      telemetry: (value) => {
+        state.latest = value;
+        for (const listener of state.telemetry) listener(value);
+      },
+      benchmark: (value) => {
+        for (const listener of state.benchmarks) listener(value);
+      },
+      capabilities: (value) => {
+        for (const listener of state.capabilities) listener(value);
+      },
+      fatal: (reason) => {
+        state.fatalReason = reason;
+        for (const listener of state.fatalListeners) listener(reason);
+      },
+    });
+    shared = Object.assign(state, { host });
+    viewers.set(canvas, shared);
+  }
+
+  const state = shared;
+  state.references++;
+  let host: RenderHost;
+  try {
+    host = await state.host;
+  } catch (error) {
+    if (--state.references === 0) viewers.delete(canvas);
+    throw error;
+  }
+  let disposed = false;
+  const subscriptions = new Set<() => void>();
+  function subscribe<T>(listeners: Set<(value: T) => void>, listener: (value: T) => void): () => void {
+    if (disposed) return () => {};
+    const forward = (value: T) => {
+      try {
+        listener(value);
+      } catch (error) {
+        globalThis.reportError(error);
+      }
+    };
+    listeners.add(forward);
+    const unsubscribe = () => {
+      listeners.delete(forward);
+      subscriptions.delete(unsubscribe);
+    };
+    subscriptions.add(unsubscribe);
+    return unsubscribe;
+  }
+  return {
+    get capabilities() { return host.capabilities; },
+    dispatch(command) {
+      if (disposed) return;
+      if (command.type === 'setSettings') state.settings = mergeSettings(state.settings, command.patch);
+      host.dispatch(command);
+    },
+    getSettings: () => ({ ...state.settings }),
+    getLatestTelemetry: () => state.latest,
+    onTelemetry: (listener) => subscribe(state.telemetry, listener),
+    onBenchmarkComplete: (listener) => subscribe(state.benchmarks, listener),
+    onCapabilities: (listener) => subscribe(state.capabilities, listener),
+    onFatal(listener) {
+      const unsubscribe = subscribe(state.fatalListeners, listener);
+      const reason = state.fatalReason;
+      if (reason !== null) {
+        queueMicrotask(() => {
+          if (subscriptions.has(unsubscribe)) listener(reason);
+        });
+      }
+      return unsubscribe;
+    },
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      for (const unsubscribe of subscriptions) unsubscribe();
+      if (--state.references === 0) {
+        viewers.delete(canvas);
+        host.dispose();
+      }
+    },
+  };
+}
+
+async function startHost(options: ViewerInitOptions, settings: ViewerSettings, events: HostEvents): Promise<RenderHost> {
+  const requested = options.hostMode ?? 'worker';
+  const deviceOptions: DeviceOptions = {
+    hostModeRequested: requested,
+    hostModeActual: 'main',
+    limitsMode: options.limitsMode ?? 'adapter',
+    powerPreference: options.powerPreference ?? 'low',
+  };
+  if (requested === 'worker' && typeof Worker !== 'undefined' && typeof OffscreenCanvas !== 'undefined'
+    && typeof options.canvas.transferControlToOffscreen === 'function') {
+    const host = await startWorker(options.canvas, { ...deviceOptions, hostModeActual: 'worker' }, settings, events);
+    if (host) return host;
+  }
+  const host = new RenderEngine(deviceOptions, settings, events);
+  host.attach(options.canvas);
+  await host.initialize();
+  return host;
+}
+
+function waitForWorker<T extends 'ready' | 'attached'>(
+  worker: Worker, type: T, send: () => void,
+): Promise<Extract<WorkerToHost, { type: T }>> {
+  return new Promise((resolve, reject) => {
+    const cleanup = () => {
+      clearTimeout(timer);
+      worker.removeEventListener('message', onMessage);
+      worker.removeEventListener('error', onError);
+    };
+    const fail = (error: unknown) => {
+      cleanup();
+      reject(error);
+    };
+    const onMessage = ({ data }: MessageEvent<WorkerToHost>) => {
+      if (data.type === 'failed') {
+        fail(new Error(data.reason));
+      } else if (data.type === type) {
+        cleanup();
+        resolve(data as Extract<WorkerToHost, { type: T }>);
+      }
+    };
+    const onError = (event: ErrorEvent) => {
+      event.preventDefault();
+      fail(new Error(event.message || 'Could not load the rendering worker.'));
+    };
+    const timer = setTimeout(() => fail(new Error(`Rendering worker timed out waiting for ${type}.`)), 15_000);
+    worker.addEventListener('message', onMessage);
+    worker.addEventListener('error', onError);
+    try {
+      send();
+    } catch (error) {
+      fail(error);
+    }
+  });
+}
+
+async function startWorker(
+  canvas: HTMLCanvasElement, options: DeviceOptions, settings: ViewerSettings, events: HostEvents,
+): Promise<RenderHost | null> {
+  let transferred = false;
+  let worker: Worker | null = null;
+  let report: CapabilityReport | null = null;
+  try {
+    const thread = new Worker(new URL('./render.worker.ts', import.meta.url), { type: 'module' });
+    worker = thread;
+    const send = (message: HostToWorker, transfer?: Transferable[]) => thread.postMessage(message, transfer ?? []);
+    const ready = await waitForWorker(thread, 'ready', () => send({ type: 'boot', options, settings }));
+    let capabilities = ready.capabilities;
+    report = capabilities;
+    if (!capabilities.supported) {
+      thread.terminate();
+      return null;
+    }
+    let attached = false;
+    let disposed = false;
+    const fail = (reason: string) => {
+      if (disposed || !capabilities.supported) return;
+      capabilities = { ...capabilities, supported: false, reason };
+      thread.terminate();
+      events.fatal(reason);
+    };
+    thread.addEventListener('message', ({ data }: MessageEvent<WorkerToHost>) => {
+      if (disposed || !capabilities.supported) return;
+      if (data.type === 'capabilities') {
+        capabilities = data.capabilities;
+        events.capabilities(capabilities);
+        return;
+      }
+      if (!attached) return;
+      if (data.type === 'telemetry') events.telemetry(data.telemetry);
+      else if (data.type === 'benchmark') events.benchmark(data.result);
+      else if (data.type === 'failed') fail(data.reason);
+    });
+    await waitForWorker(thread, 'attached', () => {
+      const offscreen = canvas.transferControlToOffscreen();
+      transferred = true;
+      send({ type: 'attach', canvas: offscreen }, [offscreen]);
+    });
+    attached = true;
+    thread.addEventListener('error', (event) => {
+      event.preventDefault();
+      fail(event.message || 'The rendering worker stopped unexpectedly.');
+    });
+    return {
+      get capabilities() { return capabilities; },
+      dispatch(command: ViewerCommand) {
+        if (!disposed && capabilities.supported) send({ type: 'command', command });
+      },
+      dispose() {
+        disposed = true;
+        if (!capabilities.supported) return;
+        const terminate = () => {
+          clearTimeout(timeout);
+          thread.terminate();
+        };
+        const timeout = setTimeout(terminate, 1000);
+        thread.addEventListener('message', ({ data }: MessageEvent<WorkerToHost>) => {
+          if (data.type === 'disposed') terminate();
+        });
+        send({ type: 'dispose' });
+      },
+    };
+  } catch (error) {
+    worker?.terminate();
+    if (!transferred) return null;
+    const capabilities = { ...(report ?? emptyCapabilities(options)), supported: false, reason: errorMessage(error) };
+    return { capabilities, dispatch() {}, dispose() {} };
+  }
+}

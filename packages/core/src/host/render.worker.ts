@@ -1,0 +1,54 @@
+import { errorMessage } from '../gpu/device';
+import { RenderEngine } from './renderEngine';
+import type { HostToWorker, WorkerToHost } from './workerProtocol';
+
+interface WorkerEndpoint {
+  postMessage(message: WorkerToHost): void;
+  addEventListener(type: 'message', listener: (event: MessageEvent<HostToWorker>) => void): void;
+  close(): void;
+}
+
+const endpoint = globalThis as unknown as WorkerEndpoint;
+let engine: RenderEngine | null = null;
+
+async function receive(message: HostToWorker): Promise<void> {
+  switch (message.type) {
+    case 'boot':
+      engine = new RenderEngine(message.options, message.settings, {
+        telemetry: (telemetry) => endpoint.postMessage({ type: 'telemetry', telemetry }),
+        benchmark: (result) => endpoint.postMessage({ type: 'benchmark', result }),
+        capabilities: (capabilities) => endpoint.postMessage({ type: 'capabilities', capabilities }),
+      });
+      await engine.initialize(new OffscreenCanvas(1, 1));
+      endpoint.postMessage({ type: 'ready', capabilities: engine.capabilities });
+      break;
+    case 'attach':
+      if (!engine?.capabilities.supported) throw new Error('Worker WebGPU renderer is unavailable.');
+      engine.attach(message.canvas);
+      endpoint.postMessage({ type: 'attached' });
+      break;
+    case 'command':
+      try {
+        engine?.dispatch(message.command);
+      } catch (error) {
+        engine?.reportCommandError(error);
+      }
+      break;
+    case 'dispose':
+      try {
+        engine?.dispose();
+      } finally {
+        endpoint.postMessage({ type: 'disposed' });
+        endpoint.close();
+      }
+      break;
+  }
+}
+
+endpoint.addEventListener('message', ({ data }) => {
+  void receive(data).catch((error) => {
+    if (data.type === 'boot' || data.type === 'attach') {
+      endpoint.postMessage({ type: 'failed', reason: errorMessage(error) });
+    }
+  });
+});

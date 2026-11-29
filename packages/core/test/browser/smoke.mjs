@@ -1,0 +1,379 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { access, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { delimiter, join } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
+import { createServer } from 'vite';
+
+const coreRoot = fileURLToPath(new URL('../../', import.meta.url));
+const modes = ['worker', 'main', 'fallback'];
+
+async function chromePath() {
+  const { CHROME_PATH, LOCALAPPDATA, PATH, ProgramFiles } = process.env;
+  if (CHROME_PATH) {
+    await access(CHROME_PATH);
+    return CHROME_PATH;
+  }
+  const names = process.platform === 'win32'
+    ? ['chrome.exe', 'msedge.exe']
+    : ['google-chrome', 'google-chrome-stable', 'chromium', 'chromium-browser', 'microsoft-edge'];
+  const windowsRoots = [ProgramFiles, process.env['ProgramFiles(x86)'], LOCALAPPDATA].filter(Boolean);
+  const standard = process.platform === 'win32'
+    ? windowsRoots.flatMap((root) => [
+      join(root, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+      join(root, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+      join(root, 'Chromium', 'Application', 'chrome.exe'),
+    ])
+    : [
+      '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+      '/Applications/Chromium.app/Contents/MacOS/Chromium',
+    ];
+  const fromPath = (PATH ?? '').split(delimiter).filter(Boolean).flatMap((directory) =>
+    names.map((name) => join(directory.replace(/^"|"$/g, ''), name)));
+  for (const candidate of [...standard, ...fromPath]) {
+    try {
+      await access(candidate);
+      return candidate;
+    } catch {
+      // Try the next installation.
+    }
+  }
+  throw new Error('Chrome or Chromium was not found. Set CHROME_PATH to its executable.');
+}
+
+async function waitFor(action, description) {
+  const deadline = Date.now() + 10_000;
+  while (Date.now() < deadline) {
+    const value = await action();
+    if (value) return value;
+    await sleep(50);
+  }
+  throw new Error('Timed out waiting for ' + description);
+}
+
+async function connect(url) {
+  const socket = new WebSocket(url);
+  let nextId = 0;
+  const pending = new Map();
+  socket.addEventListener('message', ({ data }) => {
+    const message = JSON.parse(data);
+    const request = pending.get(message.id);
+    if (!request) return;
+    if (message.error) request.reject(new Error(message.error.message));
+    else request.resolve(message.result);
+  });
+  socket.addEventListener('close', () => {
+    for (const request of pending.values()) request.reject(new Error('Chrome DevTools disconnected.'));
+  });
+  await new Promise((resolve, reject) => {
+    socket.addEventListener('open', resolve, { once: true });
+    socket.addEventListener('error', reject, { once: true });
+  });
+  return {
+    send(method, params = {}) {
+      const id = ++nextId;
+      let timer;
+      return new Promise((resolve, reject) => {
+        timer = setTimeout(() => reject(new Error(method + ' timed out.')), 25_000);
+        pending.set(id, { resolve, reject });
+        socket.send(JSON.stringify({ id, method, params }));
+      }).finally(() => {
+        clearTimeout(timer);
+        pending.delete(id);
+      });
+    },
+    close: () => socket.close(),
+  };
+}
+
+// This function runs in the isolated test page through Chrome DevTools.
+async function runInBrowser(mode) {
+  const { createViewer } = await import('/src/index.ts');
+  const expect = (condition, message) => { if (!condition) throw new Error(message); };
+  const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  async function until(check, description) {
+    const deadline = performance.now() + 6000;
+    while (performance.now() < deadline) {
+      const value = check();
+      if (value) return value;
+      await pause(20);
+    }
+    throw new Error('Timed out waiting for ' + description);
+  }
+
+  let worker;
+  if (mode === 'worker') {
+    const NativeWorker = globalThis.Worker;
+    globalThis.Worker = class extends NativeWorker {
+      constructor(...args) {
+        super(...args);
+        worker = this;
+      }
+    };
+  } else if (mode === 'fallback') {
+    globalThis.Worker = undefined;
+    const requestAdapter = navigator.gpu?.requestAdapter.bind(navigator.gpu);
+    if (requestAdapter) {
+      navigator.gpu.requestAdapter = async (options) => {
+        const adapter = await requestAdapter(options);
+        if (adapter) {
+          const features = new Set(adapter.features);
+          features.delete('timestamp-query');
+          Object.defineProperty(adapter, 'features', { value: features });
+        }
+        return adapter;
+      };
+    }
+  }
+
+  const makeCanvas = () => {
+    const canvas = document.createElement('canvas');
+    canvas.width = 640;
+    canvas.height = 480;
+    document.body.append(canvas);
+    return canvas;
+  };
+  const canvas = makeCanvas();
+  const options = {
+    canvas, hostMode: mode === 'main' ? 'main' : 'worker', limitsMode: mode === 'main' ? 'default' : 'adapter',
+    initialScene: 'jitter', initialPointCount: 100_000, initialBoxCount: 10_000,
+  };
+  const [first, viewer] = await Promise.all([createViewer(options), createViewer(options)]);
+  first.dispose();
+  try {
+    const initialCaps = viewer.capabilities;
+    expect(initialCaps.supported, initialCaps.reason ?? 'No WebGPU adapter.');
+    expect(initialCaps.hostModeActual === (mode === 'worker' ? 'worker' : 'main'), 'Unexpected rendering host.');
+    expect(initialCaps.crossOriginIsolated, 'The test page must be cross-origin isolated.');
+    if (mode === 'fallback') expect(!initialCaps.timestampQuerySupported, 'Timestamp fallback was not exercised.');
+    const getFrame = (predicate, description) => until(() => {
+      const telemetry = viewer.getLatestTelemetry();
+      return telemetry && predicate(telemetry) ? telemetry : null;
+    }, description);
+    const idle = await getFrame((t) => t.submitsPerSec === 0 && t.resolution.rtAllocationCount > 0, 'initial frame');
+    let gridStripes;
+    if (mode === 'worker') {
+      function countGridStripes() {
+        const capture = new OffscreenCanvas(canvas.width, canvas.height);
+        const ctx = capture.getContext('2d');
+        ctx.drawImage(canvas, 0, 0);
+        // Between horizontal marks, each visible vertical tick contributes one colored run.
+        const row = ctx.getImageData(0, Math.floor(canvas.height / 2) + 6, canvas.width, 1).data;
+        let runs = 0;
+        let previous = false;
+        for (let i = 0; i < row.length; i += 4) {
+          const [r, g, b] = row.subarray(i, i + 3);
+          const marked = (r < 140 && g > 125 && b > 190) || (r > 200 && g > 140 && b < 140);
+          if (marked && !previous) runs++;
+          previous = marked;
+        }
+        return runs;
+      }
+      async function sampleGrid(jitterOffsetMeters, useRtc) {
+        const previous = viewer.getLatestTelemetry().timestamp;
+        viewer.dispatch({ type: 'setSettings', patch: { jitterOffsetMeters, useRtc } });
+        await getFrame((t) => t.timestamp > previous && t.submitsPerSec === 0, 'jitter grid update');
+        return countGridStripes();
+      }
+      gridStripes = {
+        rtc1e7: countGridStripes(),
+        naive1e7: await sampleGrid(10_000_000, false),
+        naive1e5: await sampleGrid(100_000, false),
+        rtc1e5: await sampleGrid(100_000, true),
+      };
+      expect(gridStripes.rtc1e7 >= 18 && gridStripes.rtc1e5 >= 18, 'RTC grid does not resolve the mm ticks.');
+      expect(gridStripes.naive1e5 > 0 && gridStripes.naive1e5 <= 4 && gridStripes.naive1e7 === 0,
+        'Naive f32 did not quantize and collapse the grid as expected.');
+    }
+    const orbitAt = performance.now();
+    viewer.dispatch({ type: 'pointerOrbit', dx: 12, dy: 8 });
+    await getFrame((t) => t.schedulerState === 'interacting' && t.resolution.activeScale === 0.75, 'interaction scale');
+    const settled = await getFrame(
+      (t) => t.schedulerState === 'idle' && !t.submitsPerSec && t.resolution.activeScale === 1,
+      'idle convergence',
+    );
+    expect(performance.now() - orbitAt < 500, 'Idle did not converge within 0.5 seconds.');
+    expect(settled.resolution.rtAllocationCount === idle.resolution.rtAllocationCount, 'Scale reallocated targets.');
+    const capsUpdates = [];
+    const fatalReasons = [];
+    viewer.onCapabilities((report) => capsUpdates.push(report));
+    viewer.onFatal((reason) => fatalReasons.push(reason));
+
+    if (mode === 'worker') {
+      viewer.dispatch({ type: 'cameraFocusAabb', min: null, max: [0, 0, 0] });
+      await getFrame((t) => t.lastError, 'ordinary worker command error');
+      expect(fatalReasons.length === 0, 'An ordinary command error stopped the Worker.');
+    }
+
+    viewer.dispatch({ type: 'resize', width: 640, height: 440, dpr: 1.5 });
+    const resized = await getFrame((t) => t.resolution.canvasHeight === 440, 'resized targets');
+    expect(resized.resolution.rtAllocationCount === idle.resolution.rtAllocationCount + 1, 'Unexpected resize count.');
+
+    const pointCount = mode === 'main' ? 5_000_000 : 100_000;
+    const boxCount = mode === 'main' ? 50_000 : 10_000;
+    viewer.dispatch({ type: 'setSettings', patch: { scene: 'boxes', boxCount } });
+    await getFrame((t) => t.counts.instances === boxCount, 'box instances');
+    viewer.dispatch({
+      type: 'setSettings', patch: { scene: 'points', pointCount, interactingScale: 0.5, pointSizePx: 1, jitterOffsetMeters: 100_000 },
+    });
+    const points = await getFrame((t) => t.counts.points === pointCount, 'vertex-pulled points');
+    expect(points.vram.byCategory['scene-points'] === pointCount * 16, 'Point memory was not tracked.');
+    if (!initialCaps.timestampQuerySupported) {
+      await getFrame((t) => t.submitLatencyMs > 0, 'queue latency fallback');
+    }
+
+    function benchmark(config) {
+      const promise = new Promise((resolve) => {
+        const unsubscribe = viewer.onBenchmarkComplete((result) => {
+          unsubscribe();
+          resolve(result);
+        });
+      });
+      viewer.dispatch({ type: 'startBenchmark', config });
+      return promise;
+    }
+    const config = {
+      name: 'orbit', scene: 'jitter', pointCount: 100_000, boxCount: 10_000, scale: 0.5,
+      warmupSeconds: 0.05, durationSeconds: 0.35,
+    };
+    const run = benchmark(config);
+    const result = await run;
+    expect(result.totalFrames > 1 && result.frameTimeMs.p95 > 0, 'The benchmark had too few samples.');
+    expect(result.settings.scene === 'jitter' && result.settings.continuous && result.settings.interactingScale === 0.5 &&
+      result.settings.jitterOffsetMeters === 100_000, 'Benchmark settings are incomplete.');
+    const { resolution } = result;
+    expect(resolution.canvasWidth === 640 && resolution.canvasHeight === 440 &&
+      resolution.internalWidth === 320 && resolution.internalHeight === 220 && resolution.dpr === 1.5,
+    'Benchmark resolution is incorrect.');
+    expect(result.rtAllocationDelta === 0 && !result.deviceLostDuringRun, 'Unexpected benchmark allocation or device loss.');
+    expect(result.uncapturedErrorCount === 0, 'Unexpected uncaptured GPU error during the benchmark.');
+    expect((result.passGpuMs.scene.p95 !== null) === initialCaps.timestampQuerySupported, 'Timestamp reporting is incorrect.');
+
+    const withLoss = benchmark({ ...config, scale: 0.67, durationSeconds: 0.65 });
+    await getFrame((t) => t.schedulerState === 'continuous' && t.resolution.activeScale === 0.67, 'benchmark before loss');
+    viewer.dispatch({ type: 'destroyDeviceForTest' });
+    const recovered = await getFrame((t) => t.recoveredCount === 1 && t.deviceLostCount === 1, 'recovered device');
+    expect(capsUpdates.length === 1 && viewer.capabilities === capsUpdates[0] &&
+      initialCaps !== viewer.capabilities && viewer.capabilities.supported, 'Capabilities were not refreshed on recovery.');
+    expect(recovered.uncapturedErrorCount === 0 && recovered.shaderDiagnostics.length === 0, 'GPU validation or shader error.');
+    const lossResult = await withLoss;
+    expect(lossResult.rtAllocationDelta === 1 && lossResult.deviceLostDuringRun, 'The benchmark lost its recovery metadata.');
+
+    if (mode === 'worker') {
+      worker.dispatchEvent(new MessageEvent('message', { data: { type: 'failed', reason: 'smoke: fatal worker message' } }));
+      expect(fatalReasons.length === 1 && !viewer.capabilities.supported &&
+        fatalReasons[0] === viewer.capabilities.reason, 'Fatal worker failures did not notify independently.');
+      expect(capsUpdates.length === 1, 'Fatal worker failures leaked into capability notifications.');
+
+      const errorViewer = await createViewer({ ...options, canvas: makeCanvas() });
+      try {
+        const reason = new Promise((resolve) => errorViewer.onFatal(resolve));
+        worker.dispatchEvent(new ErrorEvent('error', { message: 'smoke: worker error event', cancelable: true }));
+        expect(await reason === 'smoke: worker error event' && !errorViewer.capabilities.supported, 'Worker error was not fatal.');
+      } finally {
+        errorViewer.dispose();
+      }
+    }
+
+    return {
+      host: initialCaps.hostModeActual, limits: initialCaps.limitsMode, timestampQuery: initialCaps.timestampQuerySupported,
+      pointCount, boxCount, frames: result.totalFrames, resolution,
+      gridStripes,
+      capabilityUpdates: capsUpdates.length, recovered: recovered.recoveredCount, uncapturedErrors: recovered.uncapturedErrorCount,
+    };
+  } finally {
+    viewer.dispose();
+  }
+}
+
+async function main() {
+  const executable = await chromePath();
+  const profile = await mkdtemp(join(tmpdir(), 'webviewer-core-smoke-'));
+  let server;
+  let chrome;
+  let exited;
+  let cdp;
+  try {
+    server = await createServer({
+      root: coreRoot,
+      configFile: false,
+      plugins: [{
+        name: 'core-smoke-page',
+        configureServer(vite) {
+          vite.middlewares.use('/__core_smoke__', (_request, response) => {
+            response.setHeader('Content-Type', 'text/html');
+            response.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
+            response.setHeader('Cross-Origin-Embedder-Policy', 'require-corp');
+            response.end('<!doctype html><html><body></body></html>');
+          });
+        },
+      }],
+      server: {
+        host: '127.0.0.1', watch: null, hmr: false,
+        headers: { 'Cross-Origin-Opener-Policy': 'same-origin', 'Cross-Origin-Embedder-Policy': 'require-corp' },
+      },
+    });
+    await server.listen();
+    const vitePort = server.httpServer.address().port;
+    chrome = spawn(executable, [
+      '--headless=new', '--no-first-run', '--no-default-browser-check', '--enable-unsafe-webgpu',
+      '--disable-background-timer-throttling', '--disable-renderer-backgrounding', '--use-gpu-in-tests',
+      '--ignore-gpu-blocklist', '--remote-debugging-port=0', '--window-size=900,700',
+      '--user-data-dir=' + profile, 'about:blank',
+    ], { stdio: 'ignore', windowsHide: true });
+    let chromeError;
+    exited = new Promise((resolve) => {
+      chrome.once('exit', resolve);
+      chrome.once('error', (error) => { chromeError = error; resolve(); });
+    });
+    const devTools = await waitFor(async () => {
+      if (chromeError) throw chromeError;
+      return readFile(join(profile, 'DevToolsActivePort'), 'utf8').catch(() => null);
+    }, 'Chrome DevTools');
+    const devToolsPort = Number(devTools.split(/\r?\n/)[0]);
+    const targets = await (await fetch('http://127.0.0.1:' + devToolsPort + '/json/list')).json();
+    const target = targets.find((entry) => entry.type === 'page');
+    assert.ok(target, 'Chrome DevTools did not expose a page.');
+    cdp = await connect(target.webSocketDebuggerUrl);
+    for (const mode of modes) {
+      const url = 'http://127.0.0.1:' + vitePort + '/__core_smoke__?mode=' + mode;
+      const response = await fetch(url);
+      assert.ok(response.ok, `Smoke test server returned HTTP ${response.status} for ${url}`);
+      const navigation = await cdp.send('Page.navigate', { url });
+      assert.equal(navigation.errorText, undefined, `Chrome could not navigate to ${url}: ${navigation.errorText}`);
+      await waitFor(async () => {
+        const evaluation = await cdp.send('Runtime.evaluate', {
+          expression: `location.search === '?mode=${mode}' && document.readyState !== 'loading'`,
+          returnByValue: true,
+        });
+        return evaluation.result.value === true;
+      }, mode + ' page');
+      const evaluation = await cdp.send('Runtime.evaluate', {
+        expression: '(' + runInBrowser.toString() + ')(' + JSON.stringify(mode) + ')',
+        awaitPromise: true, returnByValue: true,
+      });
+      if (evaluation.exceptionDetails) {
+        throw new Error(mode + ': ' + (evaluation.exceptionDetails.exception?.description ?? evaluation.exceptionDetails.text));
+      }
+      console.log(mode, JSON.stringify(evaluation.result.value));
+    }
+  } finally {
+    if (cdp) {
+      await cdp.send('Browser.close').catch(() => {});
+      cdp.close();
+    }
+    if (chrome && exited) {
+      const stopped = await Promise.race([exited.then(() => true), sleep(2500, false)]);
+      if (!stopped) {
+        chrome.kill();
+        await exited;
+      }
+    }
+    await server?.close();
+    await rm(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+}
+
+await main();
