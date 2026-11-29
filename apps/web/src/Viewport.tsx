@@ -49,7 +49,7 @@ export function Viewport({ options, onReady, onError }: ViewportProps) {
       if (!controller.capabilities.supported) {
         notifyError(controller.capabilities.reason ?? 'WebGPU is unavailable. Open this page in a WebGPU-compatible browser.');
       } else {
-        controller.dispatch({ type: 'setSettings', patch: { scene: options.scene, pointSizePx: options.pointSize, useRtc: options.rtc, continuous: options.continuous, splatCount: options.splatCount, splatSortBackend: options.sort, splatSortKeyBits: options.sortBits, splatShDegree: options.sh, splatSortThrottleHz: options.sortThrottle } });
+        controller.dispatch({ type: 'setSettings', patch: { scene: options.scene, pointSizePx: options.pointSize, useRtc: options.rtc, continuous: options.continuous, splatCount: options.splatCount, splatSortBackend: options.sort, splatSortKeyBits: options.sortBits, splatShDegree: options.sh, splatSortThrottleHz: options.sortThrottle, edlEnabled: options.edlEnabled, edlStrength: options.edlStrength, edlRadiusPx: options.edlRadiusPx, vramBudgetMb: options.vramBudgetMb, pointBudget: options.pointBudget, pointSsePx: options.pointSsePx, tileSsePx: options.tileSsePx } });
         setUnsupported('');
         onReady(controller);
       }
@@ -90,7 +90,7 @@ export function Viewport({ options, onReady, onError }: ViewportProps) {
     };
     const onDoubleClick = () => viewer?.dispatch({ type: 'cameraReset' });
     const onContext = (event: MouseEvent) => event.preventDefault();
-    const isSplatFile = (file: File) => /\.(ply|spz)$/i.test(file.name);
+    const isSupportedFile = (file: File) => /\.(ply|spz|glb)$/i.test(file.name);
     const onDragOver = (event: DragEvent) => {
       if (!Array.from(event.dataTransfer?.items ?? []).some((item) => item.kind === 'file')) return;
       event.preventDefault(); setDragging(true);
@@ -101,10 +101,15 @@ export function Viewport({ options, onReady, onError }: ViewportProps) {
     };
     const onDrop = (event: DragEvent) => {
       event.preventDefault(); setDragging(false);
-      const file = Array.from(event.dataTransfer?.files ?? []).find(isSplatFile);
+      const file = Array.from(event.dataTransfer?.files ?? []).find(isSupportedFile);
       if (!viewer || !file) return;
-      viewer.dispatch({ type: 'setSettings', patch: { scene: 'splats' } });
-      viewer.dispatch({ type: 'loadSplatFile', name: file.name, file });
+      if (/\.glb$/i.test(file.name)) {
+        viewer.dispatch({ type: 'setSettings', patch: { scene: 'city_hlod' } });
+        viewer.dispatch({ type: 'loadGlbFile', name: file.name, file });
+      } else {
+        viewer.dispatch({ type: 'setSettings', patch: { scene: 'splats' } });
+        viewer.dispatch({ type: 'loadSplatFile', name: file.name, file });
+      }
     };
     const onKey = (event: KeyboardEvent) => {
       if (event.key.toLowerCase() === 'r' && !/input|textarea|select/i.test((event.target as HTMLElement | null)?.tagName ?? '')) viewer?.dispatch({ type: 'cameraReset' });
@@ -141,7 +146,7 @@ export function Viewport({ options, onReady, onError }: ViewportProps) {
 
   return <>
     <canvas ref={canvasRef} className="viewport-canvas" aria-label="WebGPU 3D viewer" />
-    {dragging && <div className="drop-hint">Drop a .ply or .spz file to load 3DGS</div>}
+    {dragging && <div className="drop-hint">Drop a .ply or .spz file to load 3DGS, or a .glb file to load City HLOD</div>}
     {unsupported && <div className="notice unsupported"><strong>WebGPU unavailable</strong><span>{unsupported}</span><span>Check COOP / COEP headers and use a browser with WebGPU support.</span></div>}
   </>;
 }

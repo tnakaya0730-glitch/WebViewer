@@ -59,7 +59,7 @@ export async function verifySplatPixels(device, tracker, diagnostics) {
   const surface = new OffscreenCanvas(width, height);
   const renderer = new Renderer(device, navigator.gpu.getPreferredCanvasFormat(), null, false, () => {});
   const camera = new Camera64();
-  const settings = initialSettings({ scene: 'splats', splatCount: 100000, splatSortThrottleHz: 30 });
+  const settings = initialSettings({ scene: 'splats', splatCount: 100000, splatSortThrottleHz: 30, edlEnabled: false });
   let colorRead;
   let orderRead;
   let pageRead;
@@ -71,7 +71,7 @@ export async function verifySplatPixels(device, tracker, diagnostics) {
     pageRead = await makeBuffer('PageTable validation', 65536);
     const capture = async (readOrder = false) => {
       const cmd = device.createCommandEncoder();
-      cmd.copyTextureToBuffer({ texture: renderer.targets.color }, {
+      cmd.copyTextureToBuffer({ texture: renderer.targets.colors[0] }, {
         buffer: colorRead, bytesPerRow: width * 4,
       }, [width, height]);
       if (readOrder) {
@@ -139,7 +139,8 @@ export async function verifySplatPixels(device, tracker, diagnostics) {
     expect(reused.rgba.some((value, i) => value !== before.rgba[i]), 'The skipped frame did not reproject the camera motion.');
     if (device.features.has('timestamp-query')) {
       const { passes } = await skipped.timing;
-      expect(passes.length === 7 && passes.find((pass) => pass.name === 'splatOrder').gpuMs === null &&
+      expect(passes.length === 8 && passes.find((pass) => pass.name === 'edl').gpuMs === null &&
+        passes.find((pass) => pass.name === 'splatOrder').gpuMs === null &&
         passes.find((pass) => pass.name === 'splatSort').gpuMs === null &&
         passes.find((pass) => pass.name === 'splatProject').gpuMs !== null, 'Skipped stages appeared in timestamp readback.');
     }

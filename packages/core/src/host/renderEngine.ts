@@ -13,6 +13,13 @@ import { loadSplatFile, SplatLoadError } from '../splat/loaders';
 import { isSplatScene, type SplatDataset } from '../splat/syntheticSplats';
 import { RenderScheduler } from '../scheduler/renderScheduler';
 import type { HostEvents, RenderHost } from './renderHost';
+import { SceneAssetError } from '../scene/assetError';
+import { boundingSphere } from '../scene/streamingGeometry';
+import type { SceneAssets } from '../scene/streamingScene';
+import type { MeshNode } from '../mesh/tilesetLoader';
+import { FeatureIds } from '../mesh/featureState';
+import { resolveCopcColorShift, type LazChunkDecoder } from '../pointcloud/copcLoader';
+import { DecodePool } from '../workers/decode';
 
 const rateWindowMs = 250;
 const reportIntervalMs = 250;
@@ -49,6 +56,7 @@ export class RenderEngine implements RenderHost {
   private busy = false;
   private blockedUntil = 0;
   private rtAllocationCount = 0;
+  private arenaReallocationCount = 0;
   private lostCount = 0;
   private recoveredCount = 0;
   private awaitingRecoveryFrame = false;
@@ -56,6 +64,11 @@ export class RenderEngine implements RenderHost {
   private lastError: string | null = null;
   private diagnostics: string[] = [];
   private loaded: SplatDataset | null = null;
+  private assets: SceneAssets = { point: null, mesh: null };
+  private featureHighlight: number | null = null;
+  private readonly featureIds = new FeatureIds();
+  private readonly decoder: DecodePool;
+  private readonly sceneLoads = new Map<keyof SceneAssets, AbortController>();
   private loadRevision = 0;
   private sortRevision = 0;
   private sortedRevision = -1;
@@ -65,7 +78,11 @@ export class RenderEngine implements RenderHost {
     private settings: ViewerSettings,
     private readonly events: Omit<HostEvents, 'fatal'>,
     private readonly sortPort: MessagePort | null,
+    decodePorts: MessagePort[] = [],
+    private readonly assetBaseUrl = globalThis.location.href,
+    private readonly laz?: LazChunkDecoder,
   ) {
+    this.decoder = new DecodePool(decodePorts);
     this.capabilityReport = emptyCapabilities(options);
     resetSyntheticCamera(this.camera, settings);
     this.scheduler.setContinuous(settings.continuous);
@@ -155,6 +172,27 @@ export class RenderEngine implements RenderHost {
       case 'loadSplatFile':
         void this.loadAsset(command.name, command.file);
         break;
+      case 'loadGlbFile':
+      case 'loadCopcUrl':
+      case 'loadTilesetUrl':
+        void this.loadSceneAsset(command);
+        break;
+      case 'clearLoadedSceneAssets':
+        for (const controller of this.sceneLoads.values()) controller.abort();
+        this.sceneLoads.clear();
+        this.assets = { point: null, mesh: null };
+        this.featureHighlight = null;
+        this.resetCamera(this.settings);
+        this.sortRevision++;
+        this.scheduler.invalidate('data', now);
+        break;
+      case 'setFeatureHighlight':
+        if (command.featureId === null || (Number.isSafeInteger(command.featureId) &&
+            command.featureId >= 0 && command.featureId <= 0xffffffff)) {
+          this.featureHighlight = command.featureId;
+          this.scheduler.invalidate('settings', now);
+        }
+        break;
       case 'clearLoadedSplat':
         this.loadRevision++;
         if (this.loaded) {
@@ -178,6 +216,58 @@ export class RenderEngine implements RenderHost {
     resetSyntheticCamera(this.camera, settings);
     if (this.loaded && isSplatScene(settings.scene)) {
       this.camera.focusAabb(this.loaded.bounds.min, this.loaded.bounds.max, this.width / this.height);
+    }
+    const bounds = this.assets.mesh?.bounds ?? this.assets.point?.root.bounds;
+    if (bounds) this.camera.focusAabb(bounds.min, bounds.max, this.width / this.height);
+  }
+
+  private async loadSceneAsset(command: Extract<ViewerCommand, { type: 'loadGlbFile' | 'loadCopcUrl' | 'loadTilesetUrl' }>): Promise<void> {
+    const kind = command.type === 'loadCopcUrl' ? 'point' : 'mesh';
+    this.sceneLoads.get(kind)?.abort();
+    const controller = new AbortController();
+    this.sceneLoads.set(kind, controller);
+    const { signal } = controller;
+    const name = command.type === 'loadGlbFile' ? command.name : command.url;
+    const startedAt = performance.now();
+    try {
+      let next: Partial<SceneAssets>;
+      let warning: string | undefined;
+      if (command.type === 'loadGlbFile') {
+        if (!/\.glb$/i.test(command.name)) throw new SceneAssetError('unsupported_format', 'Expected a .glb file.');
+        const tileUri = 'file:' + command.name;
+        const mesh = await this.decoder.decode({ type: 'mesh', chunk: { kind: 'file', tileUri, file: command.file },
+          bounds: { min: [0, 0, 0], max: [0, 0, 0] } }, signal);
+        const root: MeshNode = { id: tileUri, bounds: mesh.bounds, sphere: boundingSphere(mesh.bounds), lodLevel: 0, error: 0,
+          content: { kind: 'decoded', mesh, tileUri }, children: [] };
+        next = { mesh: root };
+      } else {
+        let url: string;
+        try { url = new URL(command.url, this.assetBaseUrl).href; } catch {
+          throw new SceneAssetError('network', 'Invalid asset URL.');
+        }
+        if (command.type === 'loadCopcUrl') {
+          const point = await this.decoder.decode({ type: 'copc', url }, signal);
+          if (this.laz) await resolveCopcColorShift(point, this.laz, signal);
+          else warning = 'COPC hierarchy loaded. An LAZ decoder is required to render points.';
+          next = { point };
+        } else {
+          next = { mesh: await this.decoder.decode({ type: 'tileset', url }, signal) };
+        }
+      }
+      if (this.disposed || signal.aborted) return;
+      this.assets = { ...this.assets, ...next };
+      const bounds = next.mesh?.bounds ?? next.point?.root.bounds;
+      if (bounds) this.camera.focusAabb(bounds.min, bounds.max, this.width / this.height);
+      this.sortRevision++;
+      this.scheduler.invalidate('data', performance.now());
+      this.schedule();
+      this.events.assetLoad({ ok: true, name, bounds, warning, parseMs: performance.now() - startedAt });
+    } catch (error) {
+      if (!this.disposed && !signal.aborted) {
+        this.events.assetLoad({ ok: false, name, code: error instanceof SceneAssetError ? error.code : 'bad_header', message: errorMessage(error) });
+      }
+    } finally {
+      if (this.sceneLoads.get(kind) === controller) this.sceneLoads.delete(kind);
     }
   }
 
@@ -224,6 +314,8 @@ export class RenderEngine implements RenderHost {
     current?.dispose();
     current?.device.destroy();
     this.sortPort?.close();
+    for (const controller of this.sceneLoads.values()) controller.abort();
+    this.decoder.dispose();
   }
 
   private async openRenderer(probe: GpuCanvasSurface | null): Promise<CapabilityReport> {
@@ -240,7 +332,21 @@ export class RenderEngine implements RenderHost {
       report.crossOriginIsolated && report.hostModeActual === 'worker', () => {
         this.scheduler.invalidate('data', performance.now());
         this.schedule();
-      });
+      }, {
+        decoder: this.decoder,
+        laz: this.laz,
+        ids: this.featureIds,
+        ready: () => {
+          if (this.disposed) return;
+          this.scheduler.invalidate('data', performance.now());
+          this.schedule();
+        },
+        error: (content, error) => {
+          if (this.disposed) return;
+          const name = content.kind === 'copc' ? content.url : 'tileUri' in content ? content.tileUri : 'Synthetic point octree';
+          this.events.assetLoad({ ok: false, name, code: error instanceof SceneAssetError ? error.code : 'bad_header', message: errorMessage(error) });
+        },
+      }, this.arenaReallocationCount);
     const diagnostics: string[] = [];
     device.addEventListener('uncapturederror', (event) => {
       if (this.disposed) return;
@@ -274,6 +380,7 @@ export class RenderEngine implements RenderHost {
   private async recover(lost: Renderer, info: GPUDeviceLostInfo): Promise<void> {
     if (this.disposed || this.renderer !== lost) return;
     this.lostCount++;
+    this.arenaReallocationCount = lost.arenaReallocationCount;
     this.lastError = `Device lost (${info.reason})${info.message ? ': ' + info.message : ''}`;
     this.renderer = null;
     this.sortRevision++;
@@ -361,12 +468,13 @@ export class RenderEngine implements RenderHost {
       const height = Math.min(limit, this.height);
       const dpr = this.dpr;
       const loaded = this.loaded;
+      const assets = this.assets;
       const revision = this.sortRevision;
-      if (!renderer.isPrepared(width, height, settings, loaded)) {
-        if (await renderer.prepare(width, height, settings, canvas, loaded, this.diagnostics)) this.rtAllocationCount++;
+      if (!renderer.isPrepared(width, height, settings, loaded, assets)) {
+        if (await renderer.prepare(width, height, settings, canvas, loaded, this.diagnostics, assets)) this.rtAllocationCount++;
       }
       if (this.disposed || renderer !== this.renderer || benchmark !== this.benchmark) return;
-      if ((!benchmark && settings !== this.settings) || loaded !== this.loaded) return;
+      if ((!benchmark && settings !== this.settings) || loaded !== this.loaded || assets !== this.assets) return;
       const frameAt = performance.now();
       if (benchmark && !benchmark.beforeFrame(frameAt)) {
         this.benchmark = null;
@@ -385,7 +493,7 @@ export class RenderEngine implements RenderHost {
       );
       this.frame = renderer.render(
         benchmark?.camera ?? this.camera, settings, activeScale, frameAt, state,
-        benchmark?.config.simulateInteraction === true, revision !== this.sortedRevision,
+        benchmark?.config.simulateInteraction === true, revision !== this.sortedRevision, assets, this.featureHighlight,
       );
       this.sortedRevision = revision;
       const submittedAt = performance.now();
@@ -405,7 +513,7 @@ export class RenderEngine implements RenderHost {
       this.lastFrameState = state;
       this.recordSubmit(submittedAt);
       const measured = benchmark?.recordFrame(frameAt, renderer.allocationBytes, this.frame.resolution, dpr,
-        this.frame.passMask, renderer.splatTelemetry(this.frame), renderer.splatSortedCount(this.frame), this.frame.splatOrderUpdated);
+        this.frame.passMask, renderer.splatTelemetry(this.frame), renderer.splatSortedCount(this.frame), this.frame.splatOrderUpdated, this.frame.budget);
       const finishTiming = measured && this.frame.timing && this.capabilities.timestampQuerySupported
         ? benchmark?.trackTiming()
         : undefined;
@@ -494,6 +602,7 @@ export class RenderEngine implements RenderHost {
     const perf = performance as Performance & { memory?: { usedJSHeapSize?: number } };
     this.events.telemetry({
       timestamp: now,
+      budget: frame?.budget ?? null,
       splat: frame ? this.renderer?.splatTelemetry(frame) ?? null : null,
       schedulerState: this.scheduler.state,
       submitsPerSec: this.submitTimes.length * (1000 / rateWindowMs),

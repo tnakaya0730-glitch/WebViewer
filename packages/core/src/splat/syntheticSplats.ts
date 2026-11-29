@@ -16,7 +16,7 @@ export interface SplatDataset {
 }
 
 export function isSplatScene(scene: string): boolean {
-  return scene === 'splats' || scene === 'splats_occluded';
+  return scene === 'splats' || scene === 'splats_occluded' || scene === 'integrated';
 }
 
 export function createSyntheticSplats(count: number, degree: SplatShDegree): SplatDataset {

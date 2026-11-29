@@ -34,7 +34,8 @@ export class TimestampRing {
     return new TimestampRing(queries, resolved, slots);
   }
 
-  writes(pass: PassTimingMs['name']): GPURenderPassTimestampWrites {
+  writes(pass: PassTimingMs['name']): GPURenderPassTimestampWrites | undefined {
+    if (this.slots[this.cursor]!.busy) return undefined;
     const i = passNames.indexOf(pass) * 2;
     return {
       querySet: this.queries[this.cursor]!,

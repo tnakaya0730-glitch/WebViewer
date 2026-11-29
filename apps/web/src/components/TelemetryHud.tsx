@@ -27,6 +27,19 @@ export function TelemetryHud({ viewer, capabilities, jsHeapBytes }: TelemetryHud
       const root = rootRef.current;
       if (!telemetry || !root) return;
       const settings = viewer.getSettings();
+      const budget = telemetry.budget;
+      const budgetData = budget ? {
+        budgetPhysical: `${mb(budget.physicalBytes)} / ${mb(budget.vramBudgetBytes)}`,
+        pointOccupancy: `${(budget.pointOccupancyRatio * 100).toFixed(1)}%`,
+        meshOccupancy: `${(budget.meshOccupancyRatio * 100).toFixed(1)}%`,
+        pointNodes: `${budget.residentPointNodes.toLocaleString()} / ${budget.renderedPoints.toLocaleString()} | ${budget.pointDatasetTotal >= 1_000_000 ? `${(budget.pointDatasetTotal / 1_000_000).toFixed(0)}M` : budget.pointDatasetTotal.toLocaleString()}`,
+        meshTiles: `${budget.residentMeshTiles.toLocaleString()} / ${budget.meshDrawCalls.toLocaleString()} / ${budget.renderedMeshParts.toLocaleString()}`,
+        loadQueue: `${budget.loadQueueLength.toLocaleString()} / ${mb(budget.uploadBytesThisFrame)}`,
+        lru: `${budget.lruEvictionsTotal.toLocaleString()} / ${budget.lruEvictionsPerSec.toFixed(1)}`,
+        bundle: `${budget.bundleRecordCount.toLocaleString()} / ${(budget.bundleReuseRatio * 100).toFixed(1)}%`,
+        chunkTable: `${budget.chunkTableUsed.toLocaleString()} / ${budget.chunkTableCapacity.toLocaleString()}`,
+        arenaReallocs: budget.arenaReallocationCount.toLocaleString(),
+      } : { budgetPhysical: '-', pointOccupancy: '-', meshOccupancy: '-', pointNodes: '-', meshTiles: '-', loadQueue: '-', lru: '-', bundle: '-', chunkTable: '-', arenaReallocs: '-' };
       const data: Record<string, string> = {
         isolated: capabilities.crossOriginIsolated ? 'isolated' : 'not isolated',
         host: capabilities.hostModeActual,
@@ -36,6 +49,7 @@ export function TelemetryHud({ viewer, capabilities, jsHeapBytes }: TelemetryHud
         cpu: ms(telemetry.cpuEncodeMs), raf: ms(telemetry.rafIntervalMs),
         gpu: telemetry.gpuTotalMs === null ? `N/A (submit latency: ${ms(telemetry.submitLatencyMs)})` : ms(telemetry.gpuTotalMs),
         sceneGpu: ms(telemetry.passes.find((pass) => pass.name === 'scene')?.gpuMs ?? null),
+        edlGpu: ms(telemetry.passes.find((pass) => pass.name === 'edl')?.gpuMs ?? null),
         splatOrderGpu: ms(telemetry.passes.find((pass) => pass.name === 'splatOrder')?.gpuMs ?? null),
         splatSortGpu: ms(telemetry.passes.find((pass) => pass.name === 'splatSort')?.gpuMs ?? null),
         splatProjectGpu: ms(telemetry.passes.find((pass) => pass.name === 'splatProject')?.gpuMs ?? null),
@@ -61,6 +75,7 @@ export function TelemetryHud({ viewer, capabilities, jsHeapBytes }: TelemetryHud
         splatRateSkip: telemetry.splat ? `${telemetry.splat.sortsPerSec.toFixed(1)} / sec | ${(telemetry.splat.sortSkipRatio * 100).toFixed(1)}%` : '-',
         splatStaleness: telemetry.splat ? String(telemetry.splat.orderStalenessFrames) : '-',
         splatAsset: telemetry.splat?.loadedAssetName ?? '-',
+        ...budgetData,
       };
       for (const [key, value] of Object.entries(data)) {
         const node = root.querySelector<HTMLElement>(`[data-metric="${key}"]`);
@@ -102,7 +117,8 @@ export function TelemetryHud({ viewer, capabilities, jsHeapBytes }: TelemetryHud
       <StaticMetric label="subgroups" value={hasSubgroups ? 'Supported' : 'Unavailable'} />
       <StaticMetric label="Features requested / enabled" value={`${capabilities.requestedFeatures.length} / ${capabilities.enabledFeatures.length}`} />
     </div></section>
-    <section className="hud-section"><h3>Frame timing</h3><div className="metric-grid"><Metric label="CPU encode" id="cpu" /><Metric label="rAF interval" id="raf" /><Metric label="GPU total" id="gpu" /><Metric label="Scene pass" id="sceneGpu" /><Metric label="Splat order" id="splatOrderGpu" /><Metric label="Splat sort" id="splatSortGpu" /><Metric label="Splat project" id="splatProjectGpu" /><Metric label="Splat raster" id="splatRasterGpu" /><Metric label="Upscale pass" id="upscaleGpu" /><Metric label="Overlay pass" id="overlayGpu" /><Metric label="p50" id="p50"/><Metric label="p95" id="p95"/><Metric label="p99" id="p99"/><Metric label="> 33 ms frames" id="slow"/></div><canvas className="sparkline" ref={sparkRef} width={260} height={44} aria-label="Recent frame time sparkline" /></section>
+    <section className="hud-section"><h3>Frame timing</h3><div className="metric-grid"><Metric label="CPU encode" id="cpu" /><Metric label="rAF interval" id="raf" /><Metric label="GPU total" id="gpu" /><Metric label="Scene pass" id="sceneGpu" /><Metric label="EDL pass" id="edlGpu" /><Metric label="Splat order" id="splatOrderGpu" /><Metric label="Splat sort" id="splatSortGpu" /><Metric label="Splat project" id="splatProjectGpu" /><Metric label="Splat raster" id="splatRasterGpu" /><Metric label="Upscale pass" id="upscaleGpu" /><Metric label="Overlay pass" id="overlayGpu" /><Metric label="p50" id="p50"/><Metric label="p95" id="p95"/><Metric label="p99" id="p99"/><Metric label="> 33 ms frames" id="slow"/></div><canvas className="sparkline" ref={sparkRef} width={260} height={44} aria-label="Recent frame time sparkline" /></section>
+    <section className="hud-section"><h3>Budget &amp; Streaming</h3><div className="metric-grid"><Metric label="Physical / Budget" id="budgetPhysical"/><Metric label="Point occupancy" id="pointOccupancy"/><Metric label="Mesh occupancy" id="meshOccupancy"/><Metric label="Point nodes / Rendered pts | Total" id="pointNodes"/><Metric label="Mesh tiles / Draws / Parts" id="meshTiles"/><Metric label="Load queue / Upload MB" id="loadQueue"/><Metric label="LRU evictions total / per sec" id="lru"/><Metric label="Bundle records / Reuse %" id="bundle"/><Metric label="ChunkTable used / capacity" id="chunkTable"/><Metric label="Arena reallocs" id="arenaReallocs"/></div></section>
     <section className="hud-section"><h3>3DGS</h3><div className="metric-grid"><Metric label="Total" id="splatTotal"/><Metric label="Visible / Culled" id="splatVisible"/><Metric label="Quad area / Overdraw" id="splatArea"/><Metric label="Actual SH" id="splatSh"/><Metric label="Sort ms / Upload ms" id="splatSortUpload"/><Metric label="Sorts/sec / Skip %" id="splatRateSkip"/><Metric label="Order staleness (frames)" id="splatStaleness"/><Metric label="Loaded asset" id="splatAsset"/></div></section>
     <section className="hud-section"><h3>Workload</h3><div className="metric-grid"><Metric label="Scene" id="scene"/><Metric label="Draw calls" id="draws"/><Metric label="Vertices" id="vertices"/><Metric label="Instances" id="instances"/><Metric label="Points" id="points"/><Metric label="Canvas" id="canvas"/><Metric label="Internal" id="internal"/><Metric label="Scale" id="scale"/><Metric label="RT reallocations" id="rt"/></div></section>
     <section className="hud-section"><h3>Memory & recovery</h3><div className="metric-grid"><Metric label="Estimated VRAM" id="vram"/><Metric label="JS heap" id="heap"/><Metric label="Uncaptured errors" id="errors"/><Metric label="Device lost" id="lost"/><Metric label="Recoveries" id="recovered"/></div><p className="submetric" data-metric="vramCategories">none</p><p className="submetric error-text" data-metric="lastError">none</p><p className="submetric" data-metric="diagnostics">none</p></section>

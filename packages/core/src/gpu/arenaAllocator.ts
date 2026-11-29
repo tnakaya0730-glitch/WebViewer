@@ -1,13 +1,19 @@
 import type { SplatShDegree } from '../api/types';
 import { ArenaLayoutConstants, type PageSlot } from '../contracts/arena';
 import { SplatLayoutConstants } from '../contracts/splat';
-import type { GpuResourceTracker } from './resourceTracker';
+import type { GpuResourceTracker, ResourceCategory } from './resourceTracker';
 
 export const PAGE_ELEMENTS = ArenaLayoutConstants.pageSizeElements;
 export const SCAN_TILE = 2048;
 export const MAX_SCAN_ELEMENTS = SCAN_TILE * SCAN_TILE;
 
 type ArenaLimits = Pick<GPUSupportedLimits, 'maxStorageBufferBindingSize' | 'maxBufferSize'>;
+interface ArenaOptions {
+  pageElements?: number;
+  usage?: GPUBufferUsageFlags;
+  category?: ResourceCategory;
+  fixed?: boolean;
+}
 
 export function arenaByteLimit(limits: ArenaLimits): number {
   return Math.min(limits.maxStorageBufferBindingSize, limits.maxBufferSize, ArenaLayoutConstants.targetArenaBytes);
@@ -33,14 +39,16 @@ export class ArenaPageAllocator {
     private readonly tracker: GpuResourceTracker,
     private readonly label: string,
     private readonly stride: number,
+    private readonly options: ArenaOptions = {},
   ) {
-    if (!Number.isSafeInteger(stride) || stride <= 0 || stride * PAGE_ELEMENTS % 256 !== 0) {
+    if (!Number.isSafeInteger(stride) || stride <= 0 || stride * this.pageElements % 256 !== 0) {
       throw new RangeError('Invalid arena page stride.');
     }
   }
 
   get pageCapacity(): number { return this.capacity; }
   get reusablePages(): number { return this.free.length; }
+  get pageElements(): number { return this.options.pageElements ?? PAGE_ELEMENTS; }
 
   get buffer(): GPUBuffer {
     if (!this.current) throw new Error('Arena storage has not been reserved.');
@@ -56,15 +64,16 @@ export class ArenaPageAllocator {
 
   private async grow(pages: number, revision: number): Promise<void> {
     if (revision !== this.revision) throw new Error('Arena was reset during reservation.');
-    const pageBytes = PAGE_ELEMENTS * this.stride;
+    const pageBytes = this.pageElements * this.stride;
     if (!Number.isSafeInteger(pages) || pages < 0 || pages * pageBytes > arenaByteLimit(this.device.limits)) {
       throw new RangeError(`${this.label} exceeds the arena limit.`);
     }
     if (pages <= this.capacity) return;
+    if (this.capacity && this.options.fixed) throw new RangeError(`${this.label} has fixed capacity.`);
     const next = await this.tracker.createBuffer({
       label: this.label, size: pages * pageBytes,
-      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
-    }, 'splat-arena');
+      usage: this.options.usage ?? (GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST),
+    }, this.options.category ?? 'splat-arena');
     if (revision !== this.revision) {
       this.tracker.destroy(next);
       throw new Error('Arena was reset during reservation.');
@@ -86,7 +95,12 @@ export class ArenaPageAllocator {
     const pageSlot = this.free.pop();
     if (pageSlot === undefined) throw new RangeError('No reusable arena page is available.');
     this.allocated.add(pageSlot);
-    return { pageSlot, arenaIdx: 0, baseElementOffset: pageSlot * PAGE_ELEMENTS, capacity: PAGE_ELEMENTS };
+    return { pageSlot, arenaIdx: 0, baseElementOffset: pageSlot * this.pageElements, capacity: this.pageElements };
+  }
+
+  releaseImmediately(pageSlot: number): void {
+    if (!this.allocated.delete(pageSlot)) throw new RangeError('Arena page is not allocated.');
+    this.free.push(pageSlot);
   }
 
   release(pageSlot: number): void {

@@ -19,7 +19,7 @@ async function receive(message: HostToWorker): Promise<void> {
         telemetry: (telemetry) => endpoint.postMessage({ type: 'telemetry', telemetry }),
         benchmark: (result) => endpoint.postMessage({ type: 'benchmark', result }),
         capabilities: (capabilities) => endpoint.postMessage({ type: 'capabilities', capabilities }),
-      }, message.sortPort);
+      }, message.sortPort, message.decodePorts, message.assetBaseUrl);
       await engine.initialize(new OffscreenCanvas(1, 1));
       endpoint.postMessage({ type: 'ready', capabilities: engine.capabilities });
       break;
