@@ -1,0 +1,137 @@
+{
+  "config": {
+    "name": "orbit",
+    "scene": "points",
+    "pointCount": 3000000,
+    "boxCount": 20000,
+    "scale": 0.75,
+    "warmupSeconds": 3,
+    "durationSeconds": 10
+  },
+  "settings": {
+    "preset": "balanced",
+    "interactingScale": 0.75,
+    "settledScale": 1,
+    "dynamicScaleEnabled": true,
+    "continuous": true,
+    "scene": "points",
+    "pointCount": 3000000,
+    "pointSizePx": 2,
+    "boxCount": 20000,
+    "useRtc": true,
+    "jitterOffsetMeters": 10000000
+  },
+  "resolution": {
+    "canvasWidth": 1280,
+    "canvasHeight": 800,
+    "internalWidth": 960,
+    "internalHeight": 600,
+    "dpr": 1
+  },
+  "environment": {
+    "hostModeRequested": "worker",
+    "hostModeActual": "worker",
+    "limitsMode": "adapter",
+    "powerPreference": "low",
+    "supported": true,
+    "isFallbackAdapter": false,
+    "crossOriginIsolated": true,
+    "userAgent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/158.0.0.0 Safari/537.36",
+    "adapterInfo": {
+      "vendor": "nvidia",
+      "architecture": "blackwell",
+      "device": "",
+      "description": "",
+      "subgroupMinSize": 32,
+      "subgroupMaxSize": 32,
+      "isFallbackAdapter": false
+    },
+    "requestedFeatures": [
+      "timestamp-query",
+      "subgroups",
+      "shader-f16",
+      "indirect-first-instance",
+      "texture-compression-bc",
+      "float32-blendable",
+      "float32-filterable"
+    ],
+    "enabledFeatures": [
+      "float32-blendable",
+      "texture-compression-bc",
+      "shader-f16",
+      "timestamp-query",
+      "core-features-and-limits",
+      "float32-filterable",
+      "indirect-first-instance",
+      "subgroups"
+    ],
+    "limits": {
+      "maxTextureDimension1D": 16384,
+      "maxTextureDimension2D": 16384,
+      "maxTextureDimension3D": 2048,
+      "maxTextureArrayLayers": 2048,
+      "maxBindGroups": 4,
+      "maxBindGroupsPlusVertexBuffers": 24,
+      "maxBindingsPerBindGroup": 1000,
+      "maxDynamicUniformBuffersPerPipelineLayout": 10,
+      "maxDynamicStorageBuffersPerPipelineLayout": 8,
+      "maxSampledTexturesPerShaderStage": 48,
+      "maxSamplersPerShaderStage": 16,
+      "maxStorageBuffersPerShaderStage": 16,
+      "maxStorageTexturesPerShaderStage": 8,
+      "maxUniformBuffersPerShaderStage": 12,
+      "maxUniformBufferBindingSize": 65536,
+      "maxStorageBufferBindingSize": 2147483644,
+      "minUniformBufferOffsetAlignment": 256,
+      "minStorageBufferOffsetAlignment": 256,
+      "maxVertexBuffers": 8,
+      "maxBufferSize": 2147483648,
+      "maxVertexAttributes": 30,
+      "maxVertexBufferArrayStride": 2048,
+      "maxInterStageShaderVariables": 28,
+      "maxColorAttachments": 8,
+      "maxColorAttachmentBytesPerSample": 128,
+      "maxComputeWorkgroupStorageSize": 32768,
+      "maxComputeInvocationsPerWorkgroup": 1024,
+      "maxComputeWorkgroupSizeX": 1024,
+      "maxComputeWorkgroupSizeY": 1024,
+      "maxComputeWorkgroupSizeZ": 64,
+      "maxComputeWorkgroupsPerDimension": 65535
+    },
+    "timestampQuerySupported": true,
+    "preferredCanvasFormat": "bgra8unorm"
+  },
+  "startedAt": "2026-11-29T17:48:22.328Z",
+  "finishedAt": "2026-11-29T17:48:35.335Z",
+  "totalFrames": 572,
+  "frameTimeMs": {
+    "p50": 17.435000002384186,
+    "p95": 18.155000001192093,
+    "p99": 18.490000009536743,
+    "mean": 17.48211908932847,
+    "over33msCount": 0
+  },
+  "passGpuMs": {
+    "scene": {
+      "p50": 1.937024,
+      "p95": 3.321056
+    },
+    "upscale": {
+      "p50": 0.01216,
+      "p95": 0.05456
+    },
+    "overlay": {
+      "p50": 0.003072,
+      "p95": 0.307552
+    }
+  },
+  "uncapturedErrorCount": 0,
+  "rtAllocationCount": 1,
+  "rtAllocationDelta": 1,
+  "deviceLostDuringRun": false,
+  "vramPeakBytes": 56192464,
+  "hiddenDuringRun": false,
+  "longTaskSupported": true,
+  "longTaskCount": 0,
+  "jsHeapBytes": null
+}
