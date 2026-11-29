@@ -1,10 +1,13 @@
-import type { FrameTelemetry, PassTimingMs, ViewerSettings } from '../api/types';
+import type { FrameTelemetry, PassTimingMs, SchedulerState, ViewerSettings } from '../api/types';
 import type { Camera64 } from '../camera/camera64';
 import { createReversedZPerspective } from '../camera/projection';
 import { DepthContractConstants as depth } from '../contracts/coordinates';
 import { TimestampRing } from '../metrics/timestampRing';
+import { FrameContext, passBit, passNames } from './frameContext';
+import { SplatPipeline } from '../splat/splatPipeline';
+import { isSplatScene, type SplatDataset } from '../splat/syntheticSplats';
 import {
-  ChunkCount, InstanceBytes, JitterGridQuadCount, SceneIds, writeBoxInstances, writePointInstances, writeSceneChunks,
+  ChunkCount, InstanceBytes, JitterGridQuadCount, OcclusionBoxes, SceneIds, writeBoxInstances, writePointInstances, writeSceneChunks,
 } from '../scene/syntheticScenes';
 import { GpuResourceTracker } from './resourceTracker';
 import sceneWgsl from './shaders/scene.wgsl?raw';
@@ -21,9 +24,6 @@ const colorFormat = 'rgba8unorm';
 const uniformSize = 176;
 const depthSize = 4;
 const colorSize = 4;
-
-type Slot = 'compute' | 'edl' | '3dgs' | 'pick';
-type GraphHooks = Partial<Record<Slot, (encoder: GPUCommandEncoder) => void>>;
 
 interface Pipeline {
   pipeline: GPURenderPipeline;
@@ -49,12 +49,13 @@ interface Targets {
 export interface RenderedFrame {
   resolution: Omit<FrameTelemetry['resolution'], 'rtAllocationCount'>;
   counts: FrameTelemetry['counts'];
+  passMask: number;
+  splatScene: boolean;
+  splatOrderUpdated: boolean;
   timing: Promise<{ passes: PassTimingMs[]; submitLatencyMs: number | null }> | null;
 }
 
-export const emptyPasses = (): PassTimingMs[] => [
-  { name: 'scene', gpuMs: null }, { name: 'upscale', gpuMs: null }, { name: 'overlay', gpuMs: null },
-];
+export const emptyPasses = (): PassTimingMs[] => passNames.map((name) => ({ name, gpuMs: null }));
 
 async function compile(device: GPUDevice, label: string, code: string, diagnostics: string[]): Promise<GPUShaderModule> {
   const module = device.createShaderModule({ label, code });
@@ -69,6 +70,7 @@ export class Renderer {
   readonly tracker: GpuResourceTracker;
   private context: GPUCanvasContext | null = null;
   private targets: Targets | null = null;
+  private disposed = false;
   private readonly frameData = new ArrayBuffer(uniformSize);
   private readonly frameFloats = new Float32Array(this.frameData);
   private readonly frameFlags = new Uint32Array(this.frameData);
@@ -85,9 +87,16 @@ export class Renderer {
   private points: InstanceScene | null = null;
   private timestamps: TimestampRing | null = null;
   private latencyInFlight = false;
-  private readonly hooks: GraphHooks = {};
+  private splats: SplatPipeline | null = null;
+  private occluders: Pipeline | null = null;
 
-  constructor(readonly device: GPUDevice, private readonly format: GPUTextureFormat) {
+  constructor(
+    readonly device: GPUDevice,
+    private readonly format: GPUTextureFormat,
+    private readonly sortPort: MessagePort | null,
+    private readonly shareSortBuffers: boolean,
+    private readonly onCpuSortReady: () => void,
+  ) {
     this.tracker = new GpuResourceTracker(device);
   }
 
@@ -152,16 +161,34 @@ export class Renderer {
     return this.tracker.bytes;
   }
 
-  isPrepared(width: number, height: number, settings: ViewerSettings): boolean {
-    return this.targets?.width === width && this.targets.height === height && !this.needsInstances(settings);
+  isPrepared(width: number, height: number, settings: ViewerSettings, loaded: SplatDataset | null): boolean {
+    return this.targets?.width === width && this.targets.height === height && !this.needsInstances(settings) &&
+      (!isSplatScene(settings.scene) || this.splats?.isPrepared(settings, loaded) === true);
   }
 
-  async prepare(width: number, height: number, settings: ViewerSettings, canvas: GpuCanvasSurface): Promise<boolean> {
+  async prepare(
+    width: number, height: number, settings: ViewerSettings, canvas: GpuCanvasSurface,
+    loaded: SplatDataset | null, diagnostics: string[],
+  ): Promise<boolean> {
     if (this.needsInstances(settings)) await this.prepareInstances(settings);
+    if (isSplatScene(settings.scene)) {
+      if (!this.splats) {
+        const splats = await SplatPipeline.create(
+          this.device, this.tracker, colorFormat, depth.format, diagnostics,
+          this.sortPort, this.shareSortBuffers, this.onCpuSortReady,
+        );
+        if (this.disposed) {
+          splats.dispose();
+          throw new Error('Renderer was disposed during splat initialization.');
+        }
+        this.splats = splats;
+      }
+      await this.splats.prepare(settings, loaded);
+    }
     if (this.targets?.width === width && this.targets.height === height) return false;
     const usage = GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING;
     const color = await this.tracker.createTexture({
-      label: 'Internal color', size: [width, height], format: colorFormat, usage, sampleCount: depth.sampleCount,
+      label: 'Internal color', size: [width, height], format: colorFormat, usage: usage | GPUTextureUsage.COPY_SRC, sampleCount: depth.sampleCount,
     }, 'render-target', width * height * colorSize);
     let depthTexture: GPUTexture | null = null;
     try {
@@ -190,7 +217,10 @@ export class Renderer {
     }
   }
 
-  render(camera: Camera64, settings: ViewerSettings, activeScale: number): RenderedFrame {
+  render(
+    camera: Camera64, settings: ViewerSettings, activeScale: number, now: number, state: SchedulerState,
+    simulateInteraction: boolean, forceSort: boolean,
+  ): RenderedFrame {
     const targets = this.targets;
     const context = this.context;
     if (!targets || !context) throw new Error('Renderer has no canvas or render targets.');
@@ -200,7 +230,7 @@ export class Renderer {
     this.updateFrameData(camera, settings, width, height, internalWidth, internalHeight);
 
     const encoder = this.device.createCommandEncoder({ label: 'Viewer frame' });
-    this.hooks.compute?.(encoder);
+    const frame = new FrameContext(now, state, simulateInteraction, forceSort, this.timestamps);
     const scene = encoder.beginRenderPass({
       label: 'Scene',
       colorAttachments: [{
@@ -209,21 +239,23 @@ export class Renderer {
       depthStencilAttachment: {
         view: depthView, depthClearValue: depth.clearValue, depthLoadOp: 'clear', depthStoreOp: 'store',
       },
-      timestampWrites: this.timestamps?.writes('scene'),
+      timestampWrites: frame.writes('scene'),
     });
     scene.setViewport(0, 0, internalWidth, internalHeight, depth.ndcMin, depth.ndcMax);
     const { draw, vertices, instances, points } = this.sceneDraw(settings);
-    scene.setPipeline(draw.pipeline);
-    scene.setBindGroup(0, draw.group);
-    scene.draw(vertices, instances);
+    if (draw) {
+      scene.setPipeline(draw.pipeline);
+      scene.setBindGroup(0, draw.group);
+      scene.draw(vertices, instances);
+    }
     scene.end();
-    this.hooks.edl?.(encoder);
-    this.hooks['3dgs']?.(encoder);
+    const splat = isSplatScene(settings.scene) ? this.splats : null;
+    const splatOrderUpdated = splat?.encode(encoder, camera, settings, frame, colorView, depthView, internalWidth, internalHeight) ?? false;
     const swapchain = context.getCurrentTexture().createView();
     const up = encoder.beginRenderPass({
       label: 'Upscale',
       colorAttachments: [{ view: swapchain, clearValue: [0, 0, 0, 1], loadOp: 'clear', storeOp: 'store' }],
-      timestampWrites: this.timestamps?.writes('upscale'),
+      timestampWrites: frame.writes('upscale'),
     });
     up.setPipeline(upscale.pipeline);
     up.setBindGroup(0, upscale.group);
@@ -233,52 +265,84 @@ export class Renderer {
     const over = encoder.beginRenderPass({
       label: 'Overlay',
       colorAttachments: [{ view: swapchain, loadOp: 'load', storeOp: 'store' }],
-      timestampWrites: this.timestamps?.writes('overlay'),
+      timestampWrites: frame.writes('overlay'),
     });
     over.setPipeline(overlay.pipeline);
     over.setBindGroup(0, overlay.group);
     over.draw(10);
     over.end();
-    this.hooks.pick?.(encoder);
     const slot = this.timestamps?.encodeReadback(encoder);
     this.device.queue.submit([encoder.finish()]);
+    splat?.afterSubmit();
 
     const timing = this.timestamps
-      ? (slot ? this.timestamps.read(slot).then((passes) => ({ passes, submitLatencyMs: null })) : null)
+      ? (slot ? this.timestamps.read(slot, frame).then((passes) => ({ passes, submitLatencyMs: null })) : null)
       : this.measureSubmitLatency();
     return {
       resolution: { canvasWidth: width, canvasHeight: height, internalWidth, internalHeight, activeScale },
-      counts: { drawCalls: 3, vertices: vertices * instances + 13, instances, points },
+      counts: { drawCalls: 2 + Number(draw !== null) + Number((frame.passMask & passBit('splatRaster')) !== 0), vertices: vertices * instances + 13, instances, points },
+      passMask: frame.passMask,
+      splatScene: splat !== null,
+      splatOrderUpdated,
       timing,
     };
   }
 
+  splatTelemetry(frame: RenderedFrame) {
+    return frame.splatScene ? this.splats?.telemetry(frame.resolution.internalWidth, frame.resolution.internalHeight) ?? null : null;
+  }
+
+  splatSortedCount(frame: RenderedFrame): number {
+    return frame.splatScene ? this.splats?.sortedCount ?? 0 : 0;
+  }
+
+  frameCounts(frame: RenderedFrame): FrameTelemetry['counts'] {
+    return { ...frame.counts, vertices: frame.counts.vertices + 4 * this.splatSortedCount(frame) };
+  }
+
+  recordSplatTiming(ms: number): void {
+    this.splats?.recordGpuTiming(ms);
+  }
+
   dispose(): void {
+    this.disposed = true;
     this.context?.unconfigure();
     this.context = null;
     this.targets = null;
     this.timestamps?.dispose();
+    this.splats?.dispose();
     this.tracker.dispose();
   }
 
   private sceneDraw(settings: ViewerSettings): {
-    draw: Pipeline; vertices: number; instances: number; points: number;
+    draw: Pipeline | null; vertices: number; instances: number; points: number;
   } {
     switch (settings.scene) {
       case 'boxes': return { draw: this.boxes!, vertices: 36, instances: settings.boxCount, points: 0 };
       case 'points': return { draw: this.points!, vertices: settings.pointCount * 6, instances: 1, points: settings.pointCount };
       case 'jitter': return { draw: this.demo, vertices: 6, instances: JitterGridQuadCount, points: 0 };
       case 'zfight': return { draw: this.demo, vertices: 6, instances: 2, points: 0 };
+      case 'splats': return { draw: null, vertices: 0, instances: 0, points: 0 };
+      case 'splats_occluded': return { draw: this.occluders!, vertices: 36, instances: OcclusionBoxes.length / 4, points: 0 };
     }
   }
 
   private needsInstances(settings: ViewerSettings): boolean {
+    if (settings.scene === 'splats_occluded') return this.occluders === null;
     if (settings.scene === 'boxes') return (this.boxes?.capacity ?? 0) < settings.boxCount;
     if (settings.scene === 'points') return (this.points?.capacity ?? 0) < settings.pointCount;
     return false;
   }
 
   private async prepareInstances(settings: ViewerSettings): Promise<void> {
+    if (settings.scene === 'splats_occluded') {
+      const buffer = await this.tracker.createBuffer({
+        label: 'Splat occlusion boxes', size: OcclusionBoxes.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+      }, 'scene-mesh');
+      this.device.queue.writeBuffer(buffer, 0, OcclusionBoxes);
+      this.occluders = { pipeline: this.boxPipeline, group: this.sceneGroup(this.boxPipeline, buffer) };
+      return;
+    }
     const points = settings.scene === 'points';
     const old = points ? this.points : this.boxes;
     const count = points ? settings.pointCount : settings.boxCount;

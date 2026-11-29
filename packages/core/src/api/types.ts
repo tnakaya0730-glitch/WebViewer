@@ -3,9 +3,32 @@ export type LimitsMode = 'adapter' | 'default';
 export type PowerPreferenceMode = 'low' | 'high';
 export type QualityPreset = 'performance' | 'balanced' | 'quality';
 export type SchedulerState = 'idle' | 'interacting' | 'settling' | 'continuous';
-export type SceneMode = 'boxes' | 'points' | 'jitter' | 'zfight';
+export type SceneMode = 'boxes' | 'points' | 'jitter' | 'zfight' | 'splats' | 'splats_occluded';
+
+export type SplatSortBackend = 'gpu' | 'cpu';
+export type SplatSortKeyBits = 16 | 24 | 32;
+export type SplatShDegree = 0 | 3;
+export type AssetLoadErrorCode = 'too_large' | 'unsupported_format' | 'bad_header' | 'truncated';
+
+export interface AssetLoadEvent {
+  ok: boolean;
+  name: string;
+  splatCount?: number;
+  shDegree?: SplatShDegree;
+  actualShDegree?: SplatShDegree;
+  bounds?: { min: [number, number, number]; max: [number, number, number] };
+  parseMs?: number;
+  warning?: string;
+  code?: AssetLoadErrorCode;
+  message?: string;
+}
 
 export interface ViewerSettings {
+  splatCount: number;
+  splatSortBackend: SplatSortBackend;
+  splatSortKeyBits: SplatSortKeyBits;
+  splatShDegree: SplatShDegree;
+  splatSortThrottleHz: 0 | 30;
   preset: QualityPreset;
   interactingScale: number;
   settledScale: number;
@@ -38,7 +61,7 @@ export interface CapabilityReport {
 }
 
 export interface PassTimingMs {
-  name: 'scene' | 'upscale' | 'overlay';
+  name: 'scene' | 'splatOrder' | 'splatSort' | 'splatProject' | 'splatRaster' | 'upscale' | 'overlay';
   gpuMs: number | null;
 }
 
@@ -47,7 +70,23 @@ export interface VramBreakdown {
   byCategory: Record<string, number>;
 }
 
+export interface SplatTelemetry {
+  totalSplats: number;
+  visibleSplats: number;
+  culledSplats: number;
+  quadAreaPx: number;
+  overdrawRatio: number;
+  actualShDegree: SplatShDegree;
+  sortsPerSec: number;
+  sortSkipRatio: number;
+  sortMs: number | null;
+  uploadMs: number | null;
+  orderStalenessFrames: number;
+  loadedAssetName: string | null;
+}
+
 export interface FrameTelemetry {
+  splat: SplatTelemetry | null;
   timestamp: number;
   schedulerState: SchedulerState;
   submitsPerSec: number;
@@ -95,6 +134,13 @@ export interface BenchmarkConfig {
   scale: number;
   warmupSeconds: number;
   durationSeconds: number;
+  splatCount?: number;
+  splatSortBackend?: SplatSortBackend;
+  splatSortKeyBits?: SplatSortKeyBits;
+  splatShDegree?: SplatShDegree;
+  splatSortThrottleHz?: 0 | 30;
+  simulateInteraction?: boolean;
+  runOrderLabel?: string;
 }
 
 export interface BenchmarkResult {
@@ -118,6 +164,26 @@ export interface BenchmarkResult {
     mean: number;
     over33msCount: number;
   };
+  passExecutedCounts?: Record<string, number>;
+  splat?: {
+    sortBackend: SplatSortBackend;
+    keyBits: SplatSortKeyBits;
+    shDegree: SplatShDegree;
+    actualShDegree: SplatShDegree;
+    sortDomainCount: number;
+    visibleSplatsP50: number;
+    overdrawRatioP50: number;
+    orderMsP50: number | null;
+    orderMsP95: number | null;
+    sortMsP50: number | null;
+    sortMsP95: number | null;
+    uploadMsP50: number | null;
+    uploadMsP95: number | null;
+    sortsPerSec: number;
+    sortSkipRatio: number;
+    orderStalenessP95: number;
+    runOrderLabel?: string;
+  };
   passGpuMs: Record<string, { p50: number | null; p95: number | null }>;
   uncapturedErrorCount: number;
   rtAllocationCount: number;
@@ -140,7 +206,9 @@ export type ViewerCommand =
   | { type: 'cameraFocusAabb'; min: [number, number, number]; max: [number, number, number] }
   | { type: 'destroyDeviceForTest' }
   | { type: 'startBenchmark'; config: BenchmarkConfig }
-  | { type: 'cancelBenchmark' };
+  | { type: 'cancelBenchmark' }
+  | { type: 'loadSplatFile'; name: string; file: Blob }
+  | { type: 'clearLoadedSplat' };
 
 export interface ViewerController {
   readonly capabilities: CapabilityReport;
@@ -150,6 +218,7 @@ export interface ViewerController {
   onTelemetry(listener: (telemetry: FrameTelemetry) => void): () => void;
   onBenchmarkComplete(listener: (result: BenchmarkResult) => void): () => void;
   onCapabilities(listener: (capabilities: CapabilityReport) => void): () => void;
+  onAssetLoad(listener: (event: AssetLoadEvent) => void): () => void;
   onFatal(listener: (reason: string) => void): () => void;
   dispose(): void;
 }

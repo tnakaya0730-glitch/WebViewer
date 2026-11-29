@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { createServer } from 'vite';
 
 const coreRoot = fileURLToPath(new URL('../../', import.meta.url));
-const modes = ['worker', 'main', 'fallback'];
+const modes = process.env.CORE_SMOKE_MODES?.split(',') ?? ['worker', 'main', 'fallback', 'phase0b'];
 
 async function chromePath() {
   const { CHROME_PATH, LOCALAPPDATA, PATH, ProgramFiles } = process.env;
@@ -76,7 +76,7 @@ async function connect(url) {
       const id = ++nextId;
       let timer;
       return new Promise((resolve, reject) => {
-        timer = setTimeout(() => reject(new Error(method + ' timed out.')), 25_000);
+        timer = setTimeout(() => reject(new Error(method + ' timed out.')), 120_000);
         pending.set(id, { resolve, reject });
         socket.send(JSON.stringify({ id, method, params }));
       }).finally(() => {
@@ -109,7 +109,7 @@ async function runInBrowser(mode) {
     globalThis.Worker = class extends NativeWorker {
       constructor(...args) {
         super(...args);
-        worker = this;
+        if (String(args[0]).includes('render.worker')) worker = this;
       }
     };
   } else if (mode === 'fallback') {
@@ -288,6 +288,222 @@ async function runInBrowser(mode) {
   }
 }
 
+async function runPhase0b() {
+  const { createViewer } = await import('/src/index.ts');
+  const { GpuResourceTracker } = await import('/src/gpu/resourceTracker.ts');
+  const { GpuRadixSort, makeArguments } = await import('/src/splat/gpuRadixSort.ts');
+  const { CpuRadixSort } = await import('/src/splat/cpuSplatSort.ts');
+  const { verifySplatPixels } = await import('/test/browser/splatPixels.mjs');
+  const expect = (condition, message) => { if (!condition) throw new Error(message); };
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const adapter = await navigator.gpu.requestAdapter();
+  expect(adapter, 'WebGPU adapter unavailable.');
+  const timestamps = adapter.features.has('timestamp-query');
+  const device = await adapter.requestDevice({ requiredFeatures: timestamps ? ['timestamp-query'] : [] });
+  const errors = [];
+  device.addEventListener('uncapturederror', (event) => errors.push(event.error.message));
+  const tracker = new GpuResourceTracker(device);
+  const diagnostics = [];
+  const verified = [];
+  let pixelChecks;
+  try {
+    const radix = await GpuRadixSort.create(device, tracker, diagnostics);
+    expect(diagnostics.length === 0, diagnostics.join('\n'));
+    const make = (label, size, usage) => tracker.createBuffer({ label, size, usage }, 'splat-work');
+    const control = await make('test control', 64, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST);
+    const args = await make('test indirect', 32, GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST);
+    let seed = 0x12345678;
+    for (const [count, bits, equal] of [[1, 16], [255, 24], [256, 32], [65537, 16], [1000000, 32], [65537, 24, true]]) {
+      const keys = new Uint32Array(count);
+      const identity = new Uint32Array(count);
+      for (let i = 0; i < count; i++) {
+        seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+        keys[i] = equal ? 0xff12 : i % 3 ? seed & 0xffffffff : 0xffffffff;
+        identity[i] = i;
+      }
+      const expected = new CpuRadixSort(count).sort(keys.slice(), identity.slice(), count, bits);
+      const work = await radix.prepare(count, control, args);
+      const read = await make('test refs', count * 4, GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST);
+      const params = makeArguments(count);
+      device.queue.writeBuffer(control, 0, params);
+      device.queue.writeBuffer(args, 0, params.subarray(0, 8));
+      device.queue.writeBuffer(work.keys[0], 0, keys);
+      device.queue.writeBuffer(work.refs[0], 0, identity);
+      const cmd = device.createCommandEncoder();
+      const pass = cmd.beginComputePass();
+      const output = work.record(pass, bits);
+      expect(output === work.refs[bits === 24 ? 1 : 0], 'Unexpected radix output buffer.');
+      pass.end();
+      cmd.copyBufferToBuffer(output, 0, read, 0, count * 4);
+      device.queue.submit([cmd.finish()]);
+      await read.mapAsync(GPUMapMode.READ);
+      const actual = new Uint32Array(read.getMappedRange());
+      expect(errors.length === 0, errors.join('\n'));
+      const mismatch = actual.findIndex((ref, i) => ref !== expected[i]);
+      expect(mismatch === -1, 'Radix permutation differs for ' + count + ' at ' + mismatch);
+      read.unmap();
+      tracker.destroy(read);
+      work.dispose();
+      verified.push({ count, bits, equal: !!equal });
+    }
+    pixelChecks = await verifySplatPixels(device, tracker, diagnostics);
+    expect(errors.length === 0 && diagnostics.length === 0, [...errors, ...diagnostics].join('\n'));
+  } finally {
+    tracker.dispose();
+    device.destroy();
+  }
+
+  const canvas = document.createElement('canvas');
+  canvas.width = 320;
+  canvas.height = 240;
+  document.body.append(canvas);
+  const viewer = await createViewer({
+    canvas, hostMode: 'worker', limitsMode: new URLSearchParams(location.search).get('limits'),
+    initialScene: 'splats', initialSplatCount: 2_500_000, initialScale: 0.5,
+  });
+  try {
+    expect(viewer.capabilities.supported, viewer.capabilities.reason);
+    expect(viewer.capabilities.limits.maxStorageBufferBindingSize === 128 * 1024 * 1024, 'Default limits were not active.');
+    async function frame(predicate, description) {
+      const deadline = performance.now() + 25000;
+      while (performance.now() < deadline) {
+        const telemetry = viewer.getLatestTelemetry();
+        expect(!telemetry?.uncapturedErrorCount, telemetry?.lastError);
+        expect(!telemetry?.shaderDiagnostics.length, telemetry?.shaderDiagnostics.join('\n'));
+        if (telemetry?.splat && predicate(telemetry)) return telemetry;
+        await sleep(40);
+      }
+      throw new Error('Timed out waiting for ' + description + ': ' + JSON.stringify(viewer.getLatestTelemetry()));
+    }
+    const scale = { settledScale: 0.5, interactingScale: 0.5 };
+    viewer.dispatch({ type: 'setSettings', patch: scale });
+    const large = await frame((t) => t.splat.totalSplats === 2_500_000 && t.splat.visibleSplats > 0,
+      '2.5 million splats');
+    expect(large.splat.actualShDegree === 0 && large.splat.visibleSplats + large.splat.culledSplats === 2_500_000,
+      'Unexpected visibility accounting.');
+
+    const assetCount = 2_752_513;
+    const compressed = new Blob([(() => {
+      const header = new Uint8Array(16);
+      const view = new DataView(header.buffer);
+      view.setUint32(0, 0x5053474e, true);
+      view.setUint32(4, 3, true);
+      view.setUint32(8, assetCount, true);
+      header[12] = 3;
+      return header;
+    })(), new Uint8Array(assetCount * 9), Uint8Array.of(190), new Uint8Array(assetCount * 56 - 1)]);
+    const gzip = await new Response(compressed.stream().pipeThrough(new CompressionStream('gzip'))).blob();
+    viewer.dispatch({ type: 'setSettings', patch: { splatShDegree: 3, splatCount: 100_000 } });
+    const load = new Promise((resolve) => {
+      const off = viewer.onAssetLoad((event) => { off(); resolve(event); });
+    });
+    viewer.dispatch({ type: 'loadSplatFile', name: 'downgrade.spz', file: gzip });
+    const asset = await load;
+    expect(asset.ok && asset.shDegree === 3 && asset.actualShDegree === 0 && asset.splatCount === assetCount,
+      JSON.stringify(asset));
+    focusFixedBounds();
+    await frame((t) => t.splat.loadedAssetName === 'downgrade.spz' && t.splat.actualShDegree === 0 && t.splat.visibleSplats === 1,
+      'loaded SH3 downgrade');
+    viewer.dispatch({ type: 'setSettings', patch: { splatCount: 100_000, splatShDegree: 3, splatSortThrottleHz: 30 } });
+    viewer.dispatch({ type: 'clearLoadedSplat' });
+    const lit = await frame((t) => t.splat.loadedAssetName === null && t.splat.totalSplats === 100_000 &&
+      t.splat.actualShDegree === 3 && t.splat.visibleSplats > 0 && t.submitsPerSec === 0, 'synthetic SH3');
+    function pixels() {
+      const capture = new OffscreenCanvas(canvas.width, canvas.height);
+      const ctx = capture.getContext('2d');
+      ctx.drawImage(canvas, 0, 0);
+      return ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+    }
+    const bare = pixels();
+    viewer.dispatch({ type: 'setSettings', patch: { scene: 'splats_occluded' } });
+    const occluded = await frame((t) => t.timestamp > lit.timestamp && t.counts.instances > 0 && t.submitsPerSec === 0,
+      'opaque boxes and splats');
+    const mixed = pixels();
+    expect(mixed.some((value, i) => Math.abs(value - bare[i]) > 30), 'Occlusion did not change the rendered pixels.');
+    expect(occluded.splat.visibleSplats > 0, 'Splats disappeared behind the opaque pass.');
+
+    async function bench(sortBackend, runOrderLabel) {
+      const result = new Promise((resolve) => {
+        const off = viewer.onBenchmarkComplete((value) => { off(); resolve(value); });
+      });
+      viewer.dispatch({ type: 'startBenchmark', config: {
+        name: 'orbit', scene: 'splats_occluded', scale: 0.5, pointCount: 100000, boxCount: 10000,
+        splatCount: 100000, splatShDegree: 0, splatSortBackend: sortBackend, splatSortThrottleHz: 30,
+        simulateInteraction: true, runOrderLabel, warmupSeconds: 0.35, durationSeconds: 1.1,
+      } });
+      return result;
+    }
+    const gpu = await bench('gpu', '1-gpu');
+    const cpu = await bench('cpu', '2-cpu');
+    expect(gpu.splat.runOrderLabel === '1-gpu' && cpu.splat.runOrderLabel === '2-cpu', 'Benchmark order missing.');
+    expect(gpu.passExecutedCounts.splatOrder === gpu.passExecutedCounts.splatSort &&
+      gpu.passExecutedCounts.splatSort > 0 && gpu.passExecutedCounts.splatSort < gpu.totalFrames &&
+      gpu.passExecutedCounts.splatProject === gpu.totalFrames &&
+      gpu.passExecutedCounts.splatRaster === gpu.totalFrames && gpu.splat.orderStalenessP95 > 0,
+      'Skipped GPU sort frames lost their raster pass or persistent order: ' + JSON.stringify(gpu));
+    expect(cpu.splat.sortMsP50 > 0 && cpu.splat.uploadMsP50 !== null && cpu.splat.visibleSplatsP50 > 0 &&
+      cpu.passExecutedCounts.splatOrder === 0 && cpu.passExecutedCounts.splatSort === 0 &&
+      cpu.passExecutedCounts.splatProject === cpu.totalFrames && cpu.passExecutedCounts.splatRaster === cpu.totalFrames,
+      'CPU Worker did not produce a comparable benchmark: ' + JSON.stringify(cpu));
+    if (viewer.capabilities.timestampQuerySupported) {
+      expect(gpu.splat.orderMsP50 >= gpu.splat.sortMsP50 && gpu.splat.orderMsP95 >= gpu.splat.sortMsP95 &&
+        gpu.passGpuMs.splatOrder.p50 !== null && gpu.passGpuMs.splatProject.p50 !== null,
+      'GPU order timings did not include cull, scan and compact.');
+    }
+    expect(cpu.splat.orderMsP50 >= cpu.splat.sortMsP50 && cpu.splat.orderMsP95 >= cpu.splat.sortMsP95,
+      'CPU order timings did not include Worker sorting and upload.');
+    expect(gpu.splat.sortDomainCount > 0 && gpu.splat.sortDomainCount <= 100000 &&
+      cpu.splat.sortDomainCount > 0 && cpu.splat.sortDomainCount <= 100000, 'Compacted sort domain was missing.');
+    expect(gpu.rtAllocationDelta === 0 && cpu.rtAllocationDelta === 0 && !gpu.uncapturedErrorCount &&
+      !cpu.uncapturedErrorCount && !viewer.getLatestTelemetry().uncapturedErrorCount, 'Unexpected GPU errors or RT allocation.');
+    const occlusionHeader = [
+      'ply', 'format binary_little_endian 1.0', 'element vertex 1',
+      ...['x', 'y', 'z', 'f_dc_0', 'f_dc_1', 'f_dc_2', 'opacity', 'scale_0', 'scale_1', 'scale_2',
+        'rot_0', 'rot_1', 'rot_2', 'rot_3'].map((name) => 'property float ' + name),
+      'end_header', '',
+    ].join('\n');
+    // In viewer coordinates this point is at the center of the first opaque box.
+    const coloredSplat = new Blob([occlusionHeader, Float32Array.of(
+      -1.15, 0.42, -2.85, -1.77, 1.77, -1.77, 6, -2.9, -2.9, -2.9, 1, 0, 0, 0,
+    )]);
+    function greenPixels() {
+      const rgba = pixels();
+      let green = 0;
+      for (let i = 0; i < rgba.length; i += 4) {
+        if (rgba[i] < 65 && rgba[i + 1] > 165 && rgba[i + 2] < 65) green++;
+      }
+      return green;
+    }
+    function focusFixedBounds() {
+      viewer.dispatch({ type: 'cameraFocusAabb', min: [-2, -2, -2], max: [2, 2, 2] });
+    }
+    viewer.dispatch({ type: 'setSettings', patch: { scene: 'splats', ...scale } });
+    viewer.dispatch({ type: 'loadSplatFile', name: 'occlusion.ply', file: coloredSplat });
+    const loaded = await frame((t) => t.splat.loadedAssetName === 'occlusion.ply', 'occlusion fixture');
+    focusFixedBounds();
+    const front = await frame((t) => t.timestamp > loaded.timestamp && t.splat.visibleSplats === 1 && t.submitsPerSec === 0,
+      'green splat before opaque depth');
+    const visibleGreen = greenPixels();
+    expect(visibleGreen > 0, 'The green occlusion fixture did not render.');
+    viewer.dispatch({ type: 'setSettings', patch: { scene: 'splats_occluded' } });
+    focusFixedBounds();
+    const behind = await frame((t) => t.timestamp > front.timestamp && t.counts.instances > 0 &&
+      t.splat.visibleSplats === 1 && t.submitsPerSec === 0, 'green splat behind opaque depth');
+    expect(greenPixels() === 0, 'The opaque depth attachment did not occlude the green splat.');
+    viewer.dispatch({ type: 'destroyDeviceForTest' });
+    const restored = await frame((t) => t.timestamp > behind.timestamp && t.recoveredCount === 1 &&
+      t.splat.loadedAssetName === 'occlusion.ply' && t.splat.visibleSplats === 1 && t.submitsPerSec === 0,
+    'occluded loaded data after GPU recovery');
+    expect(restored.deviceLostCount === 1 && greenPixels() === 0, 'Loaded data or depth was lost during GPU recovery.');
+
+    return { verified, pixelChecks, large: large.splat.totalSplats, downgraded: asset.splatCount,
+      earlyZ: { visibleGreen, occludedGreen: 0 }, loadedAssetRecovered: restored.splat.loadedAssetName,
+      gpu: gpu.splat, cpu: cpu.splat, gpuPasses: gpu.passExecutedCounts, cpuPasses: cpu.passExecutedCounts };
+  } finally {
+    viewer.dispose();
+  }
+}
+
 async function main() {
   const executable = await chromePath();
   const profile = await mkdtemp(join(tmpdir(), 'webviewer-core-smoke-'));
@@ -338,20 +554,20 @@ async function main() {
     assert.ok(target, 'Chrome DevTools did not expose a page.');
     cdp = await connect(target.webSocketDebuggerUrl);
     for (const mode of modes) {
-      const url = 'http://127.0.0.1:' + vitePort + '/__core_smoke__?mode=' + mode;
+      const url = 'http://127.0.0.1:' + vitePort + '/__core_smoke__?mode=' + mode + (mode === 'phase0b' ? '&limits=default' : '');
       const response = await fetch(url);
       assert.ok(response.ok, `Smoke test server returned HTTP ${response.status} for ${url}`);
       const navigation = await cdp.send('Page.navigate', { url });
       assert.equal(navigation.errorText, undefined, `Chrome could not navigate to ${url}: ${navigation.errorText}`);
       await waitFor(async () => {
         const evaluation = await cdp.send('Runtime.evaluate', {
-          expression: `location.search === '?mode=${mode}' && document.readyState !== 'loading'`,
+          expression: `new URLSearchParams(location.search).get('mode') === '${mode}' && document.readyState !== 'loading'`,
           returnByValue: true,
         });
         return evaluation.result.value === true;
       }, mode + ' page');
       const evaluation = await cdp.send('Runtime.evaluate', {
-        expression: '(' + runInBrowser.toString() + ')(' + JSON.stringify(mode) + ')',
+        expression: '(' + (mode === 'phase0b' ? runPhase0b : runInBrowser).toString() + ')(' + JSON.stringify(mode) + ')',
         awaitPromise: true, returnByValue: true,
       });
       if (evaluation.exceptionDetails) {

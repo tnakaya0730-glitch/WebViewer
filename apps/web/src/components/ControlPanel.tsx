@@ -1,5 +1,5 @@
-import { useState } from 'react';
-import type { BenchmarkConfig, SceneMode, ViewerController, ViewerSettings } from '@webviewer/core';
+import { useEffect, useState } from 'react';
+import type { AssetLoadEvent, BenchmarkConfig, SceneMode, ViewerController, ViewerSettings } from '@webviewer/core';
 import type { UrlOptions } from '../urlParams';
 import type { WebBenchmarkResult } from '../hooks/useBenchmarkProbe';
 
@@ -10,14 +10,21 @@ interface ControlPanelProps {
   running: boolean;
   onStartBenchmark: (config: BenchmarkConfig) => void;
   onCancelBenchmark: () => void;
+  assetEvent?: AssetLoadEvent | null;
+  loadedAssetName: string | null;
+  onClearAsset?: () => void;
 }
 type SettingsPatch = Partial<ViewerSettings>;
-const scenes: SceneMode[] = ['points', 'boxes', 'jitter', 'zfight'];
+const scenes: SceneMode[] = ['points', 'boxes', 'jitter', 'zfight', 'splats', 'splats_occluded'];
 const scales = [0.5, 0.67, 0.75, 1];
 
-export function ControlPanel({ viewer, options, benchmarkResult, running, onStartBenchmark, onCancelBenchmark }: ControlPanelProps) {
+export function ControlPanel({ viewer, options, benchmarkResult, running, onStartBenchmark, onCancelBenchmark, assetEvent, loadedAssetName, onClearAsset }: ControlPanelProps) {
   const [open, setOpen] = useState(true);
   const [settings, setSettings] = useState(() => viewer.getSettings());
+  const [simulateInteraction, setSimulateInteraction] = useState(options.simulateInteraction);
+  const [splatCountDraft, setSplatCountDraft] = useState(settings.splatCount);
+  useEffect(() => setSettings(viewer.getSettings()), [viewer, assetEvent]);
+  useEffect(() => setSplatCountDraft(settings.splatCount), [settings.splatCount]);
 
   function update(patch: SettingsPatch) {
     viewer.dispatch({ type: 'setSettings', patch });
@@ -28,7 +35,18 @@ export function ControlPanel({ viewer, options, benchmarkResult, running, onStar
     onStartBenchmark({
       name: 'orbit', scene: current.scene, pointCount: current.pointCount, boxCount: current.boxCount,
       scale: current.interactingScale, warmupSeconds: options.warmup, durationSeconds: options.duration,
+      splatCount: current.splatCount, splatSortBackend: current.splatSortBackend,
+      splatSortKeyBits: current.splatSortKeyBits, splatShDegree: current.splatShDegree,
+      splatSortThrottleHz: current.splatSortThrottleHz, simulateInteraction,
+      runOrderLabel: options.runOrder,
     });
+  }
+  function commitSplatCount() {
+    const current = viewer.getSettings();
+    if (current.splatCount !== splatCountDraft) {
+      viewer.dispatch({ type: 'setSettings', patch: { splatCount: splatCountDraft } });
+      setSettings(viewer.getSettings());
+    }
   }
   function focusScene() {
     const current = viewer.getSettings();
@@ -47,7 +65,18 @@ export function ControlPanel({ viewer, options, benchmarkResult, running, onStar
     <button className="panel-toggle" onClick={() => setOpen((value) => !value)} aria-expanded={open}>{open ? 'Hide controls' : 'Controls'} <span>{open ? '-' : '+'}</span></button>
     {open && <div className="panel-content">
       <div className="panel-heading"><span className="eyebrow">WEBGPU LAB</span><h2>Viewer controls</h2></div>
-      <label>Scene<select value={settings.scene} onChange={(event) => update({ scene: event.target.value as SceneMode })}>{scenes.map((scene) => <option key={scene} value={scene}>{scene === 'points' ? 'Point cloud' : scene === 'boxes' ? 'Instanced boxes' : scene === 'jitter' ? '1e7 m jitter test' : '5 km / 1 cm Z-fight'}</option>)}</select></label>
+      <label>Scene<select value={settings.scene} onChange={(event) => update({ scene: event.target.value as SceneMode })}>{scenes.map((scene) => <option key={scene} value={scene}>{scene === 'points' ? 'Point cloud' : scene === 'boxes' ? 'Instanced boxes' : scene === 'jitter' ? '1e7 m jitter test' : scene === 'zfight' ? '5 km / 1 cm Z-fight' : scene === 'splats' ? '3DGS splats' : '3DGS + opaque depth'}</option>)}</select></label>
+      <section className={`splat-controls ${settings.scene === 'splats' || settings.scene === 'splats_occluded' ? 'active' : ''}`} aria-label="3DGS controls">
+        <h3>3DGS</h3>
+        <Slider label="Splat count" value={splatCountDraft} min={100_000} max={2_500_000} step={50_000} disabled={Boolean(loadedAssetName)} format={(value) => value.toLocaleString()} onChange={setSplatCountDraft} onCommit={commitSplatCount}/>
+        {loadedAssetName && <p className="submetric">Loaded asset active: {loadedAssetName}</p>}
+        <label>Sort backend<select value={settings.splatSortBackend} onChange={(event) => update({ splatSortBackend: event.target.value as ViewerSettings['splatSortBackend'] })}><option value="gpu">GPU Radix</option><option value="cpu">CPU Worker</option></select></label>
+        <label>Sort key bits<select value={settings.splatSortKeyBits} onChange={(event) => update({ splatSortKeyBits: Number(event.target.value) as ViewerSettings['splatSortKeyBits'] })}><option value={16}>16-bit</option><option value={24}>24-bit</option><option value={32}>32-bit</option></select></label>
+        <label>SH degree<select value={settings.splatShDegree} onChange={(event) => update({ splatShDegree: Number(event.target.value) as ViewerSettings['splatShDegree'] })}><option value={0}>SH0 (fast)</option><option value={3}>SH3 (view-dep)</option></select></label>
+        <label>Sort throttle<select value={settings.splatSortThrottleHz} onChange={(event) => update({ splatSortThrottleHz: Number(event.target.value) as ViewerSettings['splatSortThrottleHz'] })}><option value={0}>Off (every frame)</option><option value={30}>30 Hz (interacting)</option></select></label>
+        <label className="file-picker">Load .ply / .spz<input type="file" accept=".ply,.spz" onChange={(event) => { const file = event.target.files?.[0]; if (file) { update({ scene: 'splats' }); viewer.dispatch({ type: 'loadSplatFile', name: file.name, file }); setSettings(viewer.getSettings()); } event.currentTarget.value = ''; }}/></label>
+        {loadedAssetName && <div className="asset-loaded"><span>{loadedAssetName}</span><button onClick={() => { viewer.dispatch({ type: 'clearLoadedSplat' }); setSettings(viewer.getSettings()); onClearAsset?.(); }}>Clear asset</button></div>}
+      </section>
       <Slider label="Points" value={settings.pointCount} min={100_000} max={5_000_000} step={100_000} format={(value) => `${(value / 1_000_000).toFixed(1)} M`} onChange={(value) => update({ pointCount: value })}/>
       <Slider label="Boxes" value={settings.boxCount} min={10_000} max={50_000} step={1_000} format={(value) => value.toLocaleString()} onChange={(value) => update({ boxCount: value })}/>
       <Slider label="Point size" value={settings.pointSizePx} min={1} max={8} step={1} format={(value) => `${value} px`} onChange={(value) => update({ pointSizePx: value })}/>
@@ -60,14 +89,15 @@ export function ControlPanel({ viewer, options, benchmarkResult, running, onStar
       <div className="button-row"><button onClick={() => viewer.dispatch({ type: 'cameraReset' })}>Reset camera</button><button onClick={focusScene}>Focus</button></div>
       <button className="recovery-button" onClick={() => viewer.dispatch({ type: 'destroyDeviceForTest' })}>Test device recovery</button>
       <div className="benchmark-block"><div className="benchmark-title"><h3>Orbit benchmark</h3><span>{options.warmup}s warmup | {options.duration}s</span></div><div className="button-row"><button className="primary" onClick={runBenchmark} disabled={running}>Run</button><button onClick={onCancelBenchmark} disabled={!running}>Cancel</button></div>
+        <Toggle label="Simulate interaction (throttle test)" checked={simulateInteraction} onChange={setSimulateInteraction}/>
         {running && <p className="submetric">Benchmark running...</p>}
-        {benchmarkResult && <><p className="result-summary">p50 {benchmarkResult.frameTimeMs.p50.toFixed(2)} ms | p95 {benchmarkResult.frameTimeMs.p95.toFixed(2)} ms | p99 {benchmarkResult.frameTimeMs.p99.toFixed(2)} ms<br/>long tasks {benchmarkResult.longTaskSupported ? benchmarkResult.longTaskCount : 'N/A'} | hidden {benchmarkResult.hiddenDuringRun ? 'yes' : 'no'} | heap {benchmarkResult.jsHeapBytes === null ? 'N/A' : `${(benchmarkResult.jsHeapBytes / 1_048_576).toFixed(1)} MB`}<br/>{benchmarkResult.totalFrames.toLocaleString()} frames</p><button className="download-result" onClick={downloadResult}>Download benchmark JSON</button></>}
+        {benchmarkResult && <><p className="result-summary">p50 {benchmarkResult.frameTimeMs.p50.toFixed(2)} ms | p95 {benchmarkResult.frameTimeMs.p95.toFixed(2)} ms | p99 {benchmarkResult.frameTimeMs.p99.toFixed(2)} ms<br/>long tasks {benchmarkResult.longTaskSupported ? benchmarkResult.longTaskCount : 'N/A'} | hidden {benchmarkResult.hiddenDuringRun ? 'yes' : 'no'} | heap {benchmarkResult.jsHeapBytes === null ? 'N/A' : `${(benchmarkResult.jsHeapBytes / 1_048_576).toFixed(1)} MB`}<br/>{benchmarkResult.totalFrames.toLocaleString()} frames</p>{benchmarkResult.splat && <p className="result-summary">Splat {benchmarkResult.splat.sortBackend.toUpperCase()} order p50 {benchmarkResult.splat.orderMsP50 === null ? 'N/A' : `${benchmarkResult.splat.orderMsP50.toFixed(2)} ms`} | sort p50 {benchmarkResult.splat.sortMsP50 === null ? 'N/A' : `${benchmarkResult.splat.sortMsP50.toFixed(2)} ms`} | overdraw p50 {benchmarkResult.splat.overdrawRatioP50.toFixed(2)}x | sorts/sec {benchmarkResult.splat.sortsPerSec.toFixed(1)}</p>}<button className="download-result" onClick={downloadResult}>Download benchmark JSON</button></>}
       </div>
     </div>}
   </aside>;
 }
-function Slider({ label, value, min, max, step, format, onChange }: { label: string; value: number; min: number; max: number; step: number; format: (value: number) => string; onChange: (value: number) => void }) {
-  return <label className="slider-label"><span>{label}<strong>{format(value)}</strong></span><input type="range" min={min} max={max} step={step} value={value} onChange={(event) => onChange(Number(event.target.value))}/></label>;
+function Slider({ label, value, min, max, step, format, onChange, onCommit, disabled = false }: { label: string; value: number; min: number; max: number; step: number; format: (value: number) => string; onChange: (value: number) => void; onCommit?: () => void; disabled?: boolean }) {
+  return <label className="slider-label"><span>{label}<strong>{format(value)}</strong></span><input type="range" min={min} max={max} step={step} value={value} disabled={disabled} onChange={(event) => onChange(Number(event.target.value))} onPointerUp={onCommit} onKeyUp={onCommit} onBlur={onCommit}/></label>;
 }
 function Toggle({ label, checked, disabled = false, onChange }: { label: string; checked: boolean; disabled?: boolean; onChange: (value: boolean) => void }) {
   return <label className="toggle-row"><span>{label}</span><input type="checkbox" checked={checked} disabled={disabled} onChange={(event) => onChange(event.target.checked)}/></label>;

@@ -31,7 +31,7 @@ fn vsOverlay(@builtin(vertex_index) vertex: u32) -> OverlayVertex {
   let axis = vertex / 2u;
   let axisDirections = array<vec3f, 3>(vec3f(1, 0, 0), vec3f(0, 1, 0), vec3f(0, 0, 1));
   let axisColors = array<vec3f, 3>(vec3f(1, 0.36, 0.32), vec3f(0.42, 1, 0.49), vec3f(0.40, 0.65, 1));
-  let length = array<f32, 4>(4, 4, 0.005, 360)[frame.sceneFlags.x];
+  let length = array<f32, 6>(4, 4, 0.005, 360, 4, 4)[frame.sceneFlags.x];
   let local = vec4f(axisDirections[axis] * f32(vertex % 2u) * length, 1);
   let chunk = chunkTable[0];
   var relative = vec3f(dot(chunk.row0, local), dot(chunk.row1, local), dot(chunk.row2, local));

@@ -4,10 +4,13 @@ import type {
 } from '../api/types';
 import { Camera64 } from '../camera/camera64';
 import { emptyCapabilities, errorMessage, requestDevice, type DeviceOptions } from '../gpu/device';
+import { actualShDegree } from '../gpu/arenaAllocator';
 import { emptyPasses, Renderer, type GpuCanvasSurface, type RenderedFrame } from '../gpu/renderer';
 import { normalizeBenchmark, OrbitBenchmark } from '../metrics/benchmark';
 import { RollingStats } from '../metrics/rollingStats';
 import { resetSyntheticCamera } from '../scene/syntheticScenes';
+import { loadSplatFile, SplatLoadError } from '../splat/loaders';
+import { isSplatScene, type SplatDataset } from '../splat/syntheticSplats';
 import { RenderScheduler } from '../scheduler/renderScheduler';
 import type { HostEvents, RenderHost } from './renderHost';
 
@@ -52,11 +55,16 @@ export class RenderEngine implements RenderHost {
   private errorCount = 0;
   private lastError: string | null = null;
   private diagnostics: string[] = [];
+  private loaded: SplatDataset | null = null;
+  private loadRevision = 0;
+  private sortRevision = 0;
+  private sortedRevision = -1;
 
   constructor(
     private readonly options: DeviceOptions,
     private settings: ViewerSettings,
     private readonly events: Omit<HostEvents, 'fatal'>,
+    private readonly sortPort: MessagePort | null,
   ) {
     this.capabilityReport = emptyCapabilities(options);
     resetSyntheticCamera(this.camera, settings);
@@ -91,9 +99,10 @@ export class RenderEngine implements RenderHost {
         const next = mergeSettings(this.settings, command.patch);
         if (next.scene !== this.settings.scene ||
           (next.scene === 'jitter' && next.jitterOffsetMeters !== this.settings.jitterOffsetMeters)) {
-          resetSyntheticCamera(this.camera, next);
+          this.resetCamera(next);
         }
         this.settings = next;
+        this.sortRevision++;
         this.scheduler.setContinuous(next.continuous || this.benchmark !== null);
         this.scheduler.invalidate('settings', now);
         break;
@@ -103,6 +112,7 @@ export class RenderEngine implements RenderHost {
           this.width = Math.max(1, Math.round(command.width));
           this.height = Math.max(1, Math.round(command.height));
           this.dpr = command.dpr > 0 && Number.isFinite(command.dpr) ? command.dpr : 1;
+          this.sortRevision++;
           this.scheduler.invalidate('resize', now);
         }
         break;
@@ -119,7 +129,7 @@ export class RenderEngine implements RenderHost {
         this.scheduler.invalidate('camera', now);
         break;
       case 'cameraReset':
-        resetSyntheticCamera(this.camera, this.settings);
+        this.resetCamera(this.settings);
         this.scheduler.invalidate('camera', now);
         break;
       case 'cameraFocusAabb':
@@ -135,8 +145,24 @@ export class RenderEngine implements RenderHost {
         this.benchmark = new OrbitBenchmark(
           normalizeBenchmark(command.config, this.settings), this.settings, this.capabilities, this.benchmarkCounters(),
         );
+        if (this.loaded && isSplatScene(this.benchmark.settings.scene)) {
+          this.benchmark.camera.focusAabb(this.loaded.bounds.min, this.loaded.bounds.max, this.width / this.height);
+        }
+        this.sortRevision++;
         this.scheduler.setContinuous(true);
         this.scheduler.invalidate('animation', now);
+        break;
+      case 'loadSplatFile':
+        void this.loadAsset(command.name, command.file);
+        break;
+      case 'clearLoadedSplat':
+        this.loadRevision++;
+        if (this.loaded) {
+          this.loaded = null;
+          if (isSplatScene(this.settings.scene)) this.resetCamera(this.settings);
+          this.sortRevision++;
+          this.scheduler.invalidate('data', now);
+        }
         break;
       case 'cancelBenchmark':
         this.benchmark = null;
@@ -146,6 +172,42 @@ export class RenderEngine implements RenderHost {
         break;
     }
     this.schedule();
+  }
+
+  private resetCamera(settings: ViewerSettings): void {
+    resetSyntheticCamera(this.camera, settings);
+    if (this.loaded && isSplatScene(settings.scene)) {
+      this.camera.focusAabb(this.loaded.bounds.min, this.loaded.bounds.max, this.width / this.height);
+    }
+  }
+
+  private async loadAsset(name: string, file: Blob): Promise<void> {
+    const revision = ++this.loadRevision;
+    const startedAt = performance.now();
+    try {
+      const data = await loadSplatFile(name, file);
+      if (this.disposed || revision !== this.loadRevision) return;
+      this.loaded = data;
+      this.sortRevision++;
+      if (isSplatScene(this.settings.scene)) this.resetCamera(this.settings);
+      this.scheduler.invalidate('data', performance.now());
+      this.schedule();
+      const shDegree = data.c ? 3 : 0;
+      const requested = data.c ? this.settings.splatShDegree : 0;
+      const limits = this.renderer?.device.limits;
+      const actual = limits ? actualShDegree(requested, data.pageChunks.length, limits) : requested;
+      const downgrade = requested > actual ? 'The device arena limit reduced SH3 to SH0.' : undefined;
+      this.events.assetLoad({
+        ok: true, name, splatCount: data.count, shDegree, actualShDegree: actual,
+        parseMs: performance.now() - startedAt, bounds: data.bounds,
+        warning: [data.warning, downgrade].filter(Boolean).join(' ') || undefined,
+      });
+    } catch (error) {
+      if (this.disposed || revision !== this.loadRevision) return;
+      this.events.assetLoad({
+        ok: false, name, code: error instanceof SplatLoadError ? error.code : 'bad_header', message: errorMessage(error),
+      });
+    }
   }
 
   reportCommandError(error: unknown): void {
@@ -161,6 +223,7 @@ export class RenderEngine implements RenderHost {
     this.renderer = null;
     current?.dispose();
     current?.device.destroy();
+    this.sortPort?.close();
   }
 
   private async openRenderer(probe: GpuCanvasSurface | null): Promise<CapabilityReport> {
@@ -173,7 +236,11 @@ export class RenderEngine implements RenderHost {
       device.destroy();
       return report;
     }
-    const renderer = new Renderer(device, format);
+    const renderer = new Renderer(device, format, this.sortPort,
+      report.crossOriginIsolated && report.hostModeActual === 'worker', () => {
+        this.scheduler.invalidate('data', performance.now());
+        this.schedule();
+      });
     const diagnostics: string[] = [];
     device.addEventListener('uncapturederror', (event) => {
       if (this.disposed) return;
@@ -209,6 +276,7 @@ export class RenderEngine implements RenderHost {
     this.lostCount++;
     this.lastError = `Device lost (${info.reason})${info.message ? ': ' + info.message : ''}`;
     this.renderer = null;
+    this.sortRevision++;
     this.cancelScheduledFrame();
     lost.dispose();
     this.frame = null;
@@ -292,11 +360,13 @@ export class RenderEngine implements RenderHost {
       const width = Math.min(limit, this.width);
       const height = Math.min(limit, this.height);
       const dpr = this.dpr;
-      if (!renderer.isPrepared(width, height, settings)) {
-        if (await renderer.prepare(width, height, settings, canvas)) this.rtAllocationCount++;
+      const loaded = this.loaded;
+      const revision = this.sortRevision;
+      if (!renderer.isPrepared(width, height, settings, loaded)) {
+        if (await renderer.prepare(width, height, settings, canvas, loaded, this.diagnostics)) this.rtAllocationCount++;
       }
       if (this.disposed || renderer !== this.renderer || benchmark !== this.benchmark) return;
-      if (!benchmark && settings !== this.settings) return;
+      if ((!benchmark && settings !== this.settings) || loaded !== this.loaded) return;
       const frameAt = performance.now();
       if (benchmark && !benchmark.beforeFrame(frameAt)) {
         this.benchmark = null;
@@ -313,7 +383,11 @@ export class RenderEngine implements RenderHost {
           ? settings.interactingScale
           : settings.settledScale
       );
-      this.frame = renderer.render(benchmark?.camera ?? this.camera, settings, activeScale);
+      this.frame = renderer.render(
+        benchmark?.camera ?? this.camera, settings, activeScale, frameAt, state,
+        benchmark?.config.simulateInteraction === true, revision !== this.sortedRevision,
+      );
+      this.sortedRevision = revision;
       const submittedAt = performance.now();
       const justRecovered = this.awaitingRecoveryFrame;
       if (justRecovered) {
@@ -330,7 +404,8 @@ export class RenderEngine implements RenderHost {
       this.lastFrameAt = now;
       this.lastFrameState = state;
       this.recordSubmit(submittedAt);
-      const measured = benchmark?.recordFrame(frameAt, renderer.allocationBytes, this.frame.resolution, dpr);
+      const measured = benchmark?.recordFrame(frameAt, renderer.allocationBytes, this.frame.resolution, dpr,
+        this.frame.passMask, renderer.splatTelemetry(this.frame), renderer.splatSortedCount(this.frame), this.frame.splatOrderUpdated);
       const finishTiming = measured && this.frame.timing && this.capabilities.timestampQuerySupported
         ? benchmark?.trackTiming()
         : undefined;
@@ -363,9 +438,11 @@ export class RenderEngine implements RenderHost {
         this.lastTimingFrame = id;
         this.passes = passes;
         this.submitLatencyMs = submitLatencyMs;
-        this.gpuTotalMs = passes.every((pass) => pass.gpuMs !== null)
+        this.gpuTotalMs = this.capabilities.timestampQuerySupported
           ? passes.reduce((sum, pass) => sum + (pass.gpuMs ?? 0), 0)
           : null;
+        const sortMs = passes.find((pass) => pass.name === 'splatSort')?.gpuMs;
+        if (sortMs != null) renderer.recordSplatTiming(sortMs);
         if (performance.now() - this.lastReportAt >= reportIntervalMs) this.publish();
       }
       this.finishBenchmark();
@@ -417,6 +494,7 @@ export class RenderEngine implements RenderHost {
     const perf = performance as Performance & { memory?: { usedJSHeapSize?: number } };
     this.events.telemetry({
       timestamp: now,
+      splat: frame ? this.renderer?.splatTelemetry(frame) ?? null : null,
       schedulerState: this.scheduler.state,
       submitsPerSec: this.submitTimes.length * (1000 / rateWindowMs),
       cpuEncodeMs: this.cpuEncodeMs,
@@ -428,7 +506,7 @@ export class RenderEngine implements RenderHost {
         sampleCount: stats.count, p50Ms: stats.p50, p95Ms: stats.p95, p99Ms: stats.p99,
         over33msCount: stats.over33msCount, recentMs: stats.recentMs,
       },
-      counts: frame?.counts ?? { drawCalls: 0, vertices: 0, instances: 0, points: 0 },
+      counts: (frame && this.renderer?.frameCounts(frame)) ?? { drawCalls: 0, vertices: 0, instances: 0, points: 0 },
       resolution: {
         ...(frame?.resolution ?? {
           canvasWidth: this.canvas?.width ?? 0, canvasHeight: this.canvas?.height ?? 0,

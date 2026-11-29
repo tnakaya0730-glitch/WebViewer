@@ -5,8 +5,15 @@ import { computeCameraRelativeMatrix } from './chunkTransform';
 
 const identity = new Float64Array([1, 0, 0, 0, 1, 0, 0, 0, 1]);
 const origin = [0, 0, 0] as const;
-export const SceneIds = { boxes: 0, points: 1, jitter: 2, zfight: 3 } as const;
+export const SceneIds = { boxes: 0, points: 1, jitter: 2, zfight: 3, splats: 4, splats_occluded: 5 } as const;
 export const ChunkCount = 2;
+export const OcclusionBoxes = new Float32Array([
+  -1.15, -0.42, 2.85, 0.85,
+  1.45, 0.55, 2.55, 0.73,
+  0.12, -0.65, -2.95, 0.72,
+  2.85, -0.32, -0.15, 0.74,
+  -2.9, 0.28, 0.2, 0.65,
+]);
 export const InstanceBytes = 4 * Float32Array.BYTES_PER_ELEMENT;
 export const JitterGridQuadCount = 1 + 2 * 21;
 
@@ -30,6 +37,8 @@ export function resetSyntheticCamera(camera: Camera64, settings: SceneSettings):
     case 'points': camera.reset(origin, 32, 0.25, 0.22); break;
     case 'jitter': camera.reset(jitterChunks[settings.jitterOffsetMeters].translation, 0.1); break;
     case 'zfight': camera.reset(nearPlane.translation, 5_000); break;
+    case 'splats':
+    case 'splats_occluded': camera.reset(origin, 9, 0.18, 0.12); break;
   }
 }
 

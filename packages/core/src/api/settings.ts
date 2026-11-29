@@ -7,7 +7,8 @@ export function scaleOr(value: unknown, fallback: number): number {
 }
 
 export function sceneOr(value: unknown, fallback: SceneMode): SceneMode {
-  return value === 'boxes' || value === 'points' || value === 'jitter' || value === 'zfight' ? value : fallback;
+  return value === 'boxes' || value === 'points' || value === 'jitter' || value === 'zfight' ||
+    value === 'splats' || value === 'splats_occluded' ? value : fallback;
 }
 
 function clamp(value: unknown, min: number, max: number, fallback: number): number {
@@ -21,6 +22,11 @@ function booleanOr(value: unknown, fallback: boolean): boolean {
 export function initialSettings(patch: Partial<ViewerSettings>): ViewerSettings {
   return mergeSettings({
     preset: 'balanced',
+    splatCount: 1_000_000,
+    splatSortBackend: 'gpu',
+    splatSortKeyBits: 16,
+    splatShDegree: 0,
+    splatSortThrottleHz: 0,
     interactingScale: 0.75,
     settledScale: 1,
     dynamicScaleEnabled: true,
@@ -43,6 +49,14 @@ export function mergeSettings(settings: ViewerSettings, patch: Partial<ViewerSet
   const presetScale = preset === settings.preset ? settings.interactingScale : presetScales[preset];
   return {
     preset,
+    splatCount: Math.round(clamp(patch.splatCount, 100_000, 2_500_000, settings.splatCount)),
+    splatSortBackend: patch.splatSortBackend === 'gpu' || patch.splatSortBackend === 'cpu'
+      ? patch.splatSortBackend : settings.splatSortBackend,
+    splatSortKeyBits: patch.splatSortKeyBits === 16 || patch.splatSortKeyBits === 24 || patch.splatSortKeyBits === 32
+      ? patch.splatSortKeyBits : settings.splatSortKeyBits,
+    splatShDegree: patch.splatShDegree === 0 || patch.splatShDegree === 3 ? patch.splatShDegree : settings.splatShDegree,
+    splatSortThrottleHz: patch.splatSortThrottleHz === 0 || patch.splatSortThrottleHz === 30
+      ? patch.splatSortThrottleHz : settings.splatSortThrottleHz,
     interactingScale: scaleOr(patch.interactingScale, presetScale),
     settledScale: scaleOr(patch.settledScale, settings.settledScale),
     dynamicScaleEnabled: booleanOr(patch.dynamicScaleEnabled, settings.dynamicScaleEnabled),

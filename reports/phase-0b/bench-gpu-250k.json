@@ -1,0 +1,193 @@
+{
+  "config": {
+    "name": "orbit",
+    "scene": "splats",
+    "pointCount": 1000000,
+    "boxCount": 20000,
+    "scale": 0.75,
+    "warmupSeconds": 3,
+    "durationSeconds": 6,
+    "splatCount": 250000,
+    "splatSortBackend": "gpu",
+    "splatSortKeyBits": 16,
+    "splatShDegree": 0,
+    "splatSortThrottleHz": 0,
+    "simulateInteraction": false,
+    "runOrderLabel": "1-gpu-250k"
+  },
+  "settings": {
+    "preset": "balanced",
+    "splatCount": 250000,
+    "splatSortBackend": "gpu",
+    "splatSortKeyBits": 16,
+    "splatShDegree": 0,
+    "splatSortThrottleHz": 0,
+    "interactingScale": 0.75,
+    "settledScale": 1,
+    "dynamicScaleEnabled": true,
+    "continuous": true,
+    "scene": "splats",
+    "pointCount": 1000000,
+    "pointSizePx": 2,
+    "boxCount": 20000,
+    "useRtc": true,
+    "jitterOffsetMeters": 10000000
+  },
+  "resolution": {
+    "canvasWidth": 1280,
+    "canvasHeight": 800,
+    "internalWidth": 960,
+    "internalHeight": 600,
+    "dpr": 1
+  },
+  "environment": {
+    "hostModeRequested": "worker",
+    "hostModeActual": "worker",
+    "limitsMode": "adapter",
+    "powerPreference": "low",
+    "supported": true,
+    "isFallbackAdapter": false,
+    "crossOriginIsolated": true,
+    "userAgent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/158.0.0.0 Safari/537.36",
+    "adapterInfo": {
+      "vendor": "nvidia",
+      "architecture": "blackwell",
+      "device": "",
+      "description": "",
+      "subgroupMinSize": 32,
+      "subgroupMaxSize": 32,
+      "isFallbackAdapter": false
+    },
+    "requestedFeatures": [
+      "timestamp-query",
+      "subgroups",
+      "shader-f16",
+      "indirect-first-instance",
+      "texture-compression-bc",
+      "float32-blendable",
+      "float32-filterable"
+    ],
+    "enabledFeatures": [
+      "float32-blendable",
+      "texture-compression-bc",
+      "timestamp-query",
+      "shader-f16",
+      "core-features-and-limits",
+      "float32-filterable",
+      "indirect-first-instance",
+      "subgroups"
+    ],
+    "limits": {
+      "maxTextureDimension1D": 16384,
+      "maxTextureDimension2D": 16384,
+      "maxTextureDimension3D": 2048,
+      "maxTextureArrayLayers": 2048,
+      "maxBindGroups": 4,
+      "maxBindGroupsPlusVertexBuffers": 24,
+      "maxBindingsPerBindGroup": 1000,
+      "maxDynamicUniformBuffersPerPipelineLayout": 10,
+      "maxDynamicStorageBuffersPerPipelineLayout": 8,
+      "maxSampledTexturesPerShaderStage": 48,
+      "maxSamplersPerShaderStage": 16,
+      "maxStorageBuffersPerShaderStage": 16,
+      "maxStorageTexturesPerShaderStage": 8,
+      "maxUniformBuffersPerShaderStage": 12,
+      "maxUniformBufferBindingSize": 65536,
+      "maxStorageBufferBindingSize": 2147483644,
+      "minUniformBufferOffsetAlignment": 256,
+      "minStorageBufferOffsetAlignment": 256,
+      "maxVertexBuffers": 8,
+      "maxBufferSize": 2147483648,
+      "maxVertexAttributes": 30,
+      "maxVertexBufferArrayStride": 2048,
+      "maxInterStageShaderVariables": 28,
+      "maxColorAttachments": 8,
+      "maxColorAttachmentBytesPerSample": 128,
+      "maxComputeWorkgroupStorageSize": 32768,
+      "maxComputeInvocationsPerWorkgroup": 1024,
+      "maxComputeWorkgroupSizeX": 1024,
+      "maxComputeWorkgroupSizeY": 1024,
+      "maxComputeWorkgroupSizeZ": 64,
+      "maxComputeWorkgroupsPerDimension": 65535
+    },
+    "timestampQuerySupported": true,
+    "preferredCanvasFormat": "bgra8unorm"
+  },
+  "startedAt": "2026-11-29T18:55:04.490Z",
+  "finishedAt": "2026-11-29T18:55:13.503Z",
+  "totalFrames": 342,
+  "frameTimeMs": {
+    "p50": 17.510000005364418,
+    "p95": 18.16500000655651,
+    "p99": 18.54500000178814,
+    "mean": 17.560791788868542,
+    "over33msCount": 0
+  },
+  "passGpuMs": {
+    "scene": {
+      "p50": 0.000032,
+      "p95": 0.000384
+    },
+    "splatOrder": {
+      "p50": 0.12608,
+      "p95": 0.205632
+    },
+    "splatSort": {
+      "p50": 0.250112,
+      "p95": 0.280832
+    },
+    "splatProject": {
+      "p50": 0.309376,
+      "p95": 0.387904
+    },
+    "splatRaster": {
+      "p50": 0.839584,
+      "p95": 2.04368
+    },
+    "upscale": {
+      "p50": 0.068768,
+      "p95": 0.0736
+    },
+    "overlay": {
+      "p50": 0.001088,
+      "p95": 0.004352
+    }
+  },
+  "passExecutedCounts": {
+    "scene": 342,
+    "splatOrder": 342,
+    "splatSort": 342,
+    "splatProject": 342,
+    "splatRaster": 342,
+    "upscale": 342,
+    "overlay": 342
+  },
+  "splat": {
+    "sortBackend": "gpu",
+    "keyBits": 16,
+    "shDegree": 0,
+    "actualShDegree": 0,
+    "sortDomainCount": 250000,
+    "visibleSplatsP50": 250000,
+    "overdrawRatioP50": 35.42311111111111,
+    "orderMsP50": 0.37504,
+    "orderMsP95": 0.47344,
+    "sortMsP50": 0.250112,
+    "sortMsP95": 0.280832,
+    "uploadMsP50": null,
+    "uploadMsP95": null,
+    "sortsPerSec": 57.1120347748436,
+    "sortSkipRatio": 0,
+    "orderStalenessP95": 0,
+    "runOrderLabel": "1-gpu-250k"
+  },
+  "uncapturedErrorCount": 0,
+  "rtAllocationCount": 1,
+  "rtAllocationDelta": 1,
+  "deviceLostDuringRun": false,
+  "vramPeakBytes": 29288372,
+  "hiddenDuringRun": false,
+  "longTaskSupported": true,
+  "longTaskCount": 0,
+  "jsHeapBytes": null
+}

@@ -2,6 +2,7 @@ export type * from './api/types';
 export { createViewer, type ViewerInitOptions } from './host/createViewer';
 export * from './contracts/arena';
 export * from './contracts/splat';
+export { PROJECTED_SPLAT } from './splat/splatPacking';
 export * from './contracts/coordinates';
 export { Camera64 } from './camera/camera64';
 export { createReversedZPerspective, unprojectReversedZ } from './camera/projection';
