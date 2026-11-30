@@ -144,7 +144,7 @@ it('keeps RenderBundles across visibility changes and invalidates before arena s
   const arena = { commands, vertices: { buffer: {} }, indices: { buffer: {} } };
   const mesh = await MeshPipeline.create(device as unknown as GPUDevice, 'rgba8unorm', {} as GPUBuffer, {} as GPUBuffer,
     {} as GPUBuffer, { buffer: {} } as Parameters<typeof MeshPipeline.create>[5], arena as Parameters<typeof MeshPipeline.create>[6],
-    { table: {}, textureView: {}, sampler: {} } as Parameters<typeof MeshPipeline.create>[7]);
+    { table: {} as GPUBuffer, view: () => ({} as GPUTextureView), sampler: {} as GPUSampler } as Parameters<typeof MeshPipeline.create>[7]);
   vi.unstubAllGlobals();
   const pass = { executeBundles: vi.fn() } as unknown as GPURenderPassEncoder;
   const first = { command: 4, indexCount: 3 }, second = { command: 6, indexCount: 9 };

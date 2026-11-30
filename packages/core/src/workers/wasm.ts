@@ -2,7 +2,8 @@ import type { DecoderCapabilityEntry, DecoderCapabilities } from '../api/types';
 import { SceneAssetError } from '../scene/assetError';
 
 export function decoderCapabilities(): DecoderCapabilities {
-  return { laz: { status: 'available' }, draco: { status: 'available' }, meshopt: { status: 'available' }, sog: { status: 'available' } };
+  return { laz: { status: 'available' }, draco: { status: 'available' }, meshopt: { status: 'available' },
+    sog: { status: 'available' }, ktx2: { status: 'available' } };
 }
 
 export async function wasmBytes(url: string): Promise<Uint8Array<ArrayBuffer>> {

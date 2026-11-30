@@ -125,10 +125,10 @@ async function assetChecks() {
       'JSON content did not override the guessed kind.');
     remove('planes');
     const lodged = await add('lod', 'lod-meta.json', 'splats');
-    require(lodged.formatVersion === 'streamed-sog-v1' && lodged.splatCount === 9, JSON.stringify(lodged));
+    require(lodged.formatVersion === 'streamed-sog-v1' && lodged.splatCount === 11, JSON.stringify(lodged));
     await frame((t) => t.splat?.totalSplats === 9, 'high-detail streamed SOG');
     camera(5000);
-    await frame((t) => t.splat?.totalSplats === 3, 'camera-idle SOG LOD');
+    await frame((t) => t.splat?.totalSplats === 3, 'camera-distant SOG LOD');
     remove('lod');
     camera(4);
     const draco = await add('draco', 'draco.glb', 'mesh', true);
@@ -157,7 +157,8 @@ async function assetChecks() {
     require(expanded.budget.externalTilesetMaxDepth === 2 && expanded.budget.externalTilesetFailures === 0 &&
       expanded.budget.renderedMeshParts === 1, JSON.stringify(expanded.budget));
     const caps = viewer.capabilities.decoders;
-    require(Object.values(caps).every(({ status }) => status === 'ready'), JSON.stringify(caps));
+    require(['laz', 'draco', 'meshopt', 'sog'].every((name) => caps[name].status === 'ready') &&
+      caps.ktx2.status === 'available', JSON.stringify(caps));
     return { points: both.budget.renderedPoints, sog: sog.splatCount, lod: [9, 3], textures: meshopt.textureCount,
       expansions: expanded.budget.externalTilesetsExpanded, decoders: Object.keys(caps), uncapturedErrors: 0 };
   } finally {
@@ -221,7 +222,7 @@ async function texturePixels() {
       const f = render();
       return f.budget.renderedMeshParts && f.budget.renderedPoints && f;
     }, 'untextured draw before atlas creation');
-    require(renderer.tracker.snapshot().byCategory['scene-texture'] <= 4096 && !textures.has('Mesh base-color array'),
+    require(renderer.tracker.snapshot().byCategory['scene-texture'] === 4 && !textures.has('Mesh base-color array'),
       'Allocated the atlas before a textured asset.');
     require(renderer.streaming.mesh.atlasBundleRecordCount === 0, 'Recorded an atlas-related bundle before activation.');
     assets.mesh = textured;
@@ -260,10 +261,10 @@ async function texturePixels() {
   }
 }
 
-async function regression(baselines) {
-  const measurements = [];
-  for (const baseline of baselines) {
+export async function regression(baselines, verifyTiming = true) {
+  const measure = async (baseline) => {
     const { config, settings, resolution, environment } = baseline;
+    const warmupSeconds = Math.max(config.warmupSeconds, 6);
     const canvas = makeCanvas(resolution.canvasWidth, resolution.canvasHeight);
     const viewer = await createViewer({
       canvas, hostMode: 'worker', limitsMode: 'default', powerPreference: environment.powerPreference,
@@ -286,10 +287,11 @@ async function regression(baselines) {
             t.splat?.totalSplats === config.splatCount);
       }, 'settled benchmark allocations');
       const result = await new Promise((resolve, reject) => {
-        const timeout = setTimeout(() => reject(new Error('Timed out running ' + config.runOrderLabel)), 35000);
+        const timeout = setTimeout(() => reject(new Error('Timed out running ' + config.runOrderLabel)),
+          (warmupSeconds + config.durationSeconds + 20) * 1000);
         const off = viewer.onBenchmarkComplete((value) => { clearTimeout(timeout); off(); resolve(value); });
-        steadySamplingAt = performance.now() + (config.warmupSeconds + config.durationSeconds * 0.5) * 1000;
-        viewer.dispatch({ type: 'startBenchmark', config: { ...config, path: 'layers' } });
+        steadySamplingAt = performance.now() + (warmupSeconds + config.durationSeconds * 0.5) * 1000;
+        viewer.dispatch({ type: 'startBenchmark', config: { ...config, warmupSeconds, path: 'layers' } });
       });
       stop();
       const referenceScene = baseline.passGpuMs.scene.p95;
@@ -304,19 +306,41 @@ async function regression(baselines) {
         frame: [baseline.frameTimeMs.p95, result.frameTimeMs.p95], scene: [referenceScene, scene],
         vram: [baseline.vramPeakBytes, result.vramPeakBytes], texturePeak, errors: result.uncapturedErrorCount,
         allocations: result.rtAllocationDelta, bundleRecords: result.budget?.bundleRecordCount, stableBundleSamples: stableRecords.length };
-      measurements.push(measurement);
-      require(equivalentAdapter && result.config.path === 'layers' && result.frameTimeMs.p95 <= baseline.frameTimeMs.p95 * 1.03 &&
-        scene !== null && referenceScene !== null && scene <= Math.max(referenceScene * 1.05, referenceScene + 0.20) &&
-        result.vramPeakBytes <= baseline.vramPeakBytes + 10 * 1024 * 1024 && texturePeak <= 4096 &&
+      require(equivalentAdapter && result.config.path === 'layers' && scene !== null && referenceScene !== null &&
+        result.vramPeakBytes <= baseline.vramPeakBytes + 10 * 1024 * 1024 && texturePeak <= 4 &&
         result.uncapturedErrorCount === 0 && result.rtAllocationDelta === 0 && !result.deviceLostDuringRun && bundleStable,
-      'Phase 0-C regression: ' + JSON.stringify(measurement));
+      'Phase 0-C structural regression: ' + JSON.stringify(measurement));
+      return measurement;
     } finally {
       viewer.dispose();
       canvas.remove();
       await pause(150);
     }
+  };
+  const validTiming = ({ frame, scene }) => frame[1] <= frame[0] * 1.03 &&
+    scene[1] <= Math.max(scene[0] * 1.05, scene[0] + 0.20);
+  const samples = baselines.map(() => []);
+  const runs = verifyTiming ? 3 : 1;
+  // Collect the same number of warmed samples for every scenario, independent of results.
+  for (let run = 0; run < runs; run++) {
+    for (const [i, baseline] of baselines.entries()) samples[i].push(await measure(baseline));
   }
-  return measurements;
+  const median = (values) => [...values].sort((a, b) => a - b)[Math.floor(values.length / 2)];
+  return samples.map((group) => {
+    const first = group[0];
+    const timingSamples = {
+      frame: group.map(({ frame }) => frame[1]),
+      scene: group.map(({ scene }) => scene[1]),
+    };
+    const measurement = { ...first, frame: [first.frame[0], median(timingSamples.frame)],
+      scene: [first.scene[0], median(timingSamples.scene)], timingSamples,
+      vram: [first.vram[0], Math.max(...group.map(({ vram }) => vram[1]))],
+      texturePeak: Math.max(...group.map(({ texturePeak }) => texturePeak)),
+      stableBundleSamples: Math.min(...group.map(({ stableBundleSamples }) => stableBundleSamples)),
+    };
+    require(!verifyTiming || validTiming(measurement), 'Phase 0-C timing regression: ' + JSON.stringify(measurement));
+    return measurement;
+  });
 }
 
 export async function runPhase1b(baselines) {

@@ -3,8 +3,9 @@ import type { ViewerState } from '../api/reducer';
 import type { MeshNode } from '../mesh/tilesetLoader';
 import type { PointOctree } from '../pointcloud/pointOctree';
 import type { SplatDataset } from '../splat/syntheticSplats';
+import type { StreamedSplatSource } from '../splat/streamedSog';
 
-export type LayerData = PointOctree | MeshNode | SplatDataset;
+export type LayerData = PointOctree | MeshNode | SplatDataset | StreamedSplatSource;
 export interface RenderLayer<T = LayerData> {
   layerSlot: number;
   id: string;
@@ -13,6 +14,14 @@ export interface RenderLayer<T = LayerData> {
   preset: boolean;
 }
 export type SplatLayer = RenderLayer<SplatDataset>;
+export type StreamedSplatLayer = RenderLayer<StreamedSplatSource>;
+export type SplatRenderLayer = SplatLayer | StreamedSplatLayer;
+export function isStreamedSplat(data: LayerData): data is StreamedSplatSource {
+  return 'kind' in data && data.kind === 'streamed-sog';
+}
+export function isStreamedSplatLayer(layer: SplatRenderLayer): layer is StreamedSplatLayer {
+  return isStreamedSplat(layer.dataset);
+}
 export type StreamLayer = RenderLayer<PointOctree | MeshNode>;
 
 export class LayerManager {
@@ -22,13 +31,13 @@ export class LayerManager {
   private readonly entries = new Map<number, LayerState>();
   private legacy: ViewerState['legacy'] = {};
   private presets: ViewerState['presets'] = {};
-  private splats: readonly SplatLayer[] = [];
+  private splats: readonly SplatRenderLayer[] = [];
   private streams: readonly StreamLayer[] = [];
   structureRevision = 0;
   propertyRevision = 0;
   sortRevision = 0;
 
-  get splatLayers(): readonly SplatLayer[] { return this.splats; }
+  get splatLayers(): readonly SplatRenderLayer[] { return this.splats; }
   get streamLayers(): readonly StreamLayer[] { return this.streams; }
   get states(): ReadonlyMap<number, LayerState> { return this.entries; }
 
@@ -77,25 +86,27 @@ export class LayerManager {
 
   setDataset(id: string, dataset: LayerData): void {
     if (!this.slots.has(id)) return;
+    if (this.datasets.get(id) === dataset) return;
     this.datasets.set(id, dataset);
     this.rebuild();
   }
 
   private rebuild() {
     this.structureRevision++;
-    const splats: SplatLayer[] = [];
+    const splats: SplatRenderLayer[] = [];
     const streams: StreamLayer[] = [];
     for (const [id, dataset] of this.datasets) {
       const layerSlot = this.slots.get(id)!;
       const entry = this.entries.get(layerSlot)!;
       const legacy = this.legacy[entry.kind] === id;
       const preset = this.presets[entry.kind] === id;
-      if ('pageChunks' in dataset) splats.push({ id, layerSlot, dataset, legacy, preset });
+      if (isStreamedSplat(dataset)) splats.push({ id, layerSlot, dataset, legacy, preset });
+      else if ('pageChunks' in dataset) splats.push({ id, layerSlot, dataset, legacy, preset });
       else streams.push({ id, layerSlot, dataset, legacy, preset });
     }
     const same = <T>(a: readonly RenderLayer<T>[], b: readonly RenderLayer<T>[]) => a.length === b.length &&
       a.every((entry, i) => entry.id === b[i]?.id && entry.layerSlot === b[i]?.layerSlot && entry.dataset === b[i]?.dataset);
-    if (!same(this.splats, splats)) this.splats = splats;
+    if (!same<SplatDataset | StreamedSplatSource>(this.splats, splats)) this.splats = splats;
     if (!same(this.streams, streams)) this.streams = streams;
   }
 }

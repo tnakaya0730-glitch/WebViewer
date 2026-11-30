@@ -11,6 +11,7 @@ export type SceneMode = 'boxes' | 'points' | 'jitter' | 'zfight' | 'splats' | 's
 export type SplatSortBackend = 'gpu' | 'cpu';
 export type SplatSortKeyBits = 16 | 24 | 32;
 export type SplatShDegree = 0 | 3;
+export type CompressedTextureFormat = 'bc7-rgba-unorm' | 'astc-4x4-unorm' | 'etc2-rgba8unorm';
 export type AssetLoadErrorCode = 'too_large' | 'unsupported_format' | 'bad_header' | 'truncated' | 'network' | 'decoder_unavailable';
 
 export type DecoderStatus = 'available' | 'ready' | 'error';
@@ -24,6 +25,7 @@ export interface DecoderCapabilities {
   draco: DecoderCapabilityEntry;
   meshopt: DecoderCapabilityEntry;
   sog: DecoderCapabilityEntry;
+  ktx2: DecoderCapabilityEntry;
 }
 
 export type AssetFormat = 'ply' | 'spz' | 'sog' | 'streamed-sog' | 'copc' | 'glb' | '3dtiles';
@@ -90,6 +92,7 @@ export interface CapabilityReport {
   timestampQuerySupported: boolean;
   preferredCanvasFormat: string;
   decoders?: DecoderCapabilities;
+  compressedTextureFormat?: CompressedTextureFormat | null;
 }
 
 export interface PassTimingMs {
@@ -115,6 +118,17 @@ export interface SplatTelemetry {
   uploadMs: number | null;
   orderStalenessFrames: number;
   loadedAssetName: string | null;
+  datasetTotalSplats?: number;
+  residentPages?: number;
+  activePages?: number;
+  streamingEvictionsTotal?: number;
+  splatUploadBytesThisFrame?: number;
+  cutoversTotal?: number;
+  ancestorDescendantOverlaps?: number;
+  pendingRetirePages?: number;
+  logicalSlotsInUse?: number;
+  refineBlockedByBudget?: number;
+  sortBackend?: SplatSortBackend;
 }
 
 export interface BudgetTelemetry {
@@ -139,6 +153,8 @@ export interface BudgetTelemetry {
   arenaReallocationCount: number;
   textureLayersUsed: number;
   textureLayersCapacity: number;
+  compressedTextureLayersUsed: number;
+  compressedTextureLayersCapacity: number;
   externalTilesetsExpanded: number;
   externalTilesetMaxDepth: number;
   externalTilesetFailures: number;
@@ -242,6 +258,8 @@ export interface BenchmarkResult {
     bundleRecordCount: number;
     bundleReuseRatio: number;
     arenaReallocationCount: number;
+    compressedTextureLayersUsed: number;
+    compressedTextureLayersCapacity: number;
   };
   splat?: {
     sortBackend: SplatSortBackend;

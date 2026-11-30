@@ -12,9 +12,10 @@ import {
 import { OVERLAY_CAPACITY, OVERLAY_STRIDE, OverlayFrame } from '../annotations/overlayMath';
 import { Picker, type PickQueue } from '../picking/picker';
 import { pickBindGroupLayout } from '../picking/pickLayout';
-import type { SplatLayer } from '../scene/layerManager';
+import { isStreamedSplatLayer, type SplatRenderLayer } from '../scene/layerManager';
 import { GpuResourceTracker } from './resourceTracker';
 import { StreamingScene, usesStreaming, type SceneAssets, type StreamServices } from '../scene/streamingScene';
+import { UPLOAD_BYTES_PER_FRAME } from '../budget/globalBudgetManager';
 import sceneWgsl from './shaders/scene.wgsl?raw';
 import edlWgsl from './shaders/edl.wgsl?raw';
 import upscaleWgsl from './shaders/upscale.wgsl?raw';
@@ -231,25 +232,31 @@ export class Renderer {
     return this.tracker.bytes;
   }
 
-  isPrepared(width: number, height: number, settings: ViewerSettings, loaded: SplatDataset | readonly SplatLayer[] | null, assets = noSceneAssets): boolean {
+  isPrepared(width: number, height: number, settings: ViewerSettings, loaded: SplatDataset | readonly SplatRenderLayer[] | null, assets = noSceneAssets): boolean {
     return this.targets?.width === width && this.targets.height === height && !this.needsInstances(settings, assets) &&
       (!usesStreaming(settings, assets) || this.streaming?.budgetMb === settings.vramBudgetMb) &&
-      (!this.usesSplats(settings, loaded) || (this.splats?.arenaBudgetMb === this.splatArenaBudget(settings, loaded) &&
+      (!this.usesSplats(settings, loaded) ? !this.splats?.streamingMode : (this.splats?.arenaBudgetMb === this.splatArenaBudget(settings, loaded) &&
+        this.splats.streamingMode === this.usesStreamedSplats(loaded) &&
         this.splats.isPrepared(settings, loaded)));
   }
 
-  private usesSplats(settings: ViewerSettings, loaded: SplatDataset | readonly SplatLayer[] | null): boolean {
+  private usesSplats(settings: ViewerSettings, loaded: SplatDataset | readonly SplatRenderLayer[] | null): boolean {
     return Array.isArray(loaded) ? loaded.length > 0 : isSplatScene(settings.scene);
   }
 
-  private splatArenaBudget(settings: ViewerSettings, loaded: SplatDataset | readonly SplatLayer[] | null): number | null {
+  private splatArenaBudget(settings: ViewerSettings, loaded: SplatDataset | readonly SplatRenderLayer[] | null): number | null {
+    if (this.usesStreamedSplats(loaded)) return settings.vramBudgetMb;
     return settings.scene === 'integrated' && (!Array.isArray(loaded) || (loaded.length === 1 &&
       (loaded[0]!.preset || loaded[0]!.legacy))) ? settings.vramBudgetMb : null;
   }
 
+  private usesStreamedSplats(loaded: SplatDataset | readonly SplatRenderLayer[] | null): boolean {
+    return Array.isArray(loaded) && loaded.some(isStreamedSplatLayer);
+  }
+
   async prepare(
     width: number, height: number, settings: ViewerSettings, canvas: GpuCanvasSurface,
-    loaded: SplatDataset | readonly SplatLayer[] | null, diagnostics: string[], assets = noSceneAssets,
+    loaded: SplatDataset | readonly SplatRenderLayer[] | null, diagnostics: string[], assets = noSceneAssets,
     truncated?: (id: string, truncated: boolean) => void,
   ): Promise<boolean> {
     if (this.needsInstances(settings, assets)) await this.prepareInstances(settings);
@@ -271,14 +278,19 @@ export class Renderer {
     }
     if (this.usesSplats(settings, loaded)) {
       const arenaBudget = this.splatArenaBudget(settings, loaded);
-      if (this.splats?.arenaBudgetMb !== arenaBudget) {
-        this.splats?.dispose();
+      const streaming = this.usesStreamedSplats(loaded);
+      if (this.splats && (this.splats.arenaBudgetMb !== arenaBudget || this.splats.streamingMode !== streaming)) {
+        this.splats.dispose();
         this.splats = null;
+        this.arenaReallocationCount++;
       }
       if (!this.splats) {
         const splats = await SplatPipeline.create(
           this.device, this.tracker, colorFormat, depth.format, diagnostics,
           this.sortPort, this.shareSortBuffers, this.onCpuSortReady, arenaBudget,
+          streaming, this.streamServices?.decoder,
+          (layer, error) => this.streamServices?.error(layer.dataset.name, error, layer),
+          () => { this.arenaReallocationCount++; },
         );
         if (this.disposed) {
           splats.dispose();
@@ -286,7 +298,10 @@ export class Renderer {
         }
         this.splats = splats;
       }
-      await this.splats.prepare(settings, loaded, truncated);
+      await this.splats.prepareStatic(settings, loaded, truncated);
+    } else if (this.splats?.streamingMode) {
+      this.splats.dispose();
+      this.splats = null;
     }
     return this.ensureTargets(width, height, canvas);
   }
@@ -341,7 +356,7 @@ export class Renderer {
   render(
     camera: Camera64, settings: ViewerSettings, activeScale: number, now: number, state: SchedulerState,
     simulateInteraction: boolean, forceSort: boolean, assets = noSceneAssets, highlight: number | null = null,
-    loaded: SplatDataset | readonly SplatLayer[] | null = null, layerStates?: ReadonlyMap<number, LayerState>,
+    loaded: SplatDataset | readonly SplatRenderLayer[] | null = null, layerStates?: ReadonlyMap<number, LayerState>,
     snapshot?: ViewerSnapshot, picks?: PickQueue, frameId = 0, dpr = 1,
     projections?: (packet: import('../api/types').OverlayProjectionPacket) => void,
   ): RenderedFrame {
@@ -351,6 +366,11 @@ export class Renderer {
     const { width, height, colorViews, depthView, edl, upscale, overlay } = targets;
     const internalWidth = Math.max(1, Math.round(width * activeScale));
     const internalHeight = Math.max(1, Math.round(height * activeScale));
+    const splat = this.usesSplats(settings, loaded) ? this.splats : null;
+    const geometry = usesStreaming(settings, assets) ? this.streaming : null;
+    const splatBudget = splat?.streamingMode && geometry?.hasPendingUploads
+      ? UPLOAD_BYTES_PER_FRAME - 2 * 1024 * 1024 : UPLOAD_BYTES_PER_FRAME;
+    const splatBytes = splat?.uploadStreamingPages(camera, width, height, splatBudget, layerStates) ?? 0;
     this.updateFrameData(camera, settings, width, height, internalWidth, internalHeight, activeScale);
 
     const encoder = this.device.createCommandEncoder({ label: 'Viewer frame' });
@@ -372,9 +392,8 @@ export class Renderer {
       scene.setBindGroup(0, draw.group);
       scene.draw(vertices, instances);
     }
-    const streams = usesStreaming(settings, assets)
-      ? this.streaming?.draw(scene, camera, settings, assets, highlight, width, height, now, this.arenaReallocationCount)
-      : undefined;
+    const streams = geometry?.draw(scene, camera, settings, assets, highlight, width, height, now, this.arenaReallocationCount,
+      UPLOAD_BYTES_PER_FRAME - splatBytes);
     if (!streams) this.streaming?.clear();
     scene.end();
     const runEdl = settings.edlEnabled && points + (streams?.points ?? 0) > 0;
@@ -391,7 +410,6 @@ export class Renderer {
       pass.draw(3);
       pass.end();
     }
-    const splat = this.usesSplats(settings, loaded) ? this.splats : null;
     const splatOrderUpdated = splat?.encode(encoder, camera, settings, frame, depthView, internalWidth, internalHeight, layerStates, width / height) ?? false;
     if (picks?.hasPending) {
       const splatPick = (frame.passMask & passBit('splatRaster')) !== 0 ? splat?.pickBindings() ?? null : null;
@@ -454,6 +472,17 @@ export class Renderer {
     const timing = this.timestamps
       ? (slot ? this.timestamps.read(slot, frame).then((passes) => ({ passes, submitLatencyMs: null })) : null)
       : this.measureSubmitLatency();
+    const budget = streams?.budget ?? (splat?.streamingMode ? {
+      physicalBytes: this.tracker.bytes + width * height * 12,
+      vramBudgetBytes: Math.round(settings.vramBudgetMb * 1024 * 1024),
+      arenaReallocationCount: this.arenaReallocationCount,
+      pointOccupancyRatio: 0, meshOccupancyRatio: 0, residentPointNodes: 0, renderedPoints: 0, pointDatasetTotal: 0,
+      residentMeshTiles: 0, renderedMeshParts: 0, meshDrawCalls: 0, loadQueueLength: 0, lruEvictionsTotal: 0,
+      lruEvictionsPerSec: 0, uploadBytesThisFrame: 0, bundleRecordCount: 0, bundleReuseRatio: 0, chunkTableUsed: 0,
+      chunkTableCapacity: 0, textureLayersUsed: 0, textureLayersCapacity: 0, compressedTextureLayersUsed: 0,
+      compressedTextureLayersCapacity: 0, externalTilesetsExpanded: 0, externalTilesetMaxDepth: 0, externalTilesetFailures: 0,
+    } : null);
+    if (budget) budget.uploadBytesThisFrame += splatBytes;
     return {
       resolution: { canvasWidth: width, canvasHeight: height, internalWidth, internalHeight, activeScale },
       counts: {
@@ -461,7 +490,7 @@ export class Renderer {
         vertices: vertices * instances + (streams?.vertices ?? 0) + 13 + Number(runEdl) * 3,
         instances: instances + (streams?.occlusionBoxes ?? 0), points: points + (streams?.points ?? 0),
       },
-      budget: streams?.budget ?? null,
+      budget,
       passMask: frame.passMask,
       splatScene: splat !== null,
       splatOrderUpdated,

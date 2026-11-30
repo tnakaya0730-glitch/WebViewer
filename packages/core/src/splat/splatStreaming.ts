@@ -1,0 +1,489 @@
+import type { LayerState, SplatTelemetry } from '../api/types';
+import { MAX_RETRIES, RETRY_DELAY_MS } from '../budget/globalBudgetManager';
+import type { Camera64 } from '../camera/camera64';
+import { MAX_SCAN_ELEMENTS } from '../gpu/arenaAllocator';
+import type { StreamedSplatLayer } from '../scene/layerManager';
+import { worldPosition } from '../scene/layerTransform';
+import { screenSpaceError, sphereInFrustum, type Sphere } from '../scene/streamingGeometry';
+import type { DecodePool } from '../workers/decode';
+import type { SogSlice } from './sogFileCache';
+import type { SogNode } from './streamedSog';
+import { MAX_ACTIVE_PAGES, MAX_LOGICAL_PAGES, SUB_PAGE_ELEMENTS, SubPageAllocator, type SubPage } from './subPageAllocator';
+
+interface Branch {
+  readonly node: SogNode;
+  readonly layer: StreamedSplatLayer;
+  readonly parent?: Branch;
+  readonly children: Branch[];
+  readonly childrenCut: Branch[];
+  readonly selfCut: Branch[];
+  transform?: LayerState['transform'];
+  sphere: Sphere;
+  selected: boolean;
+  activeBelow: number;
+  used: number;
+  failed: boolean;
+  failures: number;
+  retryTimer?: ReturnType<typeof setTimeout>;
+  lastRefineFrame: number;
+  budgetBlocked: boolean;
+  request?: NodeBatch;
+  data?: SogSlice;
+  pages: SubPage[];
+}
+interface NodeBatch {
+  controller: AbortController;
+  demands: number;
+}
+interface Transition {
+  branch: Branch;
+  incoming: readonly Branch[];
+  priority: number;
+  cacheOutgoing: boolean;
+  refinement: boolean;
+  outgoing: Branch[];
+  retained: boolean;
+}
+const maxTransitions = 4;
+const maxDecodeAttempts = MAX_RETRIES;
+const emptyCut: readonly Branch[] = [];
+
+export class SplatStreaming {
+  readonly allocator: SubPageAllocator;
+  private readonly roots: Branch[] = [];
+  private readonly incoming: Branch[] = [];
+  private readonly proposals: Transition[] = [];
+  private readonly admitted: Transition[] = [];
+  private readonly resident = new Set<Branch>();
+  private readonly active = new Set<Branch>();
+  private readonly previousDemand = new Set<Branch>();
+  private readonly demand = new Set<Branch>();
+  private readonly retrying = new Set<Branch>();
+  private readonly canceledBatches = new Set<NodeBatch>();
+  private readonly newBatches = new Map<string, Branch[]>();
+  private readonly datasetTotal: number;
+  private readonly headroom: number;
+  private frame = 0;
+  private activeCount = 0;
+  private activeElements = 0;
+  private evictions = 0;
+  private cutovers = 0;
+  private uploaded = 0;
+  private blocked = 0;
+  private releasePending = false;
+  private disposed = false;
+  private restream: Iterator<Branch> | undefined;
+  private restreamBranch: Branch | undefined;
+  private restreamPage = 0;
+  private restreamController: AbortController | undefined;
+  private restreamData: SogSlice | null | undefined;
+
+  constructor(layers: readonly StreamedSplatLayer[], capacity: number, private readonly staticSubPages: number,
+    private readonly staticEntries: number, private readonly staticElements: number, private readonly decoder: DecodePool,
+    private readonly wake: () => void, private readonly error: (layer: StreamedSplatLayer, error: unknown) => void) {
+    this.allocator = new SubPageAllocator(capacity, staticSubPages, staticEntries);
+    this.datasetTotal = layers.reduce((sum, { dataset }) => sum + dataset.count, 0);
+    const available = capacity - staticSubPages;
+    let maxChildren = 0;
+    const build = (node: SogNode, layer: StreamedSplatLayer, parent?: Branch): Branch => {
+      const branch: Branch = { node, layer, parent, children: [], childrenCut: [], selected: false,
+        selfCut: [], sphere: node.sphere, activeBelow: 0, used: 0, failed: false, failures: 0,
+        lastRefineFrame: -Infinity, budgetBlocked: false, pages: [] };
+      branch.selfCut.push(branch);
+      for (const child of node.children) {
+        const entry = build(child, layer, branch);
+        branch.children.push(entry);
+        if (child.level < 0 && !child.pages) branch.childrenCut.push(...entry.childrenCut);
+        else branch.childrenCut.push(entry);
+      }
+      const pages = branch.childrenCut.reduce((sum, entry) => sum + entry.node.pages, 0);
+      // Child groups must fit both the steady-state budget and the transfer headroom.
+      if (node.level >= 0 && pages <= Math.floor(available / 2) && node.pages + pages <= available) {
+        maxChildren = Math.max(maxChildren, pages);
+      }
+      return branch;
+    };
+    for (const layer of layers) for (const node of layer.dataset.roots) this.roots.push(build(node, layer));
+    this.headroom = Math.max(Math.ceil(capacity * 0.125), maxChildren);
+  }
+
+  plan(camera: Camera64, height: number, aspect: number, layers: ReadonlyMap<number, LayerState> | undefined): void {
+    this.frame++;
+    this.proposals.length = 0;
+    for (const root of this.roots) this.visit(root, camera, height, aspect, layers?.get(root.layer.layerSlot));
+    const needed = this.admitTransitions();
+    for (const branch of this.previousDemand) {
+      if (this.demand.has(branch)) continue;
+      this.cancelDemand(branch);
+      branch.data = undefined;
+      if (branch.pages.length && branch.pages.length !== branch.node.pages) this.release(branch);
+      this.previousDemand.delete(branch);
+    }
+    for (const branch of this.incoming) {
+      branch.used = this.frame;
+      this.previousDemand.add(branch);
+    }
+    const retiring = this.allocator.retiring;
+    let released = 0;
+    while (this.allocator.free + retiring + released < needed) {
+      let oldest: Branch | undefined;
+      for (const branch of this.resident) {
+        if (branch.selected || branch.activeBelow || this.previousDemand.has(branch)) continue;
+        if (!oldest || oldest.used > branch.used) oldest = branch;
+      }
+      if (!oldest) break;
+      released += oldest.pages.length;
+      this.release(oldest);
+    }
+    this.evictions += released;
+    for (const branch of this.incoming) {
+      if (branch.pages.length === branch.node.pages || branch.request || branch.data || branch.retryTimer !== undefined) continue;
+      const key = branch.node.url! + '\n' + (branch.layer.dataset.model ?? '');
+      const batch = this.newBatches.get(key);
+      if (batch) batch.push(branch);
+      else this.newBatches.set(key, [branch]);
+    }
+    for (const batch of this.newBatches.values()) this.request(batch);
+    this.newBatches.clear();
+    // Send replacement demands before aborting obsolete slices of the same file.
+    this.abortCanceledBatches();
+  }
+
+  private request(branches: Branch[]): void {
+    const controller = new AbortController();
+    const batch = { controller, demands: branches.length };
+    for (const branch of branches) branch.request = batch;
+    const first = branches[0]!;
+    void this.decoder.decode({ type: 'sog-file', url: first.node.url!,
+      ranges: branches.map((branch) => branch.node.range!), model: first.layer.dataset.model }, controller.signal)
+      .then(({ slices }) => {
+        for (const [i, branch] of branches.entries()) {
+          if (branch.request !== batch) continue;
+          branch.data = slices[i]!;
+          branch.failures = 0;
+        }
+      }).catch((error: unknown) => {
+        for (const branch of branches) if (branch.request === batch) this.decodeFailed(branch, error);
+      }).finally(() => {
+        for (const branch of branches) if (branch.request === batch) branch.request = undefined;
+        if (!this.disposed && !controller.signal.aborted) this.wake();
+      });
+  }
+
+  private decodeFailed(branch: Branch, error: unknown): void {
+    if (branch.failed || this.disposed) return;
+    if (++branch.failures >= maxDecodeAttempts) {
+      branch.failed = true;
+      this.error(branch.layer, error);
+      return;
+    }
+    this.retrying.add(branch);
+    branch.retryTimer = setTimeout(() => {
+      branch.retryTimer = undefined;
+      this.retrying.delete(branch);
+      this.wake();
+    }, RETRY_DELAY_MS * 2 ** (branch.failures - 1));
+  }
+
+  private cancelDemand(branch: Branch): void {
+    const batch = branch.request;
+    if (batch && --batch.demands === 0) this.canceledBatches.add(batch);
+    branch.request = undefined;
+  }
+
+  private abortCanceledBatches(): void {
+    for (const { controller } of this.canceledBatches) controller.abort();
+    this.canceledBatches.clear();
+  }
+
+  private visit(branch: Branch, camera: Camera64, height: number, aspect: number, layer?: LayerState): void {
+    const { node, selected, children, childrenCut, activeBelow } = branch;
+    const transform = layer?.transform;
+    if (branch.transform !== transform) {
+      branch.transform = transform;
+      branch.sphere = transform
+        ? { center: worldPosition(transform, node.sphere.center), radius: node.sphere.radius * transform.scale }
+        : node.sphere;
+    }
+    const sphere = branch.sphere;
+    if (layer?.visible === false || (!node.alwaysVisible && !sphereInFrustum(sphere, camera, aspect))) {
+      if (activeBelow) this.consider(branch, emptyCut, 1e12, true);
+      return;
+    }
+    const structural = node.level < 0 && !node.pages;
+    if (structural || (!selected && !activeBelow && (branch.failed || node.pages > this.plannerBudgetSubPages - this.staticSubPages))) {
+      for (const child of children) this.visit(child, camera, height, aspect, layer);
+      return;
+    }
+    const sse = screenSpaceError(node.error * (transform?.scale ?? 1), sphere, camera.position, camera.near, height, camera.fovYRad);
+    const prior = this.admitted.find((entry) => entry.branch === branch);
+    if (selected) {
+      branch.used = this.frame;
+      const threshold = prior?.refinement ? 1.2 : 1.8;
+      if (sse > threshold && childrenCut.length) this.consider(branch, childrenCut, sse);
+    } else if (!activeBelow || (sse < (prior?.incoming === branch.selfCut ? 1.8 : 1.2) && !branch.failed)) {
+      this.consider(branch, branch.selfCut, activeBelow ? 1e7 : 1e6 + sse);
+    } else {
+      for (const child of children) this.visit(child, camera, height, aspect, layer);
+    }
+  }
+
+  private get plannerBudgetSubPages(): number {
+    return this.allocator.capacity - this.headroom;
+  }
+
+  beginSh3Restream(): void {
+    this.incoming.length = this.admitted.length = 0;
+    this.restream = this.resident.values();
+  }
+
+  cancelSh3Restream(): void {
+    this.restreamController?.abort();
+    this.restreamController = this.restream = this.restreamBranch = this.restreamData = undefined;
+  }
+
+  restreamSh3(budget: number,
+    write: (page: SubPage, data: SogSlice | null, offset: number, count: number) => void): number {
+    this.uploaded = 0;
+    while (this.restream) {
+      if (!this.restreamBranch) {
+        const next = this.restream.next();
+        if (next.done) {
+          this.restream = undefined;
+          this.wake();
+          break;
+        }
+        const branch = this.restreamBranch = next.value;
+        this.restreamPage = 0;
+        this.restreamData = branch.data;
+      }
+      const branch = this.restreamBranch;
+      if (this.restreamData === undefined) {
+        if (branch.failed) {
+          this.restreamData = null;
+        } else {
+          if (this.restreamController || branch.retryTimer !== undefined) break;
+          const controller = this.restreamController = new AbortController();
+          void this.decoder.decode({ type: 'sog-file', url: branch.node.url!, ranges: [branch.node.range!],
+            model: branch.layer.dataset.model }, controller.signal)
+            .then(({ slices }) => {
+              if (controller.signal.aborted) return;
+              this.restreamData = slices[0]!;
+              branch.failures = 0;
+            }).catch((error: unknown) => {
+              if (controller.signal.aborted) return;
+              this.decodeFailed(branch, error);
+            }).finally(() => {
+              if (this.restreamController === controller) this.restreamController = undefined;
+              if (!this.disposed && !controller.signal.aborted) this.wake();
+            });
+          break;
+        }
+      }
+      while (this.restreamPage < branch.pages.length) {
+        const offset = this.restreamPage * SUB_PAGE_ELEMENTS;
+        const count = Math.min(SUB_PAGE_ELEMENTS, branch.node.range!.count - offset);
+        const bytes = count * 48;
+        if (bytes > budget - this.uploaded) {
+          this.wake();
+          return this.uploaded;
+        }
+        write(branch.pages[this.restreamPage++]!, this.restreamData, offset, count);
+        this.uploaded += bytes;
+      }
+      this.restreamBranch = this.restreamData = undefined;
+    }
+    return this.uploaded;
+  }
+
+  get restreaming(): boolean { return this.restream !== undefined; }
+
+  private consider(branch: Branch, incoming: readonly Branch[], priority: number, cacheOutgoing = false): void {
+    if (incoming.some((entry) => entry.failed)) return;
+    const refinement = branch.selected && incoming === branch.childrenCut;
+    if (refinement) {
+      if (branch.lastRefineFrame !== this.frame - 1) branch.budgetBlocked = false;
+      branch.lastRefineFrame = this.frame;
+    }
+    const previous = this.admitted.find((entry) => entry.branch === branch && entry.incoming === incoming);
+    const candidate = previous ?? { branch, incoming, priority, cacheOutgoing, refinement, outgoing: [], retained: false };
+    candidate.priority = priority;
+    candidate.retained = previous !== undefined;
+    this.proposals.push(candidate);
+  }
+
+  private admitTransitions(): number {
+    // Traversal proposes a frontier of disjoint subtrees. Preserve viable admissions
+    // when SSE changes and prioritize visibility and LOD among the remaining candidates.
+    this.proposals.sort((a, b) => Number(b.retained) - Number(a.retained) || b.priority - a.priority);
+    this.admitted.length = this.incoming.length = 0;
+    this.demand.clear();
+    let evictable = 0;
+    for (const entry of this.resident) {
+      if (!entry.selected && !entry.activeBelow) evictable += entry.pages.length;
+    }
+    const { free, logicalFreeCount, retiring } = this.allocator;
+    let needed = 0, reservedPages = 0, reservedElements = 0;
+    for (const candidate of this.proposals) {
+      if (this.admitted.length === maxTransitions) break;
+      const { branch, incoming, outgoing, refinement, retained } = candidate;
+      let pages = 0, elements = 0, cached = 0, removableCache = 0;
+      for (const entry of incoming) {
+        pages += entry.node.pages;
+        elements += entry.node.range?.count ?? 0;
+        cached += entry.pages.length;
+        if (!entry.selected && !entry.activeBelow) removableCache += entry.pages.length;
+      }
+      let removedPages = 0, removedElements = 0;
+      outgoing.length = 0;
+      for (const entry of this.active) {
+        if (!this.under(entry, branch)) continue;
+        outgoing.push(entry);
+        removedPages += entry.node.pages;
+        removedElements += entry.node.range?.count ?? 0;
+      }
+      // A ready group can commit independently of slower groups. Reserve only
+      // positive deltas so pending coarsening never funds another cutover.
+      const pageGrowth = Math.max(0, pages - removedPages);
+      const elementGrowth = Math.max(0, elements - removedElements);
+      const required = needed + pages - cached;
+      const activePages = this.activeCount + reservedPages + pageGrowth;
+      if (incoming.length && ((refinement && pages > this.headroom) ||
+          this.staticSubPages + activePages + (retained ? 0 : retiring) > this.plannerBudgetSubPages ||
+          activePages + this.staticEntries > MAX_ACTIVE_PAGES ||
+          this.activeElements + reservedElements + elementGrowth + this.staticElements > MAX_SCAN_ELEMENTS ||
+          required > free + retiring + evictable - removableCache || required > logicalFreeCount + retiring)) {
+        if (refinement && !branch.budgetBlocked) this.blocked++;
+        if (refinement) branch.budgetBlocked = true;
+        continue;
+      }
+      branch.budgetBlocked = false;
+      needed = required;
+      reservedPages += pageGrowth;
+      reservedElements += elementGrowth;
+      evictable -= removableCache;
+      this.admitted.push(candidate);
+      for (const entry of incoming) {
+        this.demand.add(entry);
+        this.incoming.push(entry);
+      }
+    }
+    return needed;
+  }
+
+  private under(entry: Branch, ancestor: Branch): boolean {
+    for (let cursor: Branch | undefined = entry; cursor; cursor = cursor.parent) {
+      if (cursor === ancestor) return true;
+    }
+    return false;
+  }
+
+  uploadStreamingPages(budget: number, stride: number,
+    write: (page: SubPage, data: SogSlice, offset: number, count: number, layerSlot: number) => void): number {
+    this.uploaded = 0;
+    for (const branch of this.incoming) {
+      const data = branch.data;
+      if (!data) continue;
+      while (branch.pages.length < branch.node.pages) {
+        const offset = branch.pages.length * SUB_PAGE_ELEMENTS;
+        const count = Math.min(SUB_PAGE_ELEMENTS, branch.node.range!.count - offset);
+        const bytes = count * stride;
+        if (bytes > budget - this.uploaded) {
+          this.wake();
+          return this.uploaded;
+        }
+        const page = this.allocator.allocate();
+        if (!page) return this.uploaded;
+        branch.pages.push(page);
+        write(page, data, offset, count, branch.layer.layerSlot);
+        this.uploaded += bytes;
+        this.resident.add(branch);
+      }
+      branch.data = undefined;
+    }
+    return this.uploaded;
+  }
+
+  applyStreamingPlan(select: (page: SubPage, active: boolean) => void): boolean {
+    let changed = false;
+    for (let index = 0; index < this.admitted.length;) {
+      const { incoming, outgoing, cacheOutgoing } = this.admitted[index]!;
+      if (incoming.some((entry) => entry.pages.length !== entry.node.pages)) { index++; continue; }
+      this.admitted.splice(index, 1);
+      for (const branch of outgoing) {
+        this.setSelected(branch, false, select);
+        if (!cacheOutgoing) this.release(branch);
+      }
+      for (const branch of incoming) this.setSelected(branch, true, select);
+      this.cutovers++;
+      changed = true;
+    }
+    if (changed) this.wake();
+    return changed || this.releasePending;
+  }
+
+  private setSelected(branch: Branch, active: boolean, select: (page: SubPage, active: boolean) => void): void {
+    if (active) {
+      if (branch.activeBelow) throw new Error('REPLACE cutover would overlap an active descendant.');
+      for (let parent = branch.parent; parent; parent = parent.parent) {
+        if (parent.selected) throw new Error('REPLACE cutover would overlap an active ancestor.');
+      }
+    }
+    branch.selected = active;
+    if (active) this.active.add(branch);
+    else this.active.delete(branch);
+    const delta = active ? 1 : -1;
+    this.activeCount += branch.node.pages * delta;
+    this.activeElements += (branch.node.range?.count ?? 0) * delta;
+    for (let cursor: Branch | undefined = branch; cursor; cursor = cursor.parent) cursor.activeBelow += delta;
+    for (const page of branch.pages) select(page, active);
+  }
+
+  private release(branch: Branch): void {
+    for (const page of branch.pages) this.allocator.release(page);
+    this.releasePending ||= branch.pages.length > 0;
+    this.resident.delete(branch);
+    branch.pages.length = 0;
+  }
+
+  takeSortEpoch(): number {
+    if (!this.releasePending) return 0;
+    this.releasePending = false;
+    return this.allocator.beginSort();
+  }
+
+  completeSort(epoch: number): void {
+    this.allocator.completeSort(epoch);
+    if (!this.disposed) this.wake();
+  }
+
+  get elements(): number { return this.staticElements + this.activeElements; }
+
+  private countOverlaps(): number {
+    let overlaps = 0;
+    for (const branch of this.active) {
+      for (let parent = branch.parent; parent; parent = parent.parent) if (parent.selected) overlaps++;
+    }
+    return overlaps;
+  }
+
+  telemetry(): Partial<SplatTelemetry> {
+    return {
+      datasetTotalSplats: this.datasetTotal, residentPages: this.allocator.resident,
+      activePages: this.staticEntries + this.activeCount, streamingEvictionsTotal: this.evictions,
+      cutoversTotal: this.cutovers,
+      ancestorDescendantOverlaps: this.countOverlaps(),
+      pendingRetirePages: this.allocator.retiring, logicalSlotsInUse: MAX_LOGICAL_PAGES - this.allocator.logicalFreeCount,
+      refineBlockedByBudget: this.blocked, sortBackend: 'gpu',
+    };
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    this.cancelSh3Restream();
+    for (const branch of this.retrying) clearTimeout(branch.retryTimer);
+    this.retrying.clear();
+    for (const entry of this.previousDemand) this.cancelDemand(entry);
+    this.abortCanceledBatches();
+  }
+}

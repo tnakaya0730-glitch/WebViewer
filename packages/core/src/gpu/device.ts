@@ -1,4 +1,5 @@
 import type { CapabilityReport, LimitsMode, PowerPreferenceMode, RenderHostMode } from '../api/types';
+import { selectCompressedTextureFormat } from '../workers/ktx2Decoder';
 
 export interface DeviceOptions {
   hostModeRequested: RenderHostMode;
@@ -84,6 +85,7 @@ export async function requestDevice(
       requiredLimits: options.limitsMode === 'adapter' ? readLimits(adapter.limits) : {},
     });
     report.enabledFeatures = [...device.features];
+    report.compressedTextureFormat = selectCompressedTextureFormat(device.features);
     report.limits = readLimits(device.limits);
     report.timestampQuerySupported = device.features.has('timestamp-query');
     report.supported = true;

@@ -123,7 +123,7 @@ export class OrbitBenchmark {
       this.sortedCount = sortedCount;
       if (orderUpdated) {
         this.sortCompletions++;
-        if (this.settings.splatSortBackend === 'cpu' && splat.sortMs !== null && splat.uploadMs !== null) {
+        if ((splat.sortBackend ?? this.settings.splatSortBackend) === 'cpu' && splat.sortMs !== null && splat.uploadMs !== null) {
           this.cpuSortMs.push(splat.sortMs);
           this.cpuUploadMs.push(splat.uploadMs);
           this.cpuOrderMs.push(splat.sortMs + splat.uploadMs);
@@ -157,7 +157,9 @@ export class OrbitBenchmark {
     if (!this.timeline || this.finishedAt === null || !this.counters || this.pendingTimings > 0) return null;
     const { p50, p95, p99, mean, over33msCount } = summarizeSamples(this.frameMs);
     const passGpuMs = Object.fromEntries(passNames.map((name) => [name, timings(this.gpuMs[name])]));
-    const cpu = this.settings.splatSortBackend === 'cpu';
+    const latest = this.splats.at(-1);
+    const sortBackend = latest?.sortBackend ?? this.settings.splatSortBackend;
+    const cpu = sortBackend === 'cpu';
     const order = timings(cpu ? this.cpuOrderMs : this.gpuOrderMs);
     const sort = timings(cpu ? this.cpuSortMs : this.gpuMs.splatSort);
     const upload = timings(this.cpuUploadMs);
@@ -174,13 +176,14 @@ export class OrbitBenchmark {
       bundleRecordCount: lastBudget.bundleRecordCount,
       bundleReuseRatio: lastBudget.bundleReuseRatio,
       arenaReallocationCount: lastBudget.arenaReallocationCount,
+      compressedTextureLayersUsed: lastBudget.compressedTextureLayersUsed,
+      compressedTextureLayersCapacity: lastBudget.compressedTextureLayersCapacity,
     } : undefined;
-    const latest = this.splats.at(-1);
     const duration = this.frameMs.reduce((sum, ms) => sum + ms, 0) / 1000;
     const sample = (key: keyof Pick<SplatTelemetry, 'visibleSplats' | 'overdrawRatio' | 'orderStalenessFrames'>, p: 'p50' | 'p95') =>
       percentile(this.splats.map((splat) => splat[key]), p);
     const splat: BenchmarkResult['splat'] = latest ? {
-      sortBackend: this.settings.splatSortBackend,
+      sortBackend,
       keyBits: this.settings.splatSortKeyBits,
       shDegree: this.settings.splatShDegree,
       actualShDegree: latest.actualShDegree,

@@ -7,8 +7,8 @@ export const LOW_WATERMARK = 0.75;
 export const UPLOAD_BYTES_PER_FRAME = 8 * 1024 * 1024;
 const MAX_LOADS = 6;
 const MAX_STAGED_LOADS = MAX_LOADS * 3;
-const RETRY_DELAY_MS = 5_000;
-const MAX_RETRIES = 3;
+export const RETRY_DELAY_MS = 5_000;
+export const MAX_RETRIES = 3;
 
 export type StreamKind = 'point' | 'mesh';
 interface Root<T> { node: LodNode<T>; kind: StreamKind }
@@ -132,6 +132,11 @@ export class GlobalBudgetManager<T, D, R> {
     return count;
   }
 
+  get hasPendingUploads(): boolean {
+    for (const entry of this.entries.values()) if (entry.phase === 'queued') return true;
+    return false;
+  }
+
   residentCount(kind: StreamKind): number {
     let count = 0;
     for (const entry of this.entries.values()) if (entry.kind === kind && entry.phase === 'resident') count++;
@@ -143,7 +148,7 @@ export class GlobalBudgetManager<T, D, R> {
     return this.evictionTimes.length;
   }
 
-  update(view: View, pointBudget: number): VisibleNode<T, R>[] {
+  update(view: View, pointBudget: number, uploadBudget = UPLOAD_BYTES_PER_FRAME): VisibleNode<T, R>[] {
     ++this.frame;
     const { desired } = this.traverse(view, pointBudget);
     for (const entry of this.entries.values()) {
@@ -157,7 +162,7 @@ export class GlobalBudgetManager<T, D, R> {
     }
     this.evict(view, 'point', desired);
     this.evict(view, 'mesh', desired);
-    this.upload(desired, view);
+    this.upload(desired, view, uploadBudget);
     const { selected, desired: next } = this.traverse(view, pointBudget);
     const draw: VisibleNode<T, R>[] = [];
     for (const entry of selected) {
@@ -337,12 +342,12 @@ export class GlobalBudgetManager<T, D, R> {
     }, delay);
   }
 
-  private upload(desired: ReadonlyMap<LodNode<T>, Demand<T>>, view: View): void {
+  private upload(desired: ReadonlyMap<LodNode<T>, Demand<T>>, view: View, budget: number): void {
     this.uploadBytesThisFrame = 0;
     const ranked = [...this.entries.values()].filter((entry) => entry.phase === 'queued')
       .sort((a, b) => (desired.get(b.node)?.sse ?? 0) - (desired.get(a.node)?.sse ?? 0));
     for (const entry of ranked) {
-      if (this.uploadBytesThisFrame === UPLOAD_BYTES_PER_FRAME) break;
+      if (this.uploadBytesThisFrame === budget) break;
       if (!entry.upload) {
         this.evict(view, entry.kind, desired);
         if (this.draining.has(entry.kind) && entry.node.lodLevel > 0) continue;
@@ -355,7 +360,7 @@ export class GlobalBudgetManager<T, D, R> {
           continue;
         }
       }
-      const bytes = Math.min(entry.upload.bytes - entry.uploaded, UPLOAD_BYTES_PER_FRAME - this.uploadBytesThisFrame);
+      const bytes = Math.min(entry.upload.bytes - entry.uploaded, budget - this.uploadBytesThisFrame);
       try {
         const written = bytes ? entry.upload.write(entry.uploaded, bytes) ?? bytes : 0;
         entry.uploaded += written;
@@ -376,7 +381,7 @@ export class GlobalBudgetManager<T, D, R> {
         entry.lastVisibleAt = view.now;
       }
     }
-    if ((this.uploadBytesThisFrame === UPLOAD_BYTES_PER_FRAME && this.loadQueueLength > 0) ||
+    if ((this.uploadBytesThisFrame === budget && this.loadQueueLength > 0) ||
         ranked.some((entry) => entry.phase === 'queued' && entry.upload)) this.backend.ready();
   }
 

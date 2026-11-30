@@ -1,28 +1,50 @@
 import { SceneAssetError } from '../scene/assetError';
-import { decodeSog, openSogUrl, sogUrlFiles } from './sogLoader';
-import { addPosition, allocate, finish, MAX_SPLAT_POINTS } from './loaders';
-import type { SplatDataset } from './syntheticSplats';
-import { readStreamA, type Vec3 } from './splatPacking';
-import type { WebpDecoder } from './webp';
+import { openSogUrl } from './sogLoader';
+import type { Vec3 } from './splatPacking';
+import { boundingSphere, type Bounds, type Sphere } from '../scene/streamingGeometry';
+import { SUB_PAGE_ELEMENTS } from './subPageAllocator';
 
-interface Range { file: number; offset: number; count: number }
-interface Node { bound: { min: Vec3; max: Vec3 }; children?: Node[]; lods?: Record<number, Range> }
-interface Level { count: number; error: number; ranges: Range[] }
+export interface SogRange { offset: number; count: number }
+interface Range extends SogRange { file: number }
+interface RawNode { bound: Bounds; level?: number; children?: RawNode[]; lods?: Record<number, Range> }
+export interface SogNode {
+  id: number;
+  level: number;
+  sphere: Sphere;
+  error: number;
+  url?: string;
+  range?: SogRange;
+  pages: number;
+  children: SogNode[];
+  alwaysVisible?: boolean;
+}
 export interface StreamedSog {
   filenames: string[];
   environment?: string;
   model?: string;
-  bounds: Node['bound'];
-  levels: Level[];
+  bounds: Bounds;
+  roots: SogNode[];
+  count: number;
+}
+export interface StreamedSplatSource extends StreamedSog {
+  kind: 'streamed-sog';
+  name: string;
+  formatVersion: 'streamed-sog-v1';
 }
 
-interface Environment {
-  count: number;
-  meta: unknown;
-  base: string;
-  dataset?: SplatDataset;
+export async function createStreamedSplatSource(raw: unknown, base: string, name: string,
+  signal: AbortSignal): Promise<StreamedSplatSource> {
+  const index = parseStreamedSog(raw, base);
+  if (index.environment) {
+    const { meta } = await openSogUrl(index.environment, signal);
+    const count = (meta as { count?: number } | null)?.count;
+    if (count === undefined || !Number.isSafeInteger(count) || count <= 0) return invalid('Invalid Streamed SOG environment count.');
+    index.roots.unshift({ id: -1, level: -1, sphere: boundingSphere(index.bounds), error: 0, url: index.environment,
+      range: { offset: 0, count }, pages: Math.ceil(count / SUB_PAGE_ELEMENTS), children: [], alwaysVisible: true });
+    index.count += count;
+  }
+  return { ...index, name, kind: 'streamed-sog', formatVersion: 'streamed-sog-v1' };
 }
-const environments = new WeakMap<StreamedSog, Environment>();
 
 const invalid = (message: string): never => { throw new SceneAssetError('bad_header', message); };
 const validVec = (value: unknown): value is Vec3 => Array.isArray(value) && value.length === 3 && value.every(Number.isFinite);
@@ -30,127 +52,111 @@ const absolute = (name: string, base: string) => new URL(name, base).href;
 
 export function parseStreamedSog(raw: unknown, base: string): StreamedSog {
   if (!raw || typeof raw !== 'object') return invalid('Missing Streamed SOG index.');
-  const { version, lodLevels, filenames, tree, environment, model } = raw as {
-    version?: number; lodLevels: number; filenames: string[]; environment?: string; model?: string; tree: Node;
+  const { version, lodLevels, filenames, tree, environment, model, hierarchical } = raw as {
+    version?: number; lodLevels: number; filenames: string[]; environment?: string; model?: string; tree: RawNode; hierarchical?: boolean;
   };
-  if (version !== 1 || model === '2dgs') throw new SceneAssetError('unsupported_format', 'Only Streamed SOG v1 Gaussian models are supported.');
+  if ((version !== undefined && version !== 1) || model === '2dgs') {
+    throw new SceneAssetError('unsupported_format', 'Only Streamed SOG v1 Gaussian models are supported.');
+  }
   if (!Number.isInteger(lodLevels) || lodLevels < 1 || lodLevels > 256 || !Array.isArray(filenames) ||
       !filenames.every((name) => typeof name === 'string' && name.length > 0) ||
       (environment !== undefined && (typeof environment !== 'string' || !environment))) return invalid('Invalid Streamed SOG index.');
-  const levels: Level[] = Array.from({ length: lodLevels }, () => ({ count: 0, error: 0, ranges: [] }));
-  let seen = 0;
-  const visit = (node: Node, depth: number) => {
+  const urls = filenames.map((name) => absolute(name, base));
+  const orient = ({ min, max }: Bounds): Bounds => ({ min: [min[0], -max[1], -max[2]], max: [max[0], -min[1], -min[2]] });
+  let seen = 0, nextId = 0, total = 0;
+  const make = (bounds: Bounds, level: number, range: Range | undefined, children: SogNode[]): SogNode => {
+    if (nextId >= 200_000) throw new SceneAssetError('too_large', 'Normalized Streamed SOG tree exceeds 200,000 nodes.');
+    const sphere = boundingSphere(orient(bounds));
+    const count = range?.count ?? 0;
+    return { id: nextId++, level, sphere, error: sphere.radius * 2 / Math.cbrt(Math.max(1, count)),
+      url: range && urls[range.file], range, pages: Math.ceil(count / SUB_PAGE_ELEMENTS), children };
+  };
+  interface Entry {
+    bound: Bounds;
+    level?: number;
+    children: Entry[];
+    ranges: Map<number, Range>;
+    merged: Map<number, Range>;
+  }
+  const visit = (node: RawNode, depth: number): Entry => {
     if (++seen > 50_000 || depth > 64) throw new SceneAssetError('too_large', 'Streamed SOG tree exceeds its node or depth limit.');
     if (!validVec(node?.bound?.min) || !validVec(node?.bound?.max) ||
         node.bound.min.some((x, i) => x > node.bound.max[i]!)) return invalid('Invalid Streamed SOG node bounds.');
-    if (node.children !== undefined && (!Array.isArray(node.children) || node.children.length !== 2)) return invalid('Invalid Streamed SOG binary tree.');
-    const diagonal = Math.hypot(...node.bound.max.map((x, i) => x - node.bound.min[i]!));
-    for (const [key, range] of Object.entries(node.lods ?? {})) {
-      const level = levels[Number(key)];
-      if (!level || String(Number(key)) !== key || !range || !Number.isSafeInteger(range.file) ||
+    if (node.children !== undefined && !Array.isArray(node.children)) return invalid('Invalid Streamed SOG children.');
+    if (node.lods !== undefined && (!node.lods || typeof node.lods !== 'object' || Array.isArray(node.lods))) {
+      return invalid('Invalid Streamed SOG LODs.');
+    }
+    if (node.level !== undefined && (!Number.isInteger(node.level) || node.level < 0 || node.level >= lodLevels)) {
+      return invalid('Invalid Streamed SOG node level.');
+    }
+    const ranges = new Map<number, Range>();
+    for (const [key, value] of Object.entries(node.lods ?? {})) {
+      const index = Number(key);
+      if (!value || !Number.isSafeInteger(value.count) || value.count < 0) return invalid('Invalid Streamed SOG LOD count.');
+      if (!value.count) continue;
+      const range = { ...value, offset: value.offset ?? 0 };
+      if (!Number.isInteger(index) || index < 0 || index >= lodLevels || String(index) !== key || !Number.isSafeInteger(range.file) ||
           range.file < 0 || range.file >= filenames.length || !Number.isSafeInteger(range.offset) || range.offset < 0 ||
           !Number.isSafeInteger(range.count) || range.count < 0 || !Number.isSafeInteger(range.offset + range.count)) {
         return invalid('Invalid Streamed SOG LOD range.');
       }
-      if (!range.count) continue;
-      level.count += range.count;
-      level.error = Math.max(level.error, diagonal / Math.cbrt(range.count));
-      level.ranges.push(range);
+      total += range.count;
+      ranges.set(index, range);
     }
-    node.children?.forEach((child) => visit(child, depth + 1));
-  };
-  visit(tree, 0);
-  return { filenames: filenames.map((name) => absolute(name, base)), levels, model,
-    environment: environment && absolute(environment, base),
-    bounds: { min: [tree.bound.min[0], -tree.bound.max[1], -tree.bound.max[2]],
-      max: [tree.bound.max[0], -tree.bound.min[1], -tree.bound.min[2]] } };
-}
-
-export function selectSogLevel(index: StreamedSog, camera: ArrayLike<number>, focalPixels: number,
-  current?: number, budget = MAX_SPLAT_POINTS): number {
-  const fitting = index.levels.map((level, i) => ({ ...level, i })).filter(({ count }) => count > 0 && count <= budget);
-  if (!fitting.length) throw new SceneAssetError('too_large', 'No Streamed SOG level fits the splat budget.');
-  const distance = Math.max(1e-6, Math.hypot(...index.bounds.min.map((min, i) =>
-    Math.max(min - camera[i]!, 0, camera[i]! - index.bounds.max[i]!))));
-  const projected = (level: Level) => level.error * focalPixels / distance;
-  const selected = fitting.slice().reverse().find((level) => projected(level) <= 1.5) ?? fitting[0]!;
-  const old = current === undefined ? undefined : index.levels[current];
-  if (old && old.count <= budget && ((selected.i < current! && projected(old) <= 1.8) ||
-      (selected.i > current! && projected(selected) >= 1.2))) return current!;
-  return selected.i;
-}
-
-export async function loadSogLevel(index: StreamedSog, camera: Vec3, focalPixels: number, current: number | undefined,
-  name: string, signal: AbortSignal, decode?: WebpDecoder): Promise<{ level: number; dataset?: SplatDataset }> {
-  signal.throwIfAborted();
-  let environment = environments.get(index);
-  const select = (count: number) => selectSogLevel(index, camera, focalPixels, current, MAX_SPLAT_POINTS - count);
-  let level = select(environment?.count ?? 0);
-  if (level === current) return { level };
-
-  let active = 0;
-  const waiting: (() => void)[] = [];
-  async function schedule<T>(task: () => Promise<T>): Promise<T> {
-    if (active >= 6) await new Promise<void>((resolve) => waiting.push(resolve));
-    else active++;
-    try {
-      signal.throwIfAborted();
-      return await task();
-    } finally {
-      const next = waiting.shift();
-      if (next) next();
-      else active--;
-    }
-  }
-  if (index.environment && !environment) {
-    const { meta, base } = await openSogUrl(index.environment, signal, schedule);
-    signal.throwIfAborted();
-    const count = (meta as { count?: number } | null)?.count;
-    if (count === undefined || !Number.isSafeInteger(count) || count <= 0) return invalid('Invalid Streamed SOG environment count.');
-    environment = { count, meta, base };
-    environments.set(index, environment);
-    level = select(count);
-    if (level === current) return { level };
-  }
-  const envCount = environment?.count ?? 0;
-  const selection = index.levels[level]!;
-  const groups = new Map<string, Range[]>();
-  for (const range of selection.ranges) {
-    const url = index.filenames[range.file]!;
-    let ranges = groups.get(url);
-    if (!ranges) groups.set(url, ranges = []);
-    ranges.push(range);
-  }
-  const data = allocate(selection.count + envCount, 0, name, true);
-  data.formatVersion = 'streamed-sog-v1';
-  const floats = new Float32Array(data.a.buffer);
-  const append = (chunk: SplatDataset, ranges: readonly Pick<Range, 'offset' | 'count'>[]) => {
-    if (chunk.c && !data.c) {
-      data.c = new Uint8Array((selection.count + envCount) * 48);
-      for (let i = 0; i < data.count; i++) data.c.fill(128, i * 48, i * 48 + 45);
-    }
-    for (const { offset, count } of ranges) {
-      if (offset + count > chunk.count) return invalid('Streamed SOG range exceeds its chunk.');
-      for (let i = offset; i < offset + count; i++) {
-        const { pos, colorOpacity } = readStreamA(chunk.a, i);
-        const at = addPosition(data, floats, pos, colorOpacity);
-        data.b.set(chunk.b.subarray(i * 4, i * 4 + 4), at * 4);
-        if (chunk.c) data.c!.set(chunk.c.subarray(i * 48, i * 48 + 48), at * 48);
-        else data.c?.fill(128, at * 48, at * 48 + 45);
+    const children = (node.children ?? []).map((child) => visit(child, depth + 1));
+    if (hierarchical) {
+      if (ranges.size > 1 || (ranges.size && node.level !== undefined && !ranges.has(node.level))) {
+        return invalid('A hierarchical Streamed SOG node must have one matching LOD.');
       }
+      return { bound: node.bound, level: node.level, children, ranges, merged: ranges };
     }
+    if (!children.length) return { bound: node.bound, children, ranges, merged: ranges };
+    if (ranges.size) return invalid('Flat Streamed SOG LODs must belong to leaves.');
+    const merged = new Map<number, Range>();
+    for (let level = 0; level < lodLevels; level++) {
+      const parts = children.flatMap((child) => child.merged.get(level) ?? []).sort((a, b) => a.offset - b.offset);
+      const first = parts[0];
+      if (!first) continue;
+      let end = first.offset;
+      const contiguous = parts.every(({ file, offset, count }) => {
+        const matches = file === first.file && offset === end;
+        end += count;
+        return matches;
+      });
+      merged.set(level, { file: contiguous && first.file >= 0 ? first.file : -1, offset: first.offset,
+        count: parts.reduce((sum, range) => sum + range.count, 0) });
+    }
+    const bound: Bounds = { min: [Infinity, Infinity, Infinity], max: [-Infinity, -Infinity, -Infinity] };
+    for (const child of children) for (const axis of [0, 1, 2] as const) {
+      bound.min[axis] = Math.min(child.bound.min[axis], bound.min[axis]);
+      bound.max[axis] = Math.max(child.bound.max[axis], bound.max[axis]);
+    }
+    return { bound, children, ranges, merged };
   };
-  if (environment) {
-    environment.dataset ??= await decodeSog(environment.meta, sogUrlFiles(environment.base, signal, schedule), name, signal, decode, index.model);
-    append(environment.dataset, [{ offset: 0, count: envCount }]);
-  }
-  const entries = [...groups.entries()];
-  for (let i = 0; i < entries.length; i += 6) {
-    const batch = await Promise.all(entries.slice(i, i + 6).map(async ([url, ranges]) => {
-      const { meta, file } = await openSogUrl(url, signal, schedule);
-      return { dataset: await decodeSog(meta, file, name, signal, decode, index.model), ranges };
-    }));
-    for (const chunk of batch) append(chunk.dataset, chunk.ranges);
-  }
-  return { level, dataset: finish(data) };
+  const entry = visit(tree, 0);
+  const direct = (node: Entry): SogNode => {
+    const [level = -1, range] = node.ranges.entries().next().value ?? [];
+    return make(node.bound, node.level ?? level, range, node.children.map(direct));
+  };
+  // Promote only contiguous coarse ranges small enough to cover a single region.
+  const emit = (node: Entry, coarsest: number): SogNode[] => {
+    if (coarsest < 0) return [];
+    let finest = coarsest + 1;
+    while (finest > 0) {
+      const range = node.merged.get(finest - 1);
+      if (node.children.length && range && (range.file < 0 || range.count > 4096)) break;
+      finest--;
+    }
+    let children = node.children.flatMap((child) => emit(child, finest - 1));
+    for (let level = finest; level <= coarsest; level++) {
+      const range = node.merged.get(level);
+      children = [make(node.bound, level, range, children)];
+    }
+    return children;
+  };
+  const roots = hierarchical ? [direct(entry)] : emit(entry, lodLevels - 1);
+  if (!Number.isSafeInteger(total)) return invalid('Invalid total Streamed SOG splat count.');
+  return { filenames: urls, model, roots, count: total,
+    environment: environment && absolute(environment, base),
+    bounds: orient(entry.bound) };
 }

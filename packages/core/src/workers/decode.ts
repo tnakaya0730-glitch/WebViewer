@@ -10,14 +10,16 @@ import { boundedResponse, fetchAsset, readAssetJson, SceneAssetError } from '../
 import { sniffAssetJson } from '../scene/assetFormat';
 import type { Bounds, ExternalTilesetContext, Vec3 } from '../scene/streamingGeometry';
 import { closeMeshBitmaps, includePoint, prepareMeshBitmaps } from '../mesh/meshGeometry';
-import type { AssetFormat, DecoderCapabilities, DecoderCapabilityEntry } from '../api/types';
+import type { AssetFormat, CompressedTextureFormat, DecoderCapabilities, DecoderCapabilityEntry } from '../api/types';
 import { loadSplatFile, MAX_FILE_BYTES } from '../splat/loaders';
 import { loadSog, type SogSource } from '../splat/sogLoader';
-import { loadSogLevel, parseStreamedSog, type StreamedSog } from '../splat/streamedSog';
+import type { SogRange } from '../splat/streamedSog';
+import { SogFileCache, type SogSlice } from '../splat/sogFileCache';
 import type { SplatDataset } from '../splat/syntheticSplats';
 import { createLazDecoder } from './lazDecoder';
 import { createDracoDecoder } from './dracoDecoder';
 import { decoderCapabilities } from './wasm';
+import { createKtx2Decoder } from './ktx2Decoder';
 
 export type DecodeRequest =
   | { type: 'point'; chunk: SyntheticPointChunk; bounds: Bounds }
@@ -26,14 +28,14 @@ export type DecodeRequest =
   | { type: 'copc-chunk'; chunk: CopcChunk; colorShift?: 0 | 8 }
   | { type: 'tileset'; url: string }
   | { type: 'tileset-external'; context: ExternalTilesetContext }
-  | { type: 'manifest'; source: { url: string } | { blob: Blob }; name: string; camera: Vec3; focalPixels: number }
+  | { type: 'manifest'; source: { url: string } | { blob: Blob }; name: string }
   | { type: 'splat'; name: string; format: Extract<AssetFormat, 'ply' | 'spz' | 'sog'>; source: SogSource }
-  | { type: 'streamed-splat'; handle: number; camera: Vec3; focalPixels: number; current: number };
+  | { type: 'sog-file'; url: string; ranges: SogRange[]; model?: string };
 
 type DecodedManifest =
   | { format: '3dtiles'; dataset: MeshNode }
   | { format: 'sog'; dataset: SplatDataset }
-  | { format: 'streamed-sog'; dataset: SplatDataset; handle: number; level: number };
+  | { format: 'streamed-sog'; raw: unknown; base: string };
 
 interface DecodeResults {
   point: Uint32Array<ArrayBuffer>;
@@ -44,34 +46,32 @@ interface DecodeResults {
   'tileset-external': MeshNode;
   manifest: DecodedManifest;
   splat: SplatDataset;
-  'streamed-splat': { level: number; dataset?: SplatDataset };
+  'sog-file': { slices: SogSlice[] };
 }
 export type DecodeResult = DecodeResults[keyof DecodeResults];
 type DecoderUpdate = { decoder: keyof DecoderCapabilities; entry: DecoderCapabilityEntry };
 type Reply = { id: number; result: DecodeResult } | { id: number; code: SceneAssetError['code']; message: string } | DecoderUpdate;
-export type DecodeMessage = { id: number; request: DecodeRequest } | { id: number; abort: true } | { releaseManifest: number };
+export type DecodeMessage = { id: number; request: DecodeRequest; ktx2Target: CompressedTextureFormat | null } |
+  { id: number; abort: true };
 
-const usesBulkLane = (type: DecodeRequest['type']) => type === 'manifest' || type === 'splat' || type === 'streamed-splat';
+type LaneKind = 'geometry' | 'bulk' | 'splat-stream';
+const laneKind = (type: DecodeRequest['type']): LaneKind =>
+  type === 'sog-file' ? 'splat-stream' : type === 'manifest' || type === 'splat' ? 'bulk' : 'geometry';
 const jsonLimit = 64 * 1024 * 1024;
 
 class DecodeRuntime {
   readonly laz: LazChunkDecoder & { ready?(): Promise<unknown> };
   readonly draco: ReturnType<typeof createDracoDecoder>;
   readonly meshopt: ReturnType<typeof prepareMeshopt>;
+  readonly ktx2: ReturnType<typeof createKtx2Decoder>;
   private sogStatus: DecoderCapabilityEntry['status'] = 'available';
-  private nextHandle = 0;
-  readonly streamedSogs = new Map<number, { index: StreamedSog; name: string }>();
+  readonly sogFiles = new SogFileCache();
 
   constructor(private readonly report: (update: DecoderUpdate) => void, custom?: LazChunkDecoder) {
     this.laz = custom ?? createLazDecoder(undefined, undefined, (entry) => report({ decoder: 'laz', entry }));
     this.draco = createDracoDecoder(undefined, undefined, (entry) => report({ decoder: 'draco', entry }));
     this.meshopt = prepareMeshopt((entry) => report({ decoder: 'meshopt', entry }));
-  }
-
-  retainStreamedSog(index: StreamedSog, name: string): number {
-    const handle = ++this.nextHandle;
-    this.streamedSogs.set(handle, { index, name });
-    return handle;
+    this.ktx2 = createKtx2Decoder(undefined, undefined, (entry) => report({ decoder: 'ktx2', entry }));
   }
 
   async sog<T>(task: () => Promise<T>): Promise<T> {
@@ -93,7 +93,7 @@ class DecodeRuntime {
   }
 }
 
-async function decodeManifest({ source, name, camera, focalPixels }: Extract<DecodeRequest, { type: 'manifest' }>,
+async function decodeManifest({ source, name }: Extract<DecodeRequest, { type: 'manifest' }>,
   signal: AbortSignal, runtime: DecodeRuntime): Promise<DecodedManifest> {
   const response = 'url' in source ? await fetchAsset(source.url, signal) : undefined;
   const file = 'blob' in source ? source.blob : await boundedResponse(response!, jsonLimit, signal);
@@ -107,13 +107,11 @@ async function decodeManifest({ source, name, camera, focalPixels }: Extract<Dec
   const base = response?.url || source.url;
   if (format === '3dtiles') return { format, dataset: parseTileset(raw, base) };
   if (format === 'sog') return { format, dataset: await runtime.sog(() => loadSog({ url: base, meta: raw }, name, signal)) };
-  const index = parseStreamedSog(raw, base);
-  const { level, dataset } = await runtime.sog(() => loadSogLevel(index, camera, focalPixels, undefined, name, signal));
-  signal.throwIfAborted();
-  return { format, level, dataset: dataset!, handle: runtime.retainStreamedSog(index, name) };
+  return { format, raw, base };
 }
 
-async function execute(request: DecodeRequest, signal: AbortSignal, runtime: DecodeRuntime): Promise<DecodeResult> {
+async function execute(request: DecodeRequest, signal: AbortSignal, runtime: DecodeRuntime,
+  ktx2Target: CompressedTextureFormat | null): Promise<DecodeResult> {
   signal.throwIfAborted();
   switch (request.type) {
     case 'point': return generatePointChunk(request.chunk, request.bounds);
@@ -140,13 +138,10 @@ async function execute(request: DecodeRequest, signal: AbortSignal, runtime: Dec
       const file = 'blob' in source ? source.blob : await boundedResponse(await fetchAsset(source.url, signal), MAX_FILE_BYTES, signal);
       return loadSplatFile(name, file, format);
     }
-    case 'streamed-splat': {
-      const layer = runtime.streamedSogs.get(request.handle);
-      if (!layer) throw new SceneAssetError('bad_header', 'Streamed SOG manifest has been released.');
-      return runtime.sog(() => loadSogLevel(layer.index, request.camera, request.focalPixels, request.current, layer.name, signal));
-    }
+    case 'sog-file': return { slices: await runtime.sog(() => runtime.sogFiles.slices(request.url, request.ranges, signal, request.model)) };
     case 'mesh': {
       const { chunk, bounds } = request;
+      const options = { signal, draco: runtime.draco, meshopt: runtime.meshopt, ktx2: runtime.ktx2, ktx2Target };
       switch (chunk.kind) {
         case 'decoded': return chunk.mesh;
         case 'synthetic': return generateCityChunk(chunk, bounds);
@@ -154,7 +149,7 @@ async function execute(request: DecodeRequest, signal: AbortSignal, runtime: Dec
           if (chunk.file.size > 128 * 1024 * 1024) throw new SceneAssetError('too_large', 'GLB exceeds 128 MiB.');
           const bytes = new Uint8Array(await chunk.file.arrayBuffer());
           signal.throwIfAborted();
-          return decodeGlb(bytes, { url: chunk.url, signal, draco: runtime.draco, meshopt: runtime.meshopt });
+          return decodeGlb(bytes, { ...options, url: chunk.url });
         }
         case 'tile': {
           let combined: DecodedMesh | undefined;
@@ -162,7 +157,7 @@ async function execute(request: DecodeRequest, signal: AbortSignal, runtime: Dec
             const response = await fetchAsset(url, signal);
             const buffer = await (await boundedResponse(response, 128 * 1024 * 1024, signal)).arrayBuffer();
             const mesh = await decodeGlb(new Uint8Array(buffer),
-              { tile: chunk, url: response.url || url, signal, draco: runtime.draco, meshopt: runtime.meshopt });
+              { ...options, tile: chunk, url: response.url || url });
             if (!combined) {
               combined = mesh;
             } else {
@@ -188,10 +183,6 @@ export function processDecodePort(port: MessagePort): void {
   const pending = new Map<number, AbortController>();
   const runtime = new DecodeRuntime((update) => port.postMessage(update));
   port.onmessage = ({ data }: MessageEvent<DecodeMessage>) => {
-    if ('releaseManifest' in data) {
-      runtime.streamedSogs.delete(data.releaseManifest);
-      return;
-    }
     if ('abort' in data) {
       pending.get(data.id)?.abort();
       return;
@@ -199,14 +190,14 @@ export function processDecodePort(port: MessagePort): void {
     const controller = new AbortController();
     pending.set(data.id, controller);
     const send = (reply: Reply, transfer: Transferable[] = []) => port.postMessage(reply, transfer);
-    void execute(data.request, controller.signal, runtime).then((result) => {
+    void execute(data.request, controller.signal, runtime, data.ktx2Target).then((result) => {
       if (controller.signal.aborted) {
-        discardResult(result, (handle) => runtime.streamedSogs.delete(handle));
+        discardResult(result);
         send({ id: data.id, code: 'network', message: 'Decode cancelled.' });
         return;
       }
       try { send({ id: data.id, result }, transfers(result)); }
-      catch (error) { discardResult(result, (handle) => runtime.streamedSogs.delete(handle)); throw error; }
+      catch (error) { discardResult(result); throw error; }
     }).catch((error: unknown) => {
       send({ id: data.id, code: error instanceof SceneAssetError ? error.code : 'bad_header',
         message: error instanceof Error ? error.message : String(error) });
@@ -214,9 +205,8 @@ export function processDecodePort(port: MessagePort): void {
   };
 }
 
-function discardResult(result: DecodeResult, releaseManifest: (handle: number) => void): void {
+function discardResult(result: DecodeResult): void {
   if ('primitives' in result) closeMeshBitmaps(result);
-  else if ('handle' in result) releaseManifest(result.handle);
 }
 
 function transfers(result: DecodeResult): Transferable[] {
@@ -224,19 +214,24 @@ function transfers(result: DecodeResult): Transferable[] {
   if (result instanceof Uint32Array) list.add(result.buffer);
   else if ('primitives' in result) {
     for (const p of result.primitives) {
-      for (const data of [p.positions, p.normals, p.colors, p.features, p.indices, p.uvs, p.material?.image?.bytes]) {
+      for (const data of [p.positions, p.normals, p.colors, p.features, p.indices, p.uvs]) {
         if (data) list.add(data.buffer);
       }
-      const bitmap = p.material?.image?.bitmap;
-      if (bitmap) list.add(bitmap);
+      const image = p.material?.image;
+      if (image?.kind === 'compressed') for (const mip of image.mipLevels) list.add(mip.buffer);
+      else if (image) {
+        list.add(image.bytes.buffer);
+        if (image.bitmap) list.add(image.bitmap);
+      }
     }
   } else if ('root' in result) {
     const root = result.root.content;
     if (root?.kind === 'copc' && root.sample) list.add(root.sample.buffer);
+  } else if ('slices' in result) {
+    for (const slice of result.slices) for (const data of [slice.a, slice.b, slice.c]) if (data) list.add(data.buffer);
   } else {
     const dataset = 'pageChunks' in result ? result :
-      'format' in result ? result.format === '3dtiles' ? undefined : result.dataset :
-        'level' in result ? result.dataset : undefined;
+      'format' in result && result.format === 'sog' ? result.dataset : undefined;
     if (dataset) for (const data of [dataset.a, dataset.b, dataset.c]) if (data) list.add(data.buffer);
   }
   return [...list];
@@ -249,7 +244,7 @@ interface Job {
   reject(error: unknown): void;
   cleanup(): void;
 }
-interface Lane { port: MessagePort; bulk: boolean; current?: number }
+interface Lane { port: MessagePort; kind: LaneKind; current: Set<number>; maxJobs: number }
 
 export class DecodePool {
   private readonly lanes: Lane[];
@@ -258,6 +253,7 @@ export class DecodePool {
   private nextId = 0;
   private disposed = false;
   readonly capabilities = decoderCapabilities();
+  ktx2Target: CompressedTextureFormat | null = null;
   private readonly runtime: DecodeRuntime;
 
   constructor(ports: MessagePort[], changed?: () => void, custom?: LazChunkDecoder) {
@@ -270,21 +266,21 @@ export class DecodePool {
     this.runtime = new DecodeRuntime(update, custom);
     if (custom) this.capabilities.laz = { status: 'ready' };
     this.lanes = ports.map((port, i) => {
-      const lane: Lane = { port, bulk: i >= 2 };
+      const lane: Lane = { port, kind: i === 3 ? 'splat-stream' : i === 2 ? 'bulk' : 'geometry',
+        current: new Set(), maxJobs: i === 3 ? 8 : 1 };
       port.onmessage = ({ data }: MessageEvent<Reply>) => {
         if ('decoder' in data) { update(data); return; }
-        if (lane.current !== data.id) {
-          if ('result' in data) discardResult(data.result, (handle) => this.releaseManifest(handle));
+        if (!lane.current.delete(data.id)) {
+          if ('result' in data) discardResult(data.result);
           return;
         }
-        lane.current = undefined;
         const job = this.jobs.get(data.id);
         if (job) {
           this.jobs.delete(data.id);
           job.cleanup();
           if ('result' in data) job.resolve(data.result);
           else job.reject(new SceneAssetError(data.code, data.message));
-        } else if ('result' in data) discardResult(data.result, (handle) => this.releaseManifest(handle));
+        } else if ('result' in data) discardResult(data.result);
         this.pump();
       };
       return lane;
@@ -293,12 +289,14 @@ export class DecodePool {
 
   decode<T extends DecodeRequest>(request: T, signal: AbortSignal): Promise<DecodeResults[T['type']]> {
     if (this.disposed || signal.aborted) return Promise.reject(signal.reason ?? new Error('Decode pool is disposed.'));
-    const bulk = usesBulkLane(request.type);
-    if (!this.lanes.some((lane) => lane.bulk === bulk)) return execute(request, signal, this.runtime) as Promise<DecodeResults[T['type']]>;
+    const kind = laneKind(request.type);
+    if (!this.lanes.some((lane) => lane.kind === kind)) {
+      return execute(request, signal, this.runtime, this.ktx2Target) as Promise<DecodeResults[T['type']]>;
+    }
     const promise = new Promise<DecodeResult>((resolve, reject) => {
       const id = ++this.nextId;
       const onAbort = () => {
-        const lane = this.lanes.find((lane) => lane.current === id);
+        const lane = this.lanes.find((lane) => lane.current.has(id));
         lane?.port.postMessage({ id, abort: true } satisfies DecodeMessage);
         this.jobs.delete(id);
         reject(signal.reason);
@@ -312,28 +310,18 @@ export class DecodePool {
     return promise as Promise<DecodeResults[T['type']]>;
   }
 
-  releaseManifest(handle: number): void {
-    if (this.disposed) return;
-    this.runtime.streamedSogs.delete(handle);
-    for (const lane of this.lanes) {
-      if (lane.bulk) lane.port.postMessage({ releaseManifest: handle } satisfies DecodeMessage);
-    }
-  }
-
   private pump(): void {
     for (const lane of this.lanes) {
-      if (lane.current !== undefined) continue;
-      for (let i = 0; i < this.queue.length;) {
+      for (let i = 0; i < this.queue.length && lane.current.size < lane.maxJobs;) {
         const id = this.queue[i]!, job = this.jobs.get(id);
-        if (job && usesBulkLane(job.request.type) !== lane.bulk) { i++; continue; }
+        if (job && laneKind(job.request.type) !== lane.kind) { i++; continue; }
         this.queue.splice(i, 1);
         if (!job) continue;
-        lane.current = id;
+        lane.current.add(id);
         try {
-          lane.port.postMessage({ id, request: job.request } satisfies DecodeMessage);
-          break;
+          lane.port.postMessage({ id, request: job.request, ktx2Target: this.ktx2Target } satisfies DecodeMessage);
         } catch (error) {
-          lane.current = undefined;
+          lane.current.delete(id);
           this.jobs.delete(id);
           job.cleanup();
           job.reject(error);
@@ -345,7 +333,7 @@ export class DecodePool {
   dispose(): void {
     this.disposed = true;
     for (const { port, current } of this.lanes) {
-      if (current !== undefined) port.postMessage({ id: current, abort: true } satisfies DecodeMessage);
+      for (const id of current) port.postMessage({ id, abort: true } satisfies DecodeMessage);
       port.close();
     }
     for (const job of this.jobs.values()) {
@@ -353,7 +341,6 @@ export class DecodePool {
       job.reject(new Error('Decode pool is disposed.'));
     }
     this.jobs.clear();
-    this.runtime.streamedSogs.clear();
     this.queue.length = 0;
   }
 }
