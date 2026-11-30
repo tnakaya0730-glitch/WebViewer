@@ -1,0 +1,206 @@
+{
+  "capturedAt": "2026-11-30T14:37:35.118Z",
+  "all3Simultaneous": {
+    "events": [
+      {
+        "ok": true,
+        "name": "http://127.0.0.1:59924/fixtures/phase2b/cloud.copc.laz",
+        "layerId": "rust-copc",
+        "legacy": false,
+        "bounds": {
+          "min": [
+            -10.002001009752,
+            -9.752501009752,
+            -9.752001009752
+          ],
+          "max": [
+            9.502001009752,
+            9.751501009752,
+            9.752001009752
+          ]
+        },
+        "parseMs": 25.049999982118607,
+        "format": "copc",
+        "formatVersion": "copc-1.0",
+        "compression": [
+          "laz"
+        ]
+      },
+      {
+        "ok": true,
+        "name": "http://127.0.0.1:59924/fixtures/phase2b/streamed-sog/lod-meta.json",
+        "layerId": "rust-sog",
+        "legacy": false,
+        "bounds": {
+          "min": [
+            -2.284583200750952,
+            -0.5148780935318218,
+            -2.2800277017862545
+          ],
+          "max": [
+            2.266048749369235,
+            0.5418743825770012,
+            2.2790925704622875
+          ]
+        },
+        "parseMs": 2.899999976158142,
+        "format": "streamed-sog",
+        "formatVersion": "streamed-sog-v1",
+        "splatCount": 1284,
+        "compression": [
+          "webp"
+        ]
+      },
+      {
+        "ok": true,
+        "name": "http://127.0.0.1:59924/fixtures/phase2b/tiles/tileset.json",
+        "layerId": "rust-tiles",
+        "legacy": false,
+        "bounds": {
+          "min": [
+            -0.4031831571427631,
+            -63.90318315714276,
+            -64.40318315714276
+          ],
+          "max": [
+            128.40318315714276,
+            64.90318315714276,
+            64.40318315714276
+          ]
+        },
+        "parseMs": 2.9000000059604645,
+        "format": "3dtiles",
+        "formatVersion": "tileset-1.1"
+      }
+    ],
+    "decoders": {
+      "laz": {
+        "status": "ready",
+        "initMs": 9.590000003576279
+      },
+      "draco": {
+        "status": "available"
+      },
+      "meshopt": {
+        "status": "available"
+      },
+      "sog": {
+        "status": "ready",
+        "initMs": 23.424999982118607
+      },
+      "ktx2": {
+        "status": "available"
+      }
+    },
+    "budget": {
+      "physicalBytes": 430929984,
+      "vramBudgetBytes": 536870912,
+      "pointOccupancyRatio": 0.0205078125,
+      "meshOccupancyRatio": 0.4375,
+      "residentPointNodes": 21,
+      "renderedPoints": 4340,
+      "pointDatasetTotal": 5000,
+      "residentMeshTiles": 21,
+      "renderedMeshParts": 20,
+      "meshDrawCalls": 21,
+      "loadQueueLength": 0,
+      "lruEvictionsTotal": 0,
+      "lruEvictionsPerSec": 0,
+      "uploadBytesThisFrame": 2797876,
+      "bundleRecordCount": 24,
+      "bundleReuseRatio": 0,
+      "chunkTableUsed": 42,
+      "chunkTableCapacity": 16384,
+      "arenaReallocationCount": 0,
+      "textureLayersUsed": 21,
+      "textureLayersCapacity": 48,
+      "compressedTextureLayersUsed": 0,
+      "compressedTextureLayersCapacity": 0,
+      "externalTilesetsExpanded": 2,
+      "externalTilesetMaxDepth": 1,
+      "externalTilesetFailures": 0
+    },
+    "splat": {
+      "totalSplats": 1000,
+      "visibleSplats": 1000,
+      "culledSplats": 0,
+      "quadAreaPx": 21856,
+      "overdrawRatio": 0.02134375,
+      "actualShDegree": 3,
+      "sortsPerSec": 6,
+      "sortSkipRatio": 0.6666666666666666,
+      "sortMs": 0.047968,
+      "uploadMs": null,
+      "orderStalenessFrames": 9,
+      "loadedAssetName": "http://127.0.0.1:59924/fixtures/phase2b/streamed-sog/lod-meta.json",
+      "datasetTotalSplats": 1284,
+      "residentPages": 28,
+      "activePages": 28,
+      "streamingEvictionsTotal": 0,
+      "cutoversTotal": 6,
+      "ancestorDescendantOverlaps": 0,
+      "pendingRetirePages": 0,
+      "logicalSlotsInUse": 28,
+      "refineBlockedByBudget": 0,
+      "sortBackend": "gpu",
+      "splatUploadBytesThisFrame": 0
+    },
+    "vram": {
+      "totalBytes": 418641984,
+      "byCategory": {
+        "pick": 66860,
+        "overlay": 245760,
+        "uniform": 192,
+        "chunk-table": 1048672,
+        "metrics": 512,
+        "scene-points": 100663296,
+        "scene-mesh": 105747916,
+        "scene-texture": 67108804,
+        "render-target": 12288000,
+        "splat-work": 47585892,
+        "splat-arena": 83886080
+      }
+    },
+    "errors": 0
+  },
+  "tilesCloseup": {
+    "pickCenter": {
+      "requestId": "c4f7aeed-5e8f-4e47-a9c4-88fe20f17dc0",
+      "frameId": 41,
+      "screen": {
+        "u": 0.5,
+        "v": 0.5
+      },
+      "hit": false
+    },
+    "budget": {
+      "physicalBytes": 430929984,
+      "vramBudgetBytes": 536870912,
+      "pointOccupancyRatio": 0.0205078125,
+      "meshOccupancyRatio": 0.5208333333333334,
+      "residentPointNodes": 21,
+      "renderedPoints": 0,
+      "pointDatasetTotal": 0,
+      "residentMeshTiles": 25,
+      "renderedMeshParts": 18,
+      "meshDrawCalls": 25,
+      "loadQueueLength": 0,
+      "lruEvictionsTotal": 0,
+      "lruEvictionsPerSec": 0,
+      "uploadBytesThisFrame": 0,
+      "bundleRecordCount": 25,
+      "bundleReuseRatio": 0.13793103448275862,
+      "chunkTableUsed": 46,
+      "chunkTableCapacity": 16384,
+      "arenaReallocationCount": 0,
+      "textureLayersUsed": 25,
+      "textureLayersCapacity": 48,
+      "compressedTextureLayersUsed": 0,
+      "compressedTextureLayersCapacity": 0,
+      "externalTilesetsExpanded": 2,
+      "externalTilesetMaxDepth": 1,
+      "externalTilesetFailures": 0
+    },
+    "errors": 0
+  }
+}

@@ -10,7 +10,7 @@ import { createServer } from 'vite';
 const coreRoot = fileURLToPath(new URL('../../', import.meta.url));
 const repositoryRoot = fileURLToPath(new URL('../../../../', import.meta.url));
 const phase0cBaselines = ['point-octree-1m', 'city-hlod-50k', 'integrated-balanced', 'integrated-quality-4k'];
-const modes = process.env.CORE_SMOKE_MODES?.split(',') ?? ['worker', 'main', 'fallback', 'phase0b', 'phase0c', 'phase1a', 'phase1b', 'phase1c', 'phase2a'];
+const modes = process.env.CORE_SMOKE_MODES?.split(',') ?? ['worker', 'main', 'fallback', 'phase0b', 'phase0c', 'phase1a', 'phase1b', 'phase1c', 'phase2a', 'phase2b'];
 
 async function chromePath() {
   const { CHROME_PATH, LOCALAPPDATA, PATH, ProgramFiles } = process.env;
@@ -683,6 +683,7 @@ async function main() {
             [benchmarkBaselines, measuredPhase1b].map((value) => JSON.stringify(value)).join(',') + '))'
           : mode === 'phase2a' ? "import('/test/browser/phase2a.mjs').then((module) => module.runPhase2a(" +
             JSON.stringify(phase1cVram) + '))'
+          : mode === 'phase2b' ? "import('/test/browser/phase2b.mjs').then((module) => module.runPhase2b())"
           : benchmarkBaselines ? "import('/test/browser/phase1a.mjs').then((module) => module.benchmarkPhase1a(" +
             JSON.stringify(benchmarkBaselines) + '))'
           : mode === 'phase1a' ? "import('/test/browser/phase1a.mjs').then((module) => module.runPhase1a())"

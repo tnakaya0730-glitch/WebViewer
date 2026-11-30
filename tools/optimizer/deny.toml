@@ -1,0 +1,40 @@
+# cargo-deny policy for the WebViewer optimizer (docs/phase-2b-contract.md section 1).
+# Pure Rust only: no C/C++ build tooling and no `*-sys` crates; permissive licenses only.
+
+[graph]
+all-features = false
+
+[licenses]
+version = 2
+allow = ["MIT", "Apache-2.0", "BSD-3-Clause", "ISC", "Zlib", "Unicode-3.0", "Unlicense"]
+confidence-threshold = 0.93
+# `unicode-ident` (via proc-macro2) is `(MIT OR Apache-2.0) AND Unicode-3.0`, covered by the allow list.
+# Enforced without cargo-deny by crates/optimizer-core/tests/dependency_policy.rs (cargo metadata --locked).
+exceptions = []
+
+[licenses.private]
+ignore = true
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+deny = [
+    { crate = "cc", reason = "C/C++ build tooling is forbidden" },
+    { crate = "cmake", reason = "C/C++ build tooling is forbidden" },
+    { crate = "pkg-config", reason = "native library discovery is forbidden" },
+    { crate = "vcpkg", reason = "native library discovery is forbidden" },
+    { crate = "bindgen", reason = "C bindings are forbidden" },
+    { crate = "windows-sys", reason = "*-sys crates are forbidden (clap's `color` feature is disabled for this)" },
+    { crate = "zip", reason = "the Store-only ZIP writer is implemented in zip_store.rs" },
+    { crate = "meshopt", reason = "C++ meshoptimizer bindings; the simplifier is pure Rust" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+
+[advisories]
+version = 2
+yanked = "deny"

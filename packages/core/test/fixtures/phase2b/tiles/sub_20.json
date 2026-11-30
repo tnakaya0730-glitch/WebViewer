@@ -1,0 +1,220 @@
+{
+  "asset": {
+    "generator": "webviewer-opt",
+    "version": "1.1"
+  },
+  "geometricError": 1.3856406473455802,
+  "root": {
+    "boundingVolume": {
+      "box": [
+        4.0,
+        -0.0,
+        0.5,
+        4.4000000059604645,
+        0.0,
+        0.0,
+        0.0,
+        0.4000000059604645,
+        0.0,
+        0.0,
+        0.0,
+        0.5
+      ]
+    },
+    "children": [
+      {
+        "boundingVolume": {
+          "box": [
+            2.0,
+            -0.0,
+            0.5,
+            2.4000000059604645,
+            0.0,
+            0.0,
+            0.0,
+            0.4000000059604645,
+            0.0,
+            0.0,
+            0.0,
+            0.5
+          ]
+        },
+        "children": [
+          {
+            "boundingVolume": {
+              "box": [
+                1.0,
+                -0.0,
+                0.5,
+                1.4000000059604645,
+                0.0,
+                0.0,
+                0.0,
+                0.4000000059604645,
+                0.0,
+                0.0,
+                0.0,
+                0.5
+              ]
+            },
+            "children": [
+              {
+                "boundingVolume": {
+                  "box": [
+                    0.5,
+                    -0.0,
+                    0.5,
+                    0.9000000059604645,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.4000000059604645,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.5
+                  ]
+                },
+                "content": {
+                  "uri": "tiles/23.glb"
+                },
+                "geometricError": 0.0,
+                "refine": "REPLACE"
+              },
+              {
+                "boundingVolume": {
+                  "box": [
+                    1.5,
+                    -0.0,
+                    0.5,
+                    0.9000000059604645,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.4000000059604645,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.5
+                  ]
+                },
+                "content": {
+                  "uri": "tiles/24.glb"
+                },
+                "geometricError": 0.0,
+                "refine": "REPLACE"
+              },
+              {
+                "boundingVolume": {
+                  "box": [
+                    0.5,
+                    -0.0,
+                    0.5,
+                    0.9000000059604645,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.4000000059604645,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.5
+                  ]
+                },
+                "content": {
+                  "uri": "tiles/25.glb"
+                },
+                "geometricError": 0.0,
+                "refine": "REPLACE"
+              },
+              {
+                "boundingVolume": {
+                  "box": [
+                    1.5,
+                    -0.0,
+                    0.5,
+                    0.9000000059604645,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.4000000059604645,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.5
+                  ]
+                },
+                "content": {
+                  "uri": "tiles/26.glb"
+                },
+                "geometricError": 0.0,
+                "refine": "REPLACE"
+              }
+            ],
+            "content": {
+              "uri": "tiles/22.glb"
+            },
+            "geometricError": 0.30310889261503193,
+            "refine": "REPLACE"
+          },
+          {
+            "boundingVolume": {
+              "box": [
+                3.0,
+                -0.0,
+                0.5,
+                1.4000000059604645,
+                0.0,
+                0.0,
+                0.0,
+                0.4000000059604645,
+                0.0,
+                0.0,
+                0.0,
+                0.5
+              ]
+            },
+            "content": {
+              "uri": "tiles/27.glb"
+            },
+            "geometricError": 0.0,
+            "refine": "REPLACE"
+          }
+        ],
+        "content": {
+          "uri": "tiles/21.glb"
+        },
+        "geometricError": 0.5196152435611415,
+        "refine": "REPLACE"
+      },
+      {
+        "boundingVolume": {
+          "box": [
+            6.0,
+            -0.0,
+            0.5,
+            2.4000000059604645,
+            0.0,
+            0.0,
+            0.0,
+            0.4000000059604645,
+            0.0,
+            0.0,
+            0.0,
+            0.5
+          ]
+        },
+        "content": {
+          "uri": "tiles/28.glb"
+        },
+        "geometricError": 0.0,
+        "refine": "REPLACE"
+      }
+    ],
+    "content": {
+      "uri": "tiles/20.glb"
+    },
+    "geometricError": 0.9526279454533608,
+    "refine": "REPLACE"
+  }
+}

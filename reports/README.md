@@ -11,4 +11,5 @@
 | **Phase 1B** | [Phase 1B 完了レポート](./phase-1b/report.md) | 実データローダ強化（`laz-perf` COPC 実 LAZ＋`Blob.slice`・PlayCanvas SOG v2 / Streamed SOG `lod-meta.json`・WebGL2 ビット厳密 WebP・Draco / Meshopt・入れ子 3D Tiles・遅延 `texture_2d_array`・スクショ 3 枚・回帰ベンチ JSON） | **完了（main マージ済み）** |
 | **Phase 1C** | [Phase 1C 完了レポート](./phase-1c/report.md) | 描画・ストリーミング基盤完成（1,200 万超 Streamed SOG ページ単位増分ストリーミング・`SubPageAllocator` 8×8,192・原子 LOD 切替＆エポック退職・KTX2 / Basis Universal BC7/ASTC/ETC2 191 層 4 倍 VRAM 効率・共有 4 B ダミー・スクショ 3 枚） | **完了（main マージ済み）** |
 | **Phase 2A** | [Phase 2A 完了レポート](./phase-2a/report.md) | カメラ操作感・ナビゲーション完成（厳密 `f64` ピボット回転/ズーム・WASD/QE フライ移動・Unity 風一人称ルック・ダブルクリック/タップ地点フォーカス・マルチタッチ・VRAM 完全不変・スクショ 3 枚） | **完了（main マージ済み）** |
-| **Phase 2B** | （予定）`./phase-2b/report.md` | Rust 最適化パイプライン（`tools/optimizer`：LAS/LAZ→COPC・PLY→SOG/Streamed SOG・GLB→圧縮/3D Tiles） | 進行中 |
+| **Phase 2B** | [Phase 2B 完了レポート](./phase-2b/report.md) | Rust 最適化パイプライン（`tools/optimizer` 純 Rust ライブラリ＆`webviewer-opt` CLI：LAS/LAZ→COPC 1.0 LAZ v3・3DGS PLY→SOG v2 / Streamed SOG・GLB→3D Tiles 1.1 共有テクスチャ＆純 Rust 簡略化・C/C++ 依存ゼロ・Rust→WebGPU 3 種同時 E2E 実証・スクショ 2 枚） | **完了（main マージ済み）** |
+| **Phase 2C** | （予定）`./phase-2c/report.md` | Tauri デスクトップ GUI（`apps/desktop`：`apps/web`＋`optimizer-core` 直結・ローカル巨大ファイル選択・バックグラウンド最適化→ストリーミング版自動差し替え） | 進行中 |

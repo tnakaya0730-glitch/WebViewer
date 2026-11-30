@@ -1,0 +1,32 @@
+{
+  "details": {
+    "center": [
+      -0.25,
+      0,
+      -0.000500000000000056
+    ],
+    "halfsize": 9.752001009752,
+    "hasWkt": false,
+    "maxDepth": 2,
+    "nodes": 25,
+    "pointFormat": 7,
+    "points": 5000,
+    "recordLength": 36,
+    "rgbScaled8To16": false,
+    "sourceFormat": 7,
+    "sourceVersion": "1.4",
+    "spacing": 0.152375015777375
+  },
+  "elapsedMs": 0,
+  "input": "sources/cloud.las",
+  "inputBytes": 180375,
+  "items": 5000,
+  "maxDepth": 2,
+  "nodes": 25,
+  "output": "cloud.copc.laz",
+  "outputBytes": 49776,
+  "pipeline": "copc",
+  "schemaVersion": 1,
+  "type": "report",
+  "warnings": []
+}

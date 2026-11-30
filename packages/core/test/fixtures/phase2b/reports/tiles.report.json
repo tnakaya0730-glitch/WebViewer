@@ -1,0 +1,29 @@
+{
+  "details": {
+    "externalTilesets": 2,
+    "leafTiles": 20,
+    "materials": 2,
+    "rootCenterZup": [
+      64,
+      0,
+      0.5
+    ],
+    "rootGeometricError": 13.94300900221994,
+    "textureFiles": 1,
+    "tileFiles": 33,
+    "tiles": 33,
+    "triangles": 108
+  },
+  "elapsedMs": 0,
+  "input": "sources/city.glb",
+  "inputBytes": 18324,
+  "items": 108,
+  "maxDepth": 7,
+  "nodes": 33,
+  "output": "tiles",
+  "outputBytes": 137283,
+  "pipeline": "tiles",
+  "schemaVersion": 1,
+  "type": "report",
+  "warnings": []
+}

@@ -52,6 +52,12 @@ SOFTWARE.
 - License: BSD 3-Clause License (BSD-3-Clause)
 - Usage: Zstandard supercompression decoding for KTX2 UASTC payloads inside basis_transcoder.wasm.
 
+## 6. Rust Optimizer Crates (`tools/optimizer`, pure Rust, zero C/C++ sys crates)
+- `laz` (`Apache-2.0`, https://github.com/laz-rs/laz-rs): LAZ v3 layered point cloud compression/decompression.
+- `image-webp` (`MIT OR Apache-2.0`, https://github.com/image-rs/image-webp): Bit-exact lossless WebP (VP8L) encoding.
+- `rayon`, `clap`, `serde`, `serde_json`, `crc32fast`, `thiserror` (`MIT OR Apache-2.0`); `unicode-ident` (`MIT OR Apache-2.0 AND Unicode-3.0`).
+- Full pinned crate graph: `tools/optimizer/Cargo.lock` (enforced by `tools/optimizer/deny.toml` and `dependency_policy.rs`).
+
 ```text
 BSD License
 
