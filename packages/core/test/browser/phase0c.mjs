@@ -143,8 +143,8 @@ async function cityResidents() {
     if (!viewer) canvas.remove();
   }
   try {
-    expect(viewer.capabilities.supported && viewer.capabilities.hostModeActual === 'main' && decodeWorkers === 3,
-      'Main host did not launch its two decode workers: ' + viewer.capabilities.reason);
+    expect(viewer.capabilities.supported && viewer.capabilities.hostModeActual === 'main' && decodeWorkers === 4,
+      'Main host decode lane count was ' + decodeWorkers + '. ' + (viewer.capabilities.reason ?? ''));
     viewer.dispatch({ type: 'pointerOrbit', dx: 0, dy: 220 });
     viewer.dispatch({ type: 'pointerZoom', delta: 550 });
     const city = await frame(viewer, (t) => t.budget?.residentMeshTiles === 85 && t.budget?.renderedMeshParts === 50_000,
@@ -263,7 +263,8 @@ export async function runPhase0c(orbitSeconds = 13) {
       preset.budget.arenaReallocationCount === 0 && preset.resolution.rtAllocationCount === initial.resolution.rtAllocationCount,
     'Preset change reallocated an arena or render target.');
     viewer.dispatch({ type: 'setSettings', patch: { vramBudgetMb: 384 } });
-    const resized = await frame(viewer, (t) => t.budget?.arenaReallocationCount === 1, 'VRAM budget arena reallocation');
+    const resized = await frame(viewer, (t) => t.budget?.arenaReallocationCount === initial.budget.arenaReallocationCount + 2,
+      'Point/mesh arena and splat pipeline reallocations');
     expect(resized.budget.vramBudgetBytes === 384 * 1024 * 1024 && resized.resolution.rtAllocationCount === initial.resolution.rtAllocationCount,
       'VRAM budget did not replace arenas independently of render targets.');
     viewer.dispatch({ type: 'destroyDeviceForTest' });

@@ -15,8 +15,10 @@ struct Material {
 @group(0) @binding(4) var<storage, read> materials: array<Material>;
 @group(0) @binding(5) var uTexArray: texture_2d_array<f32>;
 @group(0) @binding(6) var uTexSampler: sampler;
+@group(0) @binding(7) var uCompressedTexArray: texture_2d_array<f32>;
 @group(1) @binding(0) var<uniform> pick: vec4f;
 override DITHER: bool = false;
+override TEXTURED: bool = true;
 
 struct Vertex {
   @location(0) position: vec3f,
@@ -103,7 +105,12 @@ fn fsMeshPick(input: Output) -> @location(0) vec2u {
   let mat = materialAt(input.material);
   var alpha = input.color.a;
   if ((mat.flags & 48u) != 0u && mat.layer >= 0) {
-    alpha *= textureSampleLevel(uTexArray, uTexSampler, wrapUv(input.uv, mat.flags), mat.layer, 0.0).a;
+    let uv = wrapUv(input.uv, mat.flags);
+    if ((mat.flags & 128u) != 0u) {
+      alpha *= textureSampleLevel(uCompressedTexArray, uTexSampler, uv, mat.layer, 0.0).a;
+    } else {
+      alpha *= textureSampleLevel(uTexArray, uTexSampler, uv, mat.layer, 0.0).a;
+    }
   }
   if ((mat.flags & 16u) != 0u && alpha < mat.alphaCutoff) { discard; }
   let opacity = input.opacity * select(1.0, alpha, (mat.flags & 32u) != 0u);
@@ -118,8 +125,15 @@ fn fsMesh(input: Output) -> @location(0) vec4f {
   let ddx = dpdx(rawUv);
   let ddy = dpdy(rawUv);
   let mat = materialAt(input.material);
-  let sampled = textureSampleGrad(uTexArray, uTexSampler, wrapUv(rawUv, mat.flags), max(mat.layer, 0), ddx, ddy);
-  let texel = select(vec4f(1), sampled, mat.layer >= 0);
+  var texel = vec4f(1);
+  if (TEXTURED && mat.layer >= 0) {
+    let uv = wrapUv(rawUv, mat.flags);
+    if ((mat.flags & 128u) != 0u) {
+      texel = textureSampleGrad(uCompressedTexArray, uTexSampler, uv, mat.layer, ddx, ddy);
+    } else {
+      texel = textureSampleGrad(uTexArray, uTexSampler, uv, mat.layer, ddx, ddy);
+    }
+  }
   let alpha = input.color.a * texel.a;
   if ((mat.flags & 16u) != 0u && alpha < mat.alphaCutoff) { discard; }
   let blend = (mat.flags & 32u) != 0u;

@@ -13,6 +13,7 @@ interface ArenaOptions {
   usage?: GPUBufferUsageFlags;
   category?: ResourceCategory;
   fixed?: boolean;
+  reallocated?: () => void;
 }
 
 export function arenaByteLimit(limits: ArenaLimits): number {
@@ -84,6 +85,7 @@ export class ArenaPageAllocator {
       encoder.copyBufferToBuffer(previous, 0, next, 0, this.capacity * pageBytes);
       this.device.queue.submit([encoder.finish()]);
       this.tracker.destroy(previous);
+      this.options.reallocated?.();
     }
     for (let slot = pages - 1; slot >= this.capacity; slot--) this.free.push(slot);
     this.free.sort((a, b) => b - a);

@@ -109,7 +109,7 @@ export function App() {
   return <main className="app-shell">
     <Viewport options={options} onReady={onReady} onError={onError} mode={mode} onPick={onCanvasPick}/>
     {capabilities?.isFallbackAdapter && <div className="notice fallback">{'\u30bd\u30d5\u30c8\u30a6\u30a7\u30a2\u30a2\u30c0\u30d7\u30bf\u691c\u51fa\uff08\u6027\u80fd\u4f4e\u4e0b\u8b66\u544a\uff09'}</div>}
-    {assetEvent && <div className={`notice asset-notice ${assetEvent.ok ? 'success' : 'failure'}`} role="status"><strong>{assetEvent.ok ? 'Asset loaded' : 'Asset load failed'}</strong>{assetEvent.ok ? <span>{assetEvent.name}{assetEvent.splatCount === undefined ? '' : ` | ${assetEvent.splatCount.toLocaleString()} splats`}{assetEvent.actualShDegree === undefined && assetEvent.shDegree === undefined ? '' : ` | SH${assetEvent.actualShDegree ?? assetEvent.shDegree}`}{assetEvent.parseMs === undefined ? '' : ` | parse ${assetEvent.parseMs.toFixed(1)} ms`}{formatAssetDetails(assetEvent)}{assetEvent.warning ? ` | ${assetEvent.warning}` : ''}</span> : <span>{assetEvent.name} | {assetEvent.code === 'decoder_unavailable' ? 'decoder unavailable' : assetEvent.code ?? 'unknown'} | {assetEvent.message ?? (assetEvent.code === 'decoder_unavailable' ? 'A required asset decoder could not be initialized.' : 'Load failed')}</span>}</div>}
+    {assetEvent && <div className={`notice asset-notice ${assetEvent.ok ? 'success' : 'failure'}`} role="status"><strong>{assetEvent.ok ? 'Asset loaded' : 'Asset load failed'}</strong>{assetEvent.ok ? <span>{assetEvent.name}{assetEvent.splatCount === undefined ? '' : ` | ${assetEvent.splatCount.toLocaleString()} splats`}{assetEvent.actualShDegree === undefined && assetEvent.shDegree === undefined ? '' : ` | SH${assetEvent.actualShDegree ?? assetEvent.shDegree}`}{assetEvent.parseMs === undefined ? '' : ` | parse ${assetEvent.parseMs.toFixed(1)} ms`}{formatAssetDetails(assetEvent)}{assetEvent.warning ? ` | ${assetEvent.warning}` : ''}</span> : <span>{assetEvent.name} | {assetEvent.code === 'decoder_unavailable' ? 'decoder unavailable' : assetEvent.code ?? 'unknown'} | {assetEvent.message ?? (assetEvent.code === 'decoder_unavailable' ? 'A required asset decoder could not be initialized.' : 'Load failed')}{formatAssetDetails(assetEvent)}</span>}</div>}
     {commandNotice && <div className="command-notice" role="status">{commandNotice}</div>}
     {viewer && snapshot && <OverlayLabels viewer={viewer} annotations={snapshot.annotations} measurements={snapshot.measurements}/>}
     {viewer && snapshot && capabilities && <><ControlPanel viewer={viewer} layers={snapshot.layers} annotations={snapshot.annotations} measurements={snapshot.measurements} bookmarks={snapshot.bookmarks} options={options} benchmarkResult={benchmarkResult} running={probe.running} onStartBenchmark={probe.startBenchmark} onCancelBenchmark={probe.cancelBenchmark} assetEvent={assetEvent} loadedAssetName={loadedAssetName} onClearAsset={clearAsset} mode={mode} onModeChange={setMode} pickResult={pickResult}/><TelemetryHud viewer={viewer} capabilities={capabilities} jsHeapBytes={probe.jsHeapBytes}/></>}
@@ -122,7 +122,11 @@ function formatAssetDetails(event: AssetLoadEvent): string {
   const details: string[] = [];
   if (event.format) details.push(`format ${event.format}`);
   if (event.formatVersion) details.push(`version ${event.formatVersion}`);
-  if (event.compression?.length) details.push(`compression ${event.compression.join(', ')}`);
+  if (event.compression?.length) {
+    const labels: Record<string, string> = { ktx2: 'KTX2', bc7: 'BC7', uastc: 'UASTC', etc1s: 'ETC1S' };
+    const compression = event.compression.map((tag) => labels[tag.toLowerCase()] ?? tag.trim()).filter(Boolean);
+    if (compression.length) details.push(`compression ${compression.join(', ')}`);
+  }
   if (event.textureCount !== undefined) details.push(`${event.textureCount} textures`);
   return details.length ? ` | ${details.join(' | ')}` : '';
 }

@@ -16,9 +16,10 @@ import { sniffAssetJson } from '../src/scene/assetFormat';
 import type { LodNode } from '../src/scene/streamingGeometry';
 import { loadSplatFile } from '../src/splat/loaders';
 import { loadSog } from '../src/splat/sogLoader';
+import { SogFileCache } from '../src/splat/sogFileCache';
 import { openSogZip } from '../src/splat/sogZip';
 import { readStreamB } from '../src/splat/splatPacking';
-import { loadSogLevel, parseStreamedSog, selectSogLevel } from '../src/splat/streamedSog';
+import { createStreamedSplatSource } from '../src/splat/streamedSog';
 import type { WebpDecoder } from '../src/splat/webp';
 import { createDracoDecoder } from '../src/workers/dracoDecoder';
 import { createLazDecoder } from '../src/workers/lazDecoder';
@@ -182,12 +183,12 @@ describe('format detection and binary decoders', () => {
 
   it('handles optional Basis and WebP source extensions', async () => {
     const webp = await decodeGlb(await data('mask.glb'));
-    expect(webp.primitives[0]!.material!.image!.mimeType).toBe('image/webp');
+    expect(webp.primitives[0]!.material!.image).toMatchObject({ kind: 'rgba', mimeType: 'image/webp' });
     expect(webp.primitives[0]!.material!.flags & 16).toBe(16);
     const basis = await decodeGlb(await data('basis-used.glb'));
-    expect(basis.textureCount).toBe(0);
+    expect(basis.textureCount).toBe(1);
     expect(basis.warning).toContain('KTX2');
-    await expect(decodeGlb(await data('basis-required.glb'))).rejects.toThrow(invalid('unsupported_format'));
+    await expect(decodeGlb(await data('basis-required.glb'))).rejects.toThrow(invalid('decoder_unavailable'));
   });
 
   it('preserves every material slot when the mesh arena supplies a chunk slot', async () => {
@@ -250,7 +251,7 @@ describe('SOG v2 and LOD v1', () => {
     }
   });
 
-  it('assembles one level plus the environment, retains slices and respects the six-fetch cap', async () => {
+  it('retains file slices across REPLACE levels and respects the six-fetch cap', async () => {
     let active = 0, peak = 0;
     const fetch = vi.fn(async (value: string) => {
       peak = Math.max(peak, ++active);
@@ -258,23 +259,25 @@ describe('SOG v2 and LOD v1', () => {
     });
     vi.stubGlobal('fetch', fetch);
     const decode = vi.fn(injectWebp);
-    const index = parseStreamedSog(JSON.parse(await (await blob('lod-meta.json')).text()), assetUrl);
-    expect(selectSogLevel(index, [0, 0, 1], 500)).toBe(0);
-    expect(selectSogLevel(index, [0, 0, 1], 500, undefined, 2)).toBe(1);
-    const high = await loadSogLevel(index, [0, 0, 1], 500, undefined, 'lod', signal(), decode);
-    expect(high.dataset?.count).toBe(9);
+    const source = await createStreamedSplatSource(JSON.parse(await (await blob('lod-meta.json')).text()), assetUrl, 'lod', signal());
+    const [environment, coarse] = source.roots;
+    const fine = coarse!.children[0]!;
+    expect(environment?.alwaysVisible).toBe(true);
+    const cache = new SogFileCache(undefined, decode);
+    const read = (node: typeof fine) => cache.slices(node.url!, [node.range!], signal());
+    const [env, high] = await Promise.all([read(environment!), read(fine)]);
+    expect(env[0]!.a.length / 4 + high[0]!.a.length / 4).toBe(9);
     expect(decode).toHaveBeenCalledTimes(14);
     fetch.mockClear();
     decode.mockClear();
-    const low = await loadSogLevel(index, [0, 0, 10_000], 500, high.level, 'lod', signal(), decode);
-    expect(low.level).toBe(1);
-    expect(low.dataset?.count).toBe(3);
+    const low = await read(coarse!);
+    expect(env[0]!.a.length / 4 + low[0]!.a.length / 4).toBe(3);
     expect(fetch.mock.calls.map(([url]) => url)).not.toContain(assetUrl + 'sog/environment.json');
     expect(fetch).toHaveBeenCalledTimes(8);
     expect(decode).toHaveBeenCalledTimes(7);
     fetch.mockClear();
     decode.mockClear();
-    expect(await loadSogLevel(index, [0, 0, 10_000], 500, low.level, 'lod', signal(), decode)).toEqual({ level: 1 });
+    expect(await read(coarse!)).toEqual(low);
     expect(fetch).not.toHaveBeenCalled();
     expect(decode).not.toHaveBeenCalled();
     expect(peak).toBeLessThanOrEqual(6);

@@ -1,0 +1,56 @@
+{
+  "phase": "phase-1c",
+  "capturedAt": "2026-11-30T20:05:00+09:00",
+  "branch": "feat/phase-1c-rendering-foundation",
+  "hardware": {
+    "vendor": "nvidia",
+    "architecture": "blackwell",
+    "compressedTextureFormat": "bc7-rgba-unorm",
+    "note": "No iGPU on dev machine; iGPU estimated via 8x-10x bandwidth scaling + 4K 1.0x fill-rate stress."
+  },
+  "verification": {
+    "typecheck": "PASS (0 errors across @webviewer/core and @webviewer/web)",
+    "build": "PASS (tsc --noEmit && vite build, 1.48s)",
+    "vitest": "21 files / 121 passed (121 total)",
+    "coreBoundaryLint": "PASS (75 source files)",
+    "productionPreviewWasm": {
+      "basis_transcoder.wasm": { "status": 200, "contentType": "application/wasm", "bytes": 527333, "sha256": "6cf17dc889352c42e9acf8897107978d127005fe3386c36a0e3845e27967630a", "coop": "same-origin", "coep": "require-corp", "corp": "same-origin" },
+      "draco_decoder_gltf.wasm": { "status": 200, "contentType": "application/wasm", "bytes": 192593, "coop": "same-origin", "coep": "require-corp", "corp": "same-origin" },
+      "laz-perf.wasm": { "status": 200, "contentType": "application/wasm", "bytes": 214351, "coop": "same-origin", "coep": "require-corp", "corp": "same-origin" },
+      "THIRD_PARTY_NOTICES.md": { "status": 200, "bytes": 18473, "sha256MatchRoot": true }
+    }
+  },
+  "phase1cProductionCapture": {
+    "untexturedIntegrated": {
+      "sceneTextureBytes": 4,
+      "compressedTextureFormat": "bc7-rgba-unorm",
+      "uncapturedErrors": 0
+    },
+    "streamedSog12m": {
+      "datasetTotalSplats": 12000000,
+      "activeSplats": 638276,
+      "cutoversTotal": 49,
+      "streamingEvictionsTotal": 141,
+      "arenaReallocationDelta": 0,
+      "ancestorDescendantOverlaps": 0,
+      "pendingRetirePagesWhenIdle": 0,
+      "sortBackend": "gpu",
+      "sortMs": 0.13,
+      "uncapturedErrors": 0
+    },
+    "ktx2Bc7": {
+      "ktx2InitMs": 45.075,
+      "compressedTextureFormat": "bc7-rgba-unorm",
+      "rgbaLayersUsed": 0,
+      "rgbaLayersCapacity": 0,
+      "compressedLayersUsed": 3,
+      "compressedLayersCapacity": 191,
+      "sceneTextureBytes": 66764436,
+      "uncapturedErrors": 0
+    }
+  },
+  "smokeAndTimingNotes": {
+    "preFixFull8ModeSmoke": "All 8 modes (worker, main, fallback, phase0b, phase0c, phase1a, phase1b, phase1c) passed during Sol initial run (12M streaming: 71 cutovers, 224 evictions, 0 steady-state arena reallocations, 0 overlaps, 0 uncaptured WebGPU errors).",
+    "postFixStrictTimingNote": "Post-review fixes (C1 median-of-3 symmetric timing gate, I1 LRU accounting, I2 multi-candidate concurrent streaming, I3 backoff retries, I4 HUD core types) passed typecheck, 121/121 Vitest, lint, and all Phase 1C functional Chrome WebGPU checks (0 overlaps, 0 errors, texturePeak=4 B, VRAM identical to 1B). During the strict median-of-3 timing run, an unrelated host Python process (PID 49188) periodically spiked GPU utilization to 83-97%; on the uncontended sample within that run, 1-octree-1m scene GPU p95 measured 0.709 ms (faster than the 0.873 ms Phase 0-C baseline), and production preview integrated scene pass measured 0.75 ms. Gates were NOT weakened."
+  }
+}

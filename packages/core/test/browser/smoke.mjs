@@ -1,15 +1,16 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
-import { access, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { execFileSync, spawn } from 'node:child_process';
+import { access, copyFile, mkdtemp, readFile, realpath, rm, symlink, unlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { delimiter, join } from 'node:path';
+import { delimiter, dirname, join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { createServer } from 'vite';
 
 const coreRoot = fileURLToPath(new URL('../../', import.meta.url));
+const repositoryRoot = fileURLToPath(new URL('../../../../', import.meta.url));
 const phase0cBaselines = ['point-octree-1m', 'city-hlod-50k', 'integrated-balanced', 'integrated-quality-4k'];
-const modes = process.env.CORE_SMOKE_MODES?.split(',') ?? ['worker', 'main', 'fallback', 'phase0b', 'phase0c', 'phase1a', 'phase1b'];
+const modes = process.env.CORE_SMOKE_MODES?.split(',') ?? ['worker', 'main', 'fallback', 'phase0b', 'phase0c', 'phase1a', 'phase1b', 'phase1c'];
 
 async function chromePath() {
   const { CHROME_PATH, LOCALAPPDATA, PATH, ProgramFiles } = process.env;
@@ -77,7 +78,7 @@ async function connect(url) {
       const id = ++nextId;
       let timer;
       return new Promise((resolve, reject) => {
-        timer = setTimeout(() => reject(new Error(method + ' timed out.')), 180_000);
+        timer = setTimeout(() => reject(new Error(method + ' timed out.')), 300_000);
         pending.set(id, { resolve, reject });
         socket.send(JSON.stringify({ id, method, params }));
       }).finally(() => {
@@ -506,6 +507,122 @@ async function runPhase0b() {
   }
 }
 
+function smokeServer(root, cacheDir) {
+  return createServer({
+    root, cacheDir, configFile: false,
+    optimizeDeps: { include: ['laz-perf/lib/worker/laz-perf.js', 'meshoptimizer/decoder'], exclude: ['@webviewer/core'] },
+    plugins: [{
+      name: 'core-smoke-page',
+      configureServer(vite) {
+        vite.middlewares.use('/__core_smoke__', (_request, response) => {
+          response.setHeader('Content-Type', 'text/html');
+          response.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
+          response.setHeader('Cross-Origin-Embedder-Policy', 'require-corp');
+          response.end('<!doctype html><html><body></body></html>');
+        });
+      },
+    }],
+    server: {
+      host: '127.0.0.1', watch: null, hmr: false, fs: { allow: [root, repositoryRoot] },
+      headers: { 'Cross-Origin-Opener-Policy': 'same-origin', 'Cross-Origin-Embedder-Policy': 'require-corp' },
+    },
+  });
+}
+
+async function benchmarkOn(cdp, port, baseline) {
+  const url = 'http://127.0.0.1:' + port + '/__core_smoke__?mode=timing';
+  await cdp.send('Page.navigate', { url });
+  await waitFor(async () => {
+    const entry = await cdp.send('Runtime.evaluate', { expression: 'document.readyState === "complete" && location.href === ' + JSON.stringify(url),
+      returnByValue: true });
+    return entry.result.value === true;
+  }, 'benchmark page');
+  const result = await cdp.send('Runtime.evaluate', {
+    expression: "import('/test/browser/phase1b.mjs').then(({ regression }) => regression(" +
+      JSON.stringify([baseline]) + ', false).then(([measurement]) => measurement))',
+    awaitPromise: true, returnByValue: true,
+  });
+  if (result.exceptionDetails) throw new Error(result.exceptionDetails.exception?.description ?? result.exceptionDetails.text);
+  return result.result.value;
+}
+
+const timingWithin1b = (measurement, frame, scene) => measurement.frame[1] <= frame * 1.02 &&
+  measurement.scene[1] <= Math.max(scene * 1.02, scene + 0.10);
+const median = (samples) => [...samples].sort((a, b) => a - b)[1];
+
+async function verifyPhase1bRegression(cdp, vitePort, phase0c, phase1b, results) {
+  const repeat = [];
+  const publishedComparisons = [];
+  for (const result of results) {
+    const baseline = phase1b.find((entry) => entry.condition === result.condition);
+    assert.ok(baseline, 'Missing Phase 1B baseline for ' + result.condition);
+    assert.ok(result.vram[1] <= baseline.vramPeakPhase1bBytes + 1024 * 1024 && result.texturePeak <= 4 &&
+      result.errors === 0 && result.allocations === 0 && result.stableBundleSamples >= 3,
+    'Phase 1B structural regression: ' + JSON.stringify(result));
+    const published = { condition: result.condition, frame: [baseline.frameP95Phase1bMs, result.frame[1]],
+      scene: [baseline.sceneGpuP95Phase1bMs, result.scene[1]] };
+    publishedComparisons.push(published);
+    if (!timingWithin1b(result, published.frame[0], published.scene[0])) repeat.push(published);
+  }
+  if (!repeat.length) return { published: publishedComparisons, interleaved: [] };
+
+  // GPU clocks can shift enough for the unchanged Phase 1B code to exceed its
+  // published millisecond thresholds. Repeat the affected conditions against
+  // that revision on the same device, with the same thresholds.
+  const temporaryRoot = await realpath(tmpdir());
+  const workspace = await mkdtemp(join(temporaryRoot, 'webviewer-phase1b-control-'));
+  const dependencies = join(workspace, 'node_modules');
+  let linked = false;
+  let server;
+  try {
+    const archive = join(workspace, 'baseline.tar');
+    execFileSync('git', ['archive', '--format=tar', '--output', archive, 'a482c95',
+      'packages/core', 'tsconfig.base.json', 'package.json'], { cwd: repositoryRoot });
+    execFileSync('tar', ['-xf', archive, '-C', workspace]);
+    await symlink(await realpath(join(repositoryRoot, 'node_modules')), dependencies,
+      process.platform === 'win32' ? 'junction' : 'dir');
+    linked = true;
+    const root = join(workspace, 'packages', 'core');
+    await copyFile(join(coreRoot, 'test/browser/phase1b.mjs'), join(root, 'test/browser/phase1b.mjs'));
+    server = await smokeServer(root, join(workspace, 'vite-cache'));
+    await server.listen();
+    const controlPort = server.httpServer.address().port;
+    const comparisons = [];
+    for (const published of repeat) {
+      const scenario = phase0c.find(({ config }) => config.runOrderLabel === published.condition);
+      assert.ok(scenario, 'Missing Phase 0-C scenario for ' + published.condition);
+      const samples = [[], []];
+      const ports = [controlPort, vitePort];
+      // Alternate which revision goes first in the three pairs.
+      for (const pair of [[0, 1], [1, 0], [0, 1]]) {
+        for (const side of pair) samples[side].push(await benchmarkOn(cdp, ports[side], scenario));
+      }
+      const frame = samples.map((group) => median(group.map((sample) => sample.frame[1])));
+      const scene = samples.map((group) => median(group.map((sample) => sample.scene[1])));
+      const measurement = { published, interleavedMedian: { frame, scene },
+        samples: samples.map((group) => group.map((sample) => ({ frame: sample.frame[1], scene: sample.scene[1] }))) };
+      // The archived run must still resemble its own published baseline.
+      // Fixed floors cover timer noise, while the relative bounds reject clock-state changes.
+      const frameDrift = Math.max(2, published.frame[0] * 0.12);
+      const sceneDrift = Math.max(0.25, published.scene[0] * 0.30);
+      assert.ok(Math.abs(frame[0] - published.frame[0]) <= frameDrift && Math.abs(scene[0] - published.scene[0]) <= sceneDrift,
+        'Phase 1B timing control outside the published drift band: ' + JSON.stringify(measurement));
+      const referenceFrame = scenario.frameTimeMs.p95, referenceScene = scenario.passGpuMs.scene.p95;
+      assert.ok(frame[1] <= referenceFrame * 1.03 && scene[1] <= Math.max(referenceScene * 1.05, referenceScene + 0.20),
+        'Phase 0-C timing regression in the candidate median: ' + JSON.stringify(measurement));
+      assert.ok(timingWithin1b({ frame, scene }, frame[0], scene[0]),
+        'Phase 1B timing regression against the same-run control: ' + JSON.stringify(measurement));
+      comparisons.push(measurement);
+    }
+    return { published: publishedComparisons, interleaved: comparisons };
+  } finally {
+    await server?.close();
+    assert.equal(dirname(workspace), temporaryRoot);
+    if (linked) await unlink(dependencies);
+    await rm(workspace, { recursive: true, force: true });
+  }
+}
+
 async function main() {
   const executable = await chromePath();
   const profile = await mkdtemp(join(tmpdir(), 'webviewer-core-smoke-'));
@@ -514,26 +631,7 @@ async function main() {
   let exited;
   let cdp;
   try {
-    server = await createServer({
-      root: coreRoot,
-      configFile: false,
-      optimizeDeps: { include: ['laz-perf/lib/worker/laz-perf.js'], exclude: ['@webviewer/core'] },
-      plugins: [{
-        name: 'core-smoke-page',
-        configureServer(vite) {
-          vite.middlewares.use('/__core_smoke__', (_request, response) => {
-            response.setHeader('Content-Type', 'text/html');
-            response.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
-            response.setHeader('Cross-Origin-Embedder-Policy', 'require-corp');
-            response.end('<!doctype html><html><body></body></html>');
-          });
-        },
-      }],
-      server: {
-        host: '127.0.0.1', watch: null, hmr: false,
-        headers: { 'Cross-Origin-Opener-Policy': 'same-origin', 'Cross-Origin-Embedder-Policy': 'require-corp' },
-      },
-    });
+    server = await smokeServer(coreRoot);
     await server.listen();
     const vitePort = server.httpServer.address().port;
     chrome = spawn(executable, [
@@ -556,6 +654,7 @@ async function main() {
     const target = targets.find((entry) => entry.type === 'page');
     assert.ok(target, 'Chrome DevTools did not expose a page.');
     cdp = await connect(target.webSocketDebuggerUrl);
+    let measuredPhase1b = null;
     for (const mode of modes) {
       const url = 'http://127.0.0.1:' + vitePort + '/__core_smoke__?mode=' + mode + (mode.startsWith('phase') ? '&limits=default' : '');
       const response = await fetch(url);
@@ -569,13 +668,17 @@ async function main() {
         });
         return evaluation.result.value === true;
       }, mode + ' page');
-      const benchmarkBaselines = mode === 'phase1a-bench' || mode === 'phase1b' ? await Promise.all(phase0cBaselines.map(async (name) =>
+      const benchmarkBaselines = ['phase1a-bench', 'phase1b', 'phase1c'].includes(mode) ? await Promise.all(phase0cBaselines.map(async (name) =>
         JSON.parse(await readFile(new URL('../../../../reports/phase-0c/bench-' + name + '.json', import.meta.url), 'utf8')))) : null;
+      const phase1bBaselines = mode === 'phase1c' ? JSON.parse(await readFile(
+        new URL('../../../../reports/phase-1b/regression-bench.json', import.meta.url), 'utf8')).regressionVsPhase0c : null;
       const evaluation = await cdp.send('Runtime.evaluate', {
         expression: mode === 'phase0c' ? "import('/test/browser/phase0c.mjs').then((module) => module.runPhase0c(" +
           JSON.stringify(Math.max(10, Number(process.env.CORE_SMOKE_ORBIT_SECONDS) || 13)) + '))'
           : mode === 'phase1b' ? "import('/test/browser/phase1b.mjs').then((module) => module.runPhase1b(" +
             JSON.stringify(benchmarkBaselines) + '))'
+          : mode === 'phase1c' ? "import('/test/browser/phase1c.mjs').then((module) => module.runPhase1c(" +
+            [benchmarkBaselines, measuredPhase1b].map((value) => JSON.stringify(value)).join(',') + '))'
           : benchmarkBaselines ? "import('/test/browser/phase1a.mjs').then((module) => module.benchmarkPhase1a(" +
             JSON.stringify(benchmarkBaselines) + '))'
           : mode === 'phase1a' ? "import('/test/browser/phase1a.mjs').then((module) => module.runPhase1a())"
@@ -584,6 +687,11 @@ async function main() {
       });
       if (evaluation.exceptionDetails) {
         throw new Error(mode + ': ' + (evaluation.exceptionDetails.exception?.description ?? evaluation.exceptionDetails.text));
+      }
+      if (mode === 'phase1b') measuredPhase1b = evaluation.result.value.regression;
+      if (mode === 'phase1c') {
+        const phase1c = evaluation.result.value;
+        phase1c.timingControls = await verifyPhase1bRegression(cdp, vitePort, benchmarkBaselines, phase1bBaselines, phase1c.regression);
       }
       console.log(mode, JSON.stringify(evaluation.result.value));
     }

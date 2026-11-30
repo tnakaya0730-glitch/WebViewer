@@ -2,7 +2,7 @@ import { createViewerState, mergeSnapshotPatch, reduceViewerCommand, type LayerL
 import { CameraAnimator, orbitFromPosition } from '../camera/cameraAnimator';
 import { OverlayFrame } from '../annotations/overlayMath';
 import { PickQueue } from '../picking/picker';
-import { LayerManager, type LayerData } from '../scene/layerManager';
+import { isStreamedSplat, isStreamedSplatLayer, LayerManager, type LayerData } from '../scene/layerManager';
 import { createOcclusionBoxes, createSyntheticCityHlod } from '../mesh/syntheticCityHlod';
 import { createSyntheticPointOctree } from '../pointcloud/syntheticPointOctree';
 import type { Bounds } from '../scene/layerTransform';
@@ -26,7 +26,7 @@ import type { SceneAssets } from '../scene/streamingScene';
 import type { MeshNode } from '../mesh/tilesetLoader';
 import { FeatureIds } from '../mesh/featureState';
 import { resolveCopcColorShift, type CopcSource, type LazChunkDecoder } from '../pointcloud/copcLoader';
-import type { Vec3 } from '../scene/streamingGeometry';
+import { createStreamedSplatSource } from '../splat/streamedSog';
 import { DecodePool } from '../workers/decode';
 
 const rateWindowMs = 250;
@@ -37,6 +37,7 @@ const splatLimit = 500 * 1024 * 1024;
 function assetMetadata(dataset: LayerData | undefined, format?: AssetFormat): Partial<AssetLoadEvent> {
   if (!dataset || !format) return { format };
   if ('root' in dataset) return { format, formatVersion: 'copc-1.0', compression: ['laz'] };
+  if (isStreamedSplat(dataset)) return { format, formatVersion: dataset.formatVersion, splatCount: dataset.count, compression: ['webp'] };
   if ('pageChunks' in dataset) return { format, formatVersion: dataset.formatVersion, splatCount: dataset.count,
     compression: format === 'spz' ? ['gzip'] : format === 'sog' || format === 'streamed-sog' ? ['webp'] : undefined };
   if (dataset.content?.kind === 'decoded') {
@@ -61,8 +62,6 @@ export class RenderEngine implements RenderHost {
   private readonly animator: CameraAnimator;
   private readonly picks: PickQueue;
   private readonly additionalLoads = new Map<string, AbortController>();
-  private readonly streamedSogs = new Map<string, { handle: number; level: number; name: string; update?: AbortController }>();
-  private sogIdle: ReturnType<typeof setTimeout> | undefined;
   private splatLoad: AbortController | undefined;
   private readonly syntheticSplats = new Map<string, { count: number; degree: number }>();
   private readonly scheduler = new RenderScheduler();
@@ -188,13 +187,6 @@ export class RenderEngine implements RenderHost {
         controller.abort();
         this.additionalLoads.delete(id);
         this.syntheticSplats.delete(id);
-      }
-    }
-    for (const [id, entry] of this.streamedSogs) {
-      if (!this.viewer.snapshot.layers.some((entry) => entry.id === id)) {
-        entry.update?.abort();
-        this.decoder.releaseManifest(entry.handle);
-        this.streamedSogs.delete(id);
       }
     }
     if (priorSort !== this.layers.sortRevision) this.sortRevision++;
@@ -383,39 +375,6 @@ export class RenderEngine implements RenderHost {
     this.lastCameraPose = next;
     this.cameraCommitAt = performance.now() + 180;
     this.events.cameraChange(next);
-    this.queueSogSelection();
-  }
-
-  private queueSogSelection(): void {
-    if (!this.streamedSogs.size) return;
-    clearTimeout(this.sogIdle);
-    this.sogIdle = setTimeout(() => {
-      this.sogIdle = undefined;
-      if (this.animator.active || this.benchmark) return;
-      for (const [id, entry] of this.streamedSogs) {
-        if (this.viewer.snapshot.layers.find((layer) => layer.id === id)?.visible === false) continue;
-        const controller = new AbortController();
-        entry.update = controller;
-        void this.decoder.decode({ type: 'streamed-splat', handle: entry.handle, current: entry.level,
-          ...this.sogView() }, controller.signal).then(({ level, dataset }) => {
-          if (!dataset || controller.signal.aborted || this.disposed || this.streamedSogs.get(id) !== entry) return;
-          entry.level = level;
-          this.setLayerData(id, dataset);
-          this.scheduler.invalidate('data', performance.now());
-          this.schedule();
-        }).catch((error: unknown) => {
-          if (controller.signal.aborted || this.disposed) return;
-          this.events.assetLoad({ ok: false, name: entry.name, layerId: id, legacy: false, format: 'streamed-sog',
-            code: error instanceof SceneAssetError ? error.code : 'bad_header', message: errorMessage(error) });
-        }).finally(() => { if (entry.update === controller) entry.update = undefined; });
-      }
-    }, 500);
-    for (const entry of this.streamedSogs.values()) entry.update?.abort();
-  }
-
-  private sogView(): { camera: Vec3; focalPixels: number } {
-    const p = this.camera.position;
-    return { camera: [p[0]!, p[1]!, p[2]!], focalPixels: this.height / (2 * Math.tan(this.camera.fovYRad / 2)) };
   }
 
   private settleCamera(state: SchedulerState, now: number): void {
@@ -435,7 +394,7 @@ export class RenderEngine implements RenderHost {
   private setLayerData(id: string, dataset: LayerData, warning?: string, verticalDatum?: LayerLoadPatch['verticalDatum']) {
     this.layers.setDataset(id, dataset);
     const bounds = 'root' in dataset ? dataset.root.bounds : dataset.bounds;
-    const kind = 'root' in dataset ? 'points' : 'pageChunks' in dataset ? 'splats' : 'mesh';
+    const kind = 'root' in dataset ? 'points' : 'pageChunks' in dataset || isStreamedSplat(dataset) ? 'splats' : 'mesh';
     this.applyPatch({ layer: { id, status: 'ready', bounds, kind, verticalDatum, ...(warning ? { error: warning } : {}) } });
   }
 
@@ -446,8 +405,20 @@ export class RenderEngine implements RenderHost {
   private createBenchmarkLayers(settings: ViewerSettings): LayerManager {
     let state = createViewerState(settings);
     const manager = new LayerManager();
+    const streamed = new Map(this.layers.splatLayers.filter(isStreamedSplatLayer).map((layer) => [layer.id, layer.dataset]));
+    if (streamed.size && settings.scene === this.settings.scene) {
+      const layers = this.viewer.snapshot.layers.filter(({ id }) => streamed.has(id));
+      const layerVersions = { ...state.layerVersions };
+      for (const { id } of layers) layerVersions[id] = ++state.nextLayerVersion;
+      state = { ...state, layerVersions, snapshot: { ...state.snapshot, layers: [...state.snapshot.layers, ...layers] } };
+    }
     manager.sync(state);
     for (const layer of state.snapshot.layers) {
+      const streamedSplat = streamed.get(layer.id);
+      if (streamedSplat) {
+        manager.setDataset(layer.id, streamedSplat);
+        continue;
+      }
       const currentPreset = this.viewer.presets[layer.kind];
       const current = currentPreset && settings.scene === this.settings.scene ? this.layers.getDataset(currentPreset) : undefined;
       const legacy = this.layers.getDataset(this.viewer.legacy[layer.kind] ?? '');
@@ -468,12 +439,21 @@ export class RenderEngine implements RenderHost {
   }
 
   private syncPresets() {
+    const streaming = this.layers.splatLayers.some(isStreamedSplatLayer);
     for (const layer of this.viewer.snapshot.layers) {
       if (layer.id !== this.viewer.presets[layer.kind] && !this.syntheticSplats.has(layer.id)) continue;
       if (layer.kind === 'splats') {
         const count = this.settings.splatCount, degree = this.settings.splatShDegree;
         const existing = this.syntheticSplats.get(layer.id);
-        if (!this.layers.getDataset(layer.id) || existing?.count !== count || existing?.degree !== degree) {
+        const dataset = this.layers.getDataset(layer.id);
+        if (streaming && dataset && 'pageChunks' in dataset && existing?.count === count) {
+          // The deterministic preset has the same A/B data at both degrees.
+          // Keep its handle and upload only C when the streaming pipeline upgrades.
+          if (degree === 3 && !dataset.c) {
+            dataset.c = createSyntheticSplats(count, degree).c;
+            this.syntheticSplats.set(layer.id, { count, degree });
+          }
+        } else if (!dataset || existing?.count !== count || existing?.degree !== degree) {
           this.syntheticSplats.set(layer.id, { count, degree });
           this.setLayerData(layer.id, createSyntheticSplats(count, degree));
         }
@@ -506,18 +486,11 @@ export class RenderEngine implements RenderHost {
         format = source.formatHint ?? formatFromName(path);
         if (/\.json$/i.test(path) || format === 'streamed-sog' || format === '3dtiles' || (!format && url && kind === 'mesh')) {
           const manifest = await this.decoder.decode({
-            type: 'manifest', source: file ? { blob: file } : { url: url!.href }, name, ...this.sogView(),
+            type: 'manifest', source: file ? { blob: file } : { url: url!.href }, name,
           }, signal);
           format = manifest.format;
-          dataset = manifest.dataset;
-          if (manifest.format === 'streamed-sog') {
-            const { handle, level } = manifest;
-            if (this.disposed || signal.aborted) {
-              this.decoder.releaseManifest(handle);
-              return;
-            }
-            this.streamedSogs.set(id, { handle, level, name });
-          }
+          dataset = manifest.format === 'streamed-sog'
+            ? await createStreamedSplatSource(manifest.raw, manifest.base, name, signal) : manifest.dataset;
         } else if (format === 'copc') {
           dataset = await this.readCopc(file ? { kind: 'blob', blob: file } : { kind: 'url', url: url!.href }, signal);
         } else if (format === 'glb') {
@@ -696,12 +669,6 @@ export class RenderEngine implements RenderHost {
     for (const controller of this.additionalLoads.values()) controller.abort();
     this.additionalLoads.clear();
     this.splatLoad?.abort();
-    clearTimeout(this.sogIdle);
-    for (const entry of this.streamedSogs.values()) {
-      entry.update?.abort();
-      this.decoder.releaseManifest(entry.handle);
-    }
-    this.streamedSogs.clear();
     this.cancelScheduledFrame();
     if (this.idleReport !== null) clearTimeout(this.idleReport);
     const current = this.renderer;
@@ -715,6 +682,7 @@ export class RenderEngine implements RenderHost {
 
   private async openRenderer(probe: GpuCanvasSurface | null): Promise<CapabilityReport> {
     const { report, device, format } = await requestDevice(this.options);
+    this.decoder.ktx2Target = report.compressedTextureFormat ?? null;
     report.decoders = { ...this.decoder.capabilities };
     if (!device || !format) {
       this.lastError = report.reason ?? 'No WebGPU device was available.';

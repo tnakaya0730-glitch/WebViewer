@@ -5,6 +5,8 @@ import { pickBindGroupLayout } from '../picking/pickLayout';
 import type { MeshTextures } from './meshTextures';
 import wgsl from './mesh.wgsl?raw';
 
+type MaterialPipelines = readonly [GPURenderPipeline, GPURenderPipeline];
+
 export class MeshPipeline {
   private readonly residents = new Set<MeshBatch>();
   private readonly instanceCounts: Uint8Array;
@@ -16,10 +18,14 @@ export class MeshPipeline {
   private readonly dither = new Set<MeshBatch>();
   private bindGroup: GPUBindGroup | null = null;
   private reuseCount = 0;
+  private textured: MaterialPipelines | undefined;
+  private loadingTextures: Promise<void> | undefined;
+  private hasTextures = false;
 
   private constructor(
     private readonly device: GPUDevice,
-    private readonly pipelines: readonly [GPURenderPipeline, GPURenderPipeline],
+    private readonly pipelines: MaterialPipelines,
+    private readonly buildTextured: () => Promise<MaterialPipelines>,
     private readonly pick: GPURenderPipeline,
     private readonly layout: GPUBindGroupLayout,
     private readonly color: GPUTextureFormat,
@@ -28,13 +34,13 @@ export class MeshPipeline {
     private readonly meta: GPUBuffer,
     private readonly features: FeatureState,
     private readonly arena: MeshArena,
-    private readonly textures: MeshTextures,
+    private readonly textures: Pick<MeshTextures, 'table' | 'view' | 'sampler'>,
   ) {
     this.instanceCounts = new Uint8Array(arena.commands.size / INDIRECT_BYTES);
   }
 
   static async create(device: GPUDevice, color: GPUTextureFormat, frame: GPUBuffer, chunks: GPUBuffer, meta: GPUBuffer,
-    features: FeatureState, arena: MeshArena, textures: MeshTextures): Promise<MeshPipeline> {
+    features: FeatureState, arena: MeshArena, textures: Pick<MeshTextures, 'table' | 'view' | 'sampler'>): Promise<MeshPipeline> {
     const module = device.createShaderModule({ label: 'Batched mesh', code: wgsl });
     const { messages } = await module.getCompilationInfo();
     const errors = messages.filter(({ type }) => type === 'error');
@@ -47,10 +53,11 @@ export class MeshPipeline {
       { binding: 4, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
       { binding: 5, visibility: GPUShaderStage.FRAGMENT, texture: { viewDimension: '2d-array' } },
       { binding: 6, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
+      { binding: 7, visibility: GPUShaderStage.FRAGMENT, texture: { viewDimension: '2d-array' } },
     ] });
     const drawLayout = device.createPipelineLayout({ bindGroupLayouts: [layout] });
     const pickLayout = device.createPipelineLayout({ bindGroupLayouts: [layout, pickBindGroupLayout(device)] });
-    const build = (picking: boolean, dither: boolean) => device.createRenderPipelineAsync({
+    const build = (picking: boolean, dither: boolean, textured = false) => device.createRenderPipelineAsync({
       label: picking ? 'Mesh pick' : dither ? 'Dithered mesh' : 'Opaque mesh', layout: picking ? pickLayout : drawLayout,
       vertex: { module, entryPoint: picking ? 'vsMeshPick' : 'vsMesh', buffers: [{ arrayStride: MESH_VERTEX_BYTES, attributes: [
         { format: 'float32x3', offset: 0, shaderLocation: 0 },
@@ -60,11 +67,12 @@ export class MeshPipeline {
         { format: 'unorm16x2', offset: 28, shaderLocation: 4 },
       ] }] },
       fragment: picking ? { module, entryPoint: 'fsMeshPick', targets: [{ format: 'rg32uint' }] }
-        : { module, entryPoint: 'fsMesh', constants: { DITHER: +dither }, targets: [{ format: color }] },
+        : { module, entryPoint: 'fsMesh', constants: { DITHER: +dither, TEXTURED: +textured }, targets: [{ format: color }] },
       depthStencil: { format: depth.format, depthWriteEnabled: true, depthCompare: depth.compare },
     });
     const [opaque, dither, pick] = await Promise.all([build(false, false), build(false, true), build(true, true)]);
-    return new MeshPipeline(device, [opaque, dither], pick, layout, color, frame, chunks, meta, features, arena, textures);
+    const buildTextured = () => Promise.all([build(false, false, true), build(false, true, true)] as const);
+    return new MeshPipeline(device, [opaque, dither], buildTextured, pick, layout, color, frame, chunks, meta, features, arena, textures);
   }
 
   get bundleRecordCount(): number { return this.recordCount; }
@@ -74,8 +82,16 @@ export class MeshPipeline {
   invalidate(): void { this.bundle = null; this.bindGroup = null; }
 
   textureBindingChanged(): void {
+    this.hasTextures = true;
     this.atlasBindingDirty = true;
     this.invalidate();
+  }
+
+  async prepareTextures(): Promise<void> {
+    if (this.textured) return;
+    await (this.loadingTextures ??= this.buildTextured().then((pipelines) => {
+      this.textured = pipelines;
+    }).finally(() => { this.loadingTextures = undefined; }));
   }
 
   add(batches: readonly MeshBatch[]): void {
@@ -105,8 +121,9 @@ export class MeshPipeline {
       layout: this.layout,
       entries: [
         ...[this.frame, this.chunks, this.features.buffer, this.meta, this.textures.table].map((buffer, binding) => ({ binding, resource: { buffer } })),
-        { binding: 5, resource: this.textures.textureView },
+        { binding: 5, resource: this.textures.view('rgba') },
         { binding: 6, resource: this.textures.sampler },
+        { binding: 7, resource: this.textures.view('compressed') },
       ],
     });
     encoder.setBindGroup(0, this.bindGroup);
@@ -136,7 +153,8 @@ export class MeshPipeline {
         colorFormats: [this.color], depthStencilFormat: depth.format, sampleCount: depth.sampleCount,
       });
       this.bindGeometry(encoder);
-      for (const [index, pipeline] of this.pipelines.entries()) {
+      const pipelines = this.hasTextures ? this.textured! : this.pipelines;
+      for (const [index, pipeline] of pipelines.entries()) {
         encoder.setPipeline(pipeline);
         for (const batch of this.residents) if (this.dither.has(batch) === (index === 1)) {
           encoder.drawIndexedIndirect(this.arena.commands, batch.command * INDIRECT_BYTES);

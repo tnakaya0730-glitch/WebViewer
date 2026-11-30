@@ -5,7 +5,8 @@ import type { Bounds, Vec3 } from '../scene/streamingGeometry';
 import { rgba8 } from '../pointcloud/pointPacking';
 import { decodeDraco, type DracoModule } from '../workers/dracoDecoder';
 import { initializeDecoder } from '../workers/wasm';
-import type { DecoderCapabilityEntry } from '../api/types';
+import { createKtx2Decoder, MAX_KTX2_BYTES, type Ktx2Decoder } from '../workers/ktx2Decoder';
+import type { CompressedTextureFormat, DecoderCapabilityEntry } from '../api/types';
 import { emptyBounds, includePoint, multiply, transformPoint, translation, yUpToZUp,
   type DecodedMesh, type MeshImage, type MeshMaterial, type MeshPrimitive } from './meshGeometry';
 
@@ -93,7 +94,7 @@ interface Gltf {
   accessors?: Accessor[];
   materials?: Material[];
   images?: { mimeType?: string; uri?: string; bufferView?: number }[];
-  textures?: { source?: number; sampler?: number; extensions?: { EXT_texture_webp?: { source: number }; KHR_texture_basisu?: unknown } }[];
+  textures?: { source?: number; sampler?: number; extensions?: { EXT_texture_webp?: { source: number }; KHR_texture_basisu?: { source: number } } }[];
   samplers?: { wrapS?: number; wrapT?: number }[];
   meshes?: { primitives: Primitive[] }[];
   nodes?: Node[];
@@ -125,7 +126,7 @@ function gltfChunks(bytes: Uint8Array): { model: Gltf; binary: Uint8Array } {
   if (!model || model.asset?.version !== '2.0') return invalid('Missing glTF 2.0 JSON.');
   const required = model.extensionsRequired?.find((name) => !['KHR_mesh_quantization', 'EXT_mesh_features', 'EXT_structural_metadata',
     'KHR_materials_unlit', 'KHR_draco_mesh_compression', 'EXT_meshopt_compression', 'KHR_meshopt_compression',
-    'KHR_texture_transform', 'EXT_texture_webp'].includes(name));
+    'KHR_texture_transform', 'EXT_texture_webp', 'KHR_texture_basisu'].includes(name));
   if (required) return unsupported(required + ' is unsupported.');
   if (model.accessors?.some((a) => a.sparse)) return unsupported('Sparse glTF accessors are unsupported.');
   const embedded = model.buffers?.[0];
@@ -236,7 +237,9 @@ interface MeshInputs {
   views?: Views;
   draco?: Map<Primitive, DracoPrimitive>;
   images?: Map<number, MeshImage>;
+  textureImages?: Map<number, number>;
   compression?: string[];
+  warning?: string;
 }
 
 function attribute(model: Gltf, binary: Uint8Array, primitive: Primitive, inputs: MeshInputs, name: string) {
@@ -247,11 +250,6 @@ function attribute(model: Gltf, binary: Uint8Array, primitive: Primitive, inputs
 
 export const ALPHA_MASK = 1 << 4, ALPHA_BLEND = 1 << 5, UNLIT = 1 << 6;
 const wrap = (n?: number) => n === 33071 ? 1 : n === 33648 ? 2 : 0;
-
-function textureSource(model: Gltf, texture: number | undefined): number | undefined {
-  const info = model.textures?.[texture ?? -1];
-  return info?.extensions?.KHR_texture_basisu ? undefined : info?.extensions?.EXT_texture_webp?.source ?? info?.source;
-}
 
 function makePrimitive(model: Gltf, binary: Uint8Array, primitive: Primitive, inputs: MeshInputs,
   matrix: Float64Array, origin: Vec3, bounds: Bounds, defaultFeature: number): MeshPrimitive {
@@ -269,7 +267,7 @@ function makePrimitive(model: Gltf, binary: Uint8Array, primitive: Primitive, in
   const material = model.materials?.[primitive.material ?? -1];
   const texture = material?.pbrMetallicRoughness?.baseColorTexture;
   const transform = texture?.extensions?.KHR_texture_transform;
-  const image = inputs.images?.get(textureSource(model, texture?.index) ?? -1);
+  const image = inputs.images?.get(inputs.textureImages?.get(texture?.index ?? -1) ?? -1);
   const uv = image ? read('TEXCOORD_' + (transform?.texCoord ?? texture?.texCoord ?? 0)) : null;
   if ((n && (n.count !== p.count || n.components !== 3)) ||
       (c && (c.count !== p.count || ![3, 4].includes(c.components))) ||
@@ -374,9 +372,8 @@ function assemble(model: Gltf, binary: Uint8Array, world: Float64Array<ArrayBuff
   for (const root of roots) visit(root, world);
   if (!primitives.length || !origin) return unsupported('The GLB contains no triangle geometry.');
   const textures = new Set(primitives.flatMap((part) => part.material?.image ? [part.material.image] : []));
-  const basis = model.extensionsUsed?.includes('KHR_texture_basisu');
   return { primitives, origin, bounds, parts: features.size, compression: inputs.compression, textureCount: textures.size,
-    warning: basis ? 'Skipped unsupported KTX2/Basis textures.' : undefined };
+    warning: inputs.warning };
 }
 
 export function loadGlb(bytes: Uint8Array, tile?: TileTransform): DecodedMesh {
@@ -394,7 +391,11 @@ export interface GlbDecodeOptions {
   signal?: AbortSignal;
   draco?: () => Promise<DracoModule>;
   meshopt?: () => Promise<void>;
+  ktx2?: Ktx2Decoder;
+  ktx2Target?: CompressedTextureFormat | null;
 }
+
+const decodeKtx2 = createKtx2Decoder();
 
 export function prepareMeshopt(report?: (status: DecoderCapabilityEntry) => void): () => Promise<void> {
   let ready: Promise<void> | undefined;
@@ -410,6 +411,7 @@ export async function decodeGlb(bytes: Uint8Array, options: GlbDecodeOptions = {
   const views = new Map<number, Uint8Array>();
   const draco = new Map<Primitive, DracoPrimitive>();
   const images = new Map<number, MeshImage>();
+  const textureImages = new Map<number, number>();
   const compression: string[] = [];
   const asset = async (uri: string, limit: number) => {
     if (!options.url && !uri.startsWith('data:')) return unsupported('A base URL is required for external glTF assets.');
@@ -470,18 +472,54 @@ export async function decodeGlb(bytes: Uint8Array, options: GlbDecodeOptions = {
     draco.set(primitive, decodeDraco(module, data, specification));
     if (!compression.includes('draco')) compression.push('draco');
   }
-  for (const material of model.materials ?? []) {
-    const index = textureSource(model, material.pbrMetallicRoughness?.baseColorTexture?.index);
-    if (index === undefined || images.has(index)) continue;
+  const readImage = async (index: number, basis: boolean): Promise<MeshImage> => {
+    const cached = images.get(index);
+    if (cached) return cached;
     const image = model.images?.[index];
     if (!image) return invalid('Missing glTF base-color image.');
     const type = image.mimeType;
-    if (type === 'image/ktx2' || /\.ktx2(?:[?#]|$)/i.test(image.uri ?? '')) continue;
-    const data = image.uri ? await asset(image.uri, maxBytes) : views.get(image.bufferView ?? -1);
+    const data = image.uri ? await asset(image.uri, basis ? MAX_KTX2_BYTES : maxBytes) : views.get(image.bufferView ?? -1);
     if (!data) return invalid('Missing glTF base-color image data.');
-    imageDimensions(data, type);
-    images.set(index, { bytes: new Uint8Array(data), mimeType: type });
+    let result: MeshImage;
+    if (basis) {
+      result = await (options.ktx2 ?? decodeKtx2)(data, options.ktx2Target ?? null);
+      if (!compression.includes('ktx2')) compression.push('ktx2');
+    } else {
+      imageDimensions(data, type);
+      result = { kind: 'rgba', bytes: new Uint8Array(data), mimeType: type };
+    }
+    images.set(index, result);
+    return result;
+  };
+  let warning: string | undefined;
+  for (const material of model.materials ?? []) {
+    const index = material.pbrMetallicRoughness?.baseColorTexture?.index;
+    if (index === undefined || textureImages.has(index)) continue;
+    const texture = model.textures?.[index];
+    const basis = texture?.extensions?.KHR_texture_basisu;
+    if (basis) {
+      try {
+        await readImage(basis.source, true);
+        textureImages.set(index, basis.source);
+        continue;
+      } catch (error) {
+        signal?.throwIfAborted();
+        if (model.extensionsRequired?.includes('KHR_texture_basisu')) {
+          throw new SceneAssetError('decoder_unavailable', 'Required KTX2/Basis texture could not be decoded: ' + String(error));
+        }
+        warning = 'Could not decode an optional KTX2/Basis texture.';
+      }
+    }
+    const fallback = texture?.extensions?.EXT_texture_webp?.source ?? texture?.source;
+    if (fallback === undefined) continue;
+    const fallbackImage = model.images?.[fallback];
+    if (fallbackImage?.mimeType === 'image/ktx2' || /\.ktx2(?:[?#]|$)/i.test(fallbackImage?.uri ?? '')) {
+      warning ??= 'Skipped a KTX2 texture without KHR_texture_basisu.';
+      continue;
+    }
+    await readImage(fallback, false);
+    textureImages.set(index, fallback);
   }
   signal?.throwIfAborted();
-  return assemble(model, binary, world, options.tile?.origin, { views, draco, images, compression });
+  return assemble(model, binary, world, options.tile?.origin, { views, draco, images, textureImages, compression, warning });
 }

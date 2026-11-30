@@ -1,6 +1,6 @@
 # Third-Party Notices
 
-This project redistributes or bundles the following third-party open-source components under permissive licenses (MIT / Apache-2.0):
+This project redistributes or bundles the following third-party open-source components under permissive licenses (MIT / Apache-2.0 / BSD-3-Clause):
 
 ## 1. meshoptimizer (1.3.0)
 - Source: https://github.com/zeux/meshoptimizer
@@ -41,9 +41,53 @@ SOFTWARE.
 - License: Apache License 2.0 (Apache-2.0)
 - Usage: KHR_draco_mesh_compression decoding inside WebAssembly (decode.worker).
 
+## 4. Binomial Basis Universal KTX2 Transcoder (from three@0.175.0)
+- Source: https://github.com/BinomialLLC/basis_universal (packaged in three@0.175.0 examples/jsm/libs/basis/)
+- License: Apache License 2.0 (Apache-2.0)
+- Modifications: basis_transcoder.mjs guards ENVIRONMENT_IS_NODE with typeof require=="function" and appends ESM export default BASIS.
+- Usage: KHR_texture_basisu / KTX2 GPU compressed texture transcoding inside WebAssembly (decode.worker).
+
+## 5. Zstandard (bundled inside basis_transcoder.wasm)
+- Source: https://github.com/facebook/zstd
+- License: BSD 3-Clause License (BSD-3-Clause)
+- Usage: Zstandard supercompression decoding for KTX2 UASTC payloads inside basis_transcoder.wasm.
+
+```text
+BSD License
+
+For Zstandard software
+
+Copyright (c) Meta Platforms, Inc. and affiliates. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without modification,
+are permitted provided that the following conditions are met:
+
+ * Redistributions of source code must retain the above copyright notice, this
+   list of conditions and the following disclaimer.
+
+ * Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+ * Neither the name Facebook, nor Meta, nor the names of its contributors may
+   be used to endorse or promote products derived from this software without
+   specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR
+ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+(INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON
+ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```
+
 ---
 
-## Apache License 2.0 (applies to laz-perf 0.0.7 and Google Draco 1.5.7)
+## Apache License 2.0 (applies to laz-perf 0.0.7, Google Draco 1.5.7, and Binomial Basis Universal)
 
 ```text
 Apache License

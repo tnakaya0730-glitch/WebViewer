@@ -1,6 +1,7 @@
 import type { ChunkTransform64 } from '../contracts/coordinates';
 import { SceneAssetError } from '../scene/assetError';
 import type { Bounds, Vec3 } from '../scene/streamingGeometry';
+import type { CompressedTextureFormat } from '../api/types';
 
 export const identityMatrix = () => new Float64Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
 export const yUpToZUp = new Float64Array([1, 0, 0, 0, 0, 0, 1, 0, 0, -1, 0, 0, 0, 0, 0, 1]);
@@ -52,11 +53,20 @@ export interface MeshPrimitive {
   material?: MeshMaterial;
 }
 
-export interface MeshImage {
+export type MeshImage = {
+  kind: 'rgba';
   bytes: Uint8Array<ArrayBuffer>;
   mimeType?: string;
+  width?: number;
+  height?: number;
   bitmap?: ImageBitmap;
-}
+} | {
+  kind: 'compressed';
+  format: CompressedTextureFormat;
+  width: number;
+  height: number;
+  mipLevels: Uint8Array<ArrayBuffer>[];
+};
 export const MESH_TEXTURE_SIZE = 512;
 
 export function meshImages(mesh: DecodedMesh): Set<MeshImage> {
@@ -65,6 +75,7 @@ export function meshImages(mesh: DecodedMesh): Set<MeshImage> {
 
 export function closeMeshBitmaps(mesh: DecodedMesh): void {
   for (const image of meshImages(mesh)) {
+    if (image.kind !== 'rgba') continue;
     image.bitmap?.close();
     image.bitmap = undefined;
   }
@@ -74,7 +85,11 @@ export async function prepareMeshBitmaps(mesh: DecodedMesh, signal: AbortSignal)
   try {
     for (const image of meshImages(mesh)) {
       signal.throwIfAborted();
-      image.bitmap ??= await createImageBitmap(new Blob([image.bytes], { type: image.mimeType }), {
+      if (image.kind !== 'rgba' || image.bitmap) continue;
+      const source = image.width && image.height
+        ? new ImageData(new Uint8ClampedArray(image.bytes.buffer, image.bytes.byteOffset, image.bytes.length), image.width, image.height)
+        : new Blob([image.bytes], { type: image.mimeType });
+      image.bitmap = await createImageBitmap(source, {
         colorSpaceConversion: 'none', premultiplyAlpha: 'none',
         resizeWidth: MESH_TEXTURE_SIZE, resizeHeight: MESH_TEXTURE_SIZE, resizeQuality: 'high',
       });

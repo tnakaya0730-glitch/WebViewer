@@ -1,9 +1,10 @@
 import { useEffect, useRef } from 'react';
-import type { BudgetTelemetry, CapabilityReport, DecoderCapabilities, FrameTelemetry, ViewerController } from '@webviewer/core';
+import type { BudgetTelemetry, CapabilityReport, CompressedTextureFormat, DecoderCapabilities, FrameTelemetry, SplatTelemetry, ViewerController } from '@webviewer/core';
 
 interface TelemetryHudProps { viewer: ViewerController; capabilities: CapabilityReport; jsHeapBytes: number | null; }
 const mb = (bytes: number) => `${(bytes / 1_048_576).toFixed(1)} MB`;
 const ms = (value: number | null) => value === null ? 'N/A' : `${value.toFixed(2)} ms`;
+const count = (value: number | undefined) => value === undefined ? 'N/A' : value.toLocaleString();
 
 function saveJson(name: string, value: unknown) {
   const url = URL.createObjectURL(new Blob([JSON.stringify(value, null, 2)], { type: 'application/json' }));
@@ -28,6 +29,8 @@ export function TelemetryHud({ viewer, capabilities, jsHeapBytes }: TelemetryHud
       if (!telemetry || !root) return;
       const settings = viewer.getSettings();
       const budget: BudgetTelemetry | null = telemetry.budget;
+      const splat: SplatTelemetry | null = telemetry.splat;
+      const compressedTextureFormat: CompressedTextureFormat | null | undefined = capabilities.compressedTextureFormat;
       const decoderStatus = (name: keyof DecoderCapabilities) => {
         const entry = capabilities.decoders?.[name];
         if (!entry) return 'N/A';
@@ -45,8 +48,9 @@ export function TelemetryHud({ viewer, capabilities, jsHeapBytes }: TelemetryHud
         chunkTable: `${budget.chunkTableUsed.toLocaleString()} / ${budget.chunkTableCapacity.toLocaleString()}`,
         arenaReallocs: budget.arenaReallocationCount.toLocaleString(),
         textureLayers: budget.textureLayersUsed === undefined || budget.textureLayersCapacity === undefined ? 'N/A' : `${budget.textureLayersUsed} / ${budget.textureLayersCapacity}`,
+        compressedTextureLayers: budget.compressedTextureLayersUsed === undefined || budget.compressedTextureLayersCapacity === undefined ? 'N/A' : `${budget.compressedTextureLayersUsed} / ${budget.compressedTextureLayersCapacity}`,
         externalTilesets: budget.externalTilesetsExpanded === undefined ? 'N/A' : `${budget.externalTilesetsExpanded} expanded / depth ${budget.externalTilesetMaxDepth ?? 'N/A'} / ${budget.externalTilesetFailures ?? 0} failures`,
-      } : { budgetPhysical: '-', pointOccupancy: '-', meshOccupancy: '-', pointNodes: '-', meshTiles: '-', loadQueue: '-', lru: '-', bundle: '-', chunkTable: '-', arenaReallocs: '-', textureLayers: '-', externalTilesets: '-' };
+      } : { budgetPhysical: '-', pointOccupancy: '-', meshOccupancy: '-', pointNodes: '-', meshTiles: '-', loadQueue: '-', lru: '-', bundle: '-', chunkTable: '-', arenaReallocs: '-', textureLayers: '-', compressedTextureLayers: '-', externalTilesets: '-' };
       const data: Record<string, string> = {
         isolated: capabilities.crossOriginIsolated ? 'isolated' : 'not isolated',
         host: capabilities.hostModeActual,
@@ -74,17 +78,29 @@ export function TelemetryHud({ viewer, capabilities, jsHeapBytes }: TelemetryHud
         lost: String(telemetry.deviceLostCount), recovered: String(telemetry.recoveredCount),
         diagnostics: telemetry.shaderDiagnostics.length ? telemetry.shaderDiagnostics.join(' | ') : 'none',
         scene: settings.scene,
-        splatTotal: telemetry.splat ? telemetry.splat.totalSplats.toLocaleString() : '-',
-        splatVisible: telemetry.splat ? `${telemetry.splat.visibleSplats.toLocaleString()} / ${telemetry.splat.culledSplats.toLocaleString()}` : '-',
-        splatArea: telemetry.splat ? `${telemetry.splat.quadAreaPx.toFixed(0)} px | ${telemetry.splat.overdrawRatio.toFixed(2)}x` : '-',
-        splatSh: telemetry.splat ? `SH${telemetry.splat.actualShDegree}${telemetry.splat.actualShDegree === settings.splatShDegree ? '' : ` (requested SH${settings.splatShDegree})`}` : '-',
-        splatSortUpload: telemetry.splat ? `${ms(telemetry.splat.sortMs)} | ${ms(telemetry.splat.uploadMs)}` : '-',
-        splatRateSkip: telemetry.splat ? `${telemetry.splat.sortsPerSec.toFixed(1)} / sec | ${(telemetry.splat.sortSkipRatio * 100).toFixed(1)}%` : '-',
-        splatStaleness: telemetry.splat ? String(telemetry.splat.orderStalenessFrames) : '-',
-        splatAsset: telemetry.splat?.loadedAssetName ?? '-',
+        splatTotal: splat ? splat.totalSplats.toLocaleString() : '-',
+        splatVisible: splat ? `${splat.visibleSplats.toLocaleString()} / ${splat.culledSplats.toLocaleString()}` : '-',
+        splatArea: splat ? `${splat.quadAreaPx.toFixed(0)} px | ${splat.overdrawRatio.toFixed(2)}x` : '-',
+        splatSh: splat ? `SH${splat.actualShDegree}${splat.actualShDegree === settings.splatShDegree ? '' : ` (requested SH${settings.splatShDegree})`}` : '-',
+        splatSortUpload: splat ? `${ms(splat.sortMs)} | ${ms(splat.uploadMs)}` : '-',
+        splatRateSkip: splat ? `${splat.sortsPerSec.toFixed(1)} / sec | ${(splat.sortSkipRatio * 100).toFixed(1)}%` : '-',
+        splatStaleness: splat ? String(splat.orderStalenessFrames) : '-',
+        splatAsset: splat?.loadedAssetName ?? '-',
+        splatDatasetTotal: splat ? count(splat.datasetTotalSplats) : '-',
+        splatResidentPages: splat ? count(splat.residentPages) : '-',
+        splatActivePages: splat ? count(splat.activePages) : '-',
+        splatCutovers: splat ? count(splat.cutoversTotal) : '-',
+        splatStreamingEvictions: splat ? count(splat.streamingEvictionsTotal) : '-',
+        splatPendingRetirePages: splat ? count(splat.pendingRetirePages) : '-',
+        splatUploadBytes: splat ? count(splat.splatUploadBytesThisFrame) : '-',
+        splatLogicalSlots: splat ? count(splat.logicalSlotsInUse) : '-',
+        splatRefineBlocked: splat ? count(splat.refineBlockedByBudget) : '-',
+        splatSortBackend: splat?.sortBackend ?? 'N/A',
         ...budgetData,
         decoderLaz: decoderStatus('laz'), decoderDraco: decoderStatus('draco'),
         decoderMeshopt: decoderStatus('meshopt'), decoderSog: decoderStatus('sog'),
+        decoderKtx2: decoderStatus('ktx2'),
+        compressedTextureFormat: compressedTextureFormat === null ? 'none' : compressedTextureFormat ?? 'N/A',
       };
       for (const [key, value] of Object.entries(data)) {
         const node = root.querySelector<HTMLElement>(`[data-metric="${key}"]`);
@@ -123,16 +139,17 @@ export function TelemetryHud({ viewer, capabilities, jsHeapBytes }: TelemetryHud
     <section className="hud-section"><h3>Runtime</h3><div className="metric-grid">
       <Metric label="Isolation" id="isolated" /><Metric label="Host" id="host" /><Metric label="Limits" id="limits" /><Metric label="Scheduler" id="scheduler" /><Metric label="Submits / sec" id="submits" />
     </div></section>
-    <section className="hud-section"><h3>Decoders</h3><div className="metric-grid"><Metric label="LAZ" id="decoderLaz"/><Metric label="Draco" id="decoderDraco"/><Metric label="Meshopt" id="decoderMeshopt"/><Metric label="SOG" id="decoderSog"/></div></section>
+    <section className="hud-section"><h3>Decoders</h3><div className="metric-grid"><Metric label="LAZ" id="decoderLaz"/><Metric label="Draco" id="decoderDraco"/><Metric label="Meshopt" id="decoderMeshopt"/><Metric label="SOG" id="decoderSog"/><Metric label="KTX2" id="decoderKtx2"/></div></section>
     <section className="hud-section"><h3>Adapter</h3><div className="metric-grid">
       <StaticMetric label="Vendor" value={adapter.vendor} /><StaticMetric label="Architecture" value={adapter.architecture} /><StaticMetric label="Description" value={adapter.description} />
       <StaticMetric label="Fallback adapter" value={capabilities.isFallbackAdapter ? 'Yes' : 'No'} /><StaticMetric label="timestamp-query" value={capabilities.timestampQuerySupported ? 'Supported' : 'Unavailable'} />
       <StaticMetric label="subgroups" value={hasSubgroups ? 'Supported' : 'Unavailable'} />
+      <Metric label="Compressed texture format" id="compressedTextureFormat" />
       <StaticMetric label="Features requested / enabled" value={`${capabilities.requestedFeatures.length} / ${capabilities.enabledFeatures.length}`} />
     </div></section>
     <section className="hud-section"><h3>Frame timing</h3><div className="metric-grid"><Metric label="CPU encode" id="cpu" /><Metric label="rAF interval" id="raf" /><Metric label="GPU total" id="gpu" /><Metric label="Scene pass" id="sceneGpu" /><Metric label="EDL pass" id="edlGpu" /><Metric label="Splat order" id="splatOrderGpu" /><Metric label="Splat sort" id="splatSortGpu" /><Metric label="Splat project" id="splatProjectGpu" /><Metric label="Splat raster" id="splatRasterGpu" /><Metric label="Upscale pass" id="upscaleGpu" /><Metric label="Overlay pass" id="overlayGpu" /><Metric label="p50" id="p50"/><Metric label="p95" id="p95"/><Metric label="p99" id="p99"/><Metric label="> 33 ms frames" id="slow"/></div><canvas className="sparkline" ref={sparkRef} width={260} height={44} aria-label="Recent frame time sparkline" /></section>
-    <section className="hud-section"><h3>Budget &amp; Streaming</h3><div className="metric-grid"><Metric label="Physical / Budget" id="budgetPhysical"/><Metric label="Point occupancy" id="pointOccupancy"/><Metric label="Mesh occupancy" id="meshOccupancy"/><Metric label="Point nodes / Rendered pts | Total" id="pointNodes"/><Metric label="Mesh tiles / Draws / Parts" id="meshTiles"/><Metric label="Load queue / Upload MB" id="loadQueue"/><Metric label="LRU evictions total / per sec" id="lru"/><Metric label="Bundle records / Reuse %" id="bundle"/><Metric label="ChunkTable used / capacity" id="chunkTable"/><Metric label="Arena reallocs" id="arenaReallocs"/><Metric label="Texture atlas layers used / capacity" id="textureLayers"/><Metric label="External tilesets / max depth / failures" id="externalTilesets"/></div></section>
-    <section className="hud-section"><h3>3DGS</h3><div className="metric-grid"><Metric label="Total" id="splatTotal"/><Metric label="Visible / Culled" id="splatVisible"/><Metric label="Quad area / Overdraw" id="splatArea"/><Metric label="Actual SH" id="splatSh"/><Metric label="Sort ms / Upload ms" id="splatSortUpload"/><Metric label="Sorts/sec / Skip %" id="splatRateSkip"/><Metric label="Order staleness (frames)" id="splatStaleness"/><Metric label="Loaded asset" id="splatAsset"/></div></section>
+    <section className="hud-section"><h3>Budget &amp; Streaming</h3><div className="metric-grid"><Metric label="Physical / Budget" id="budgetPhysical"/><Metric label="Point occupancy" id="pointOccupancy"/><Metric label="Mesh occupancy" id="meshOccupancy"/><Metric label="Point nodes / Rendered pts | Total" id="pointNodes"/><Metric label="Mesh tiles / Draws / Parts" id="meshTiles"/><Metric label="Load queue / Upload MB" id="loadQueue"/><Metric label="LRU evictions total / per sec" id="lru"/><Metric label="Bundle records / Reuse %" id="bundle"/><Metric label="ChunkTable used / capacity" id="chunkTable"/><Metric label="Arena reallocs" id="arenaReallocs"/><Metric label="Texture atlas layers used / capacity" id="textureLayers"/><Metric label="Compressed texture atlas layers used / capacity" id="compressedTextureLayers"/><Metric label="External tilesets / max depth / failures" id="externalTilesets"/></div></section>
+    <section className="hud-section"><h3>3DGS</h3><div className="metric-grid"><Metric label="Total" id="splatTotal"/><Metric label="Streamed dataset splats" id="splatDatasetTotal"/><Metric label="Resident pages" id="splatResidentPages"/><Metric label="Active pages" id="splatActivePages"/><Metric label="Logical slots in use" id="splatLogicalSlots"/><Metric label="Refinements blocked by budget" id="splatRefineBlocked"/><Metric label="Streaming sort backend" id="splatSortBackend"/><Metric label="LOD cutovers total" id="splatCutovers"/><Metric label="Streaming evictions total" id="splatStreamingEvictions"/><Metric label="Pending retire pages" id="splatPendingRetirePages"/><Metric label="Splat upload bytes this frame" id="splatUploadBytes"/><Metric label="Visible / Culled" id="splatVisible"/><Metric label="Quad area / Overdraw" id="splatArea"/><Metric label="Actual SH" id="splatSh"/><Metric label="Sort ms / Upload ms" id="splatSortUpload"/><Metric label="Sorts/sec / Skip %" id="splatRateSkip"/><Metric label="Order staleness (frames)" id="splatStaleness"/><Metric label="Loaded asset" id="splatAsset"/></div></section>
     <section className="hud-section"><h3>Workload</h3><div className="metric-grid"><Metric label="Scene" id="scene"/><Metric label="Draw calls" id="draws"/><Metric label="Vertices" id="vertices"/><Metric label="Instances" id="instances"/><Metric label="Points" id="points"/><Metric label="Canvas" id="canvas"/><Metric label="Internal" id="internal"/><Metric label="Scale" id="scale"/><Metric label="RT reallocations" id="rt"/></div></section>
     <section className="hud-section"><h3>Memory & recovery</h3><div className="metric-grid"><Metric label="Estimated VRAM" id="vram"/><Metric label="Scene textures" id="sceneTextureVram"/><Metric label="JS heap" id="heap"/><Metric label="Uncaptured errors" id="errors"/><Metric label="Device lost" id="lost"/><Metric label="Recoveries" id="recovered"/></div><p className="submetric" data-metric="vramCategories">none</p><p className="submetric error-text" data-metric="lastError">none</p><p className="submetric" data-metric="diagnostics">none</p></section>
     <div className="hud-actions"><button onClick={() => void copyCaps()}>Copy CapabilityReport JSON</button><button onClick={() => saveJson('webviewer-capabilities.json', capabilities)}>Download JSON</button></div>

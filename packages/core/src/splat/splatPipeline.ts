@@ -4,7 +4,7 @@ import { SplatLayoutConstants as layout } from '../contracts/splat';
 import { actualShDegree, arenaByteLimit, ArenaPageAllocator, MAX_SCAN_ELEMENTS, PAGE_ELEMENTS, SCAN_TILE } from '../gpu/arenaAllocator';
 import type { FrameContext } from '../gpu/frameContext';
 import type { GpuResourceTracker } from '../gpu/resourceTracker';
-import type { SplatLayer } from '../scene/layerManager';
+import { isStreamedSplatLayer, type SplatLayer, type SplatRenderLayer, type StreamedSplatLayer } from '../scene/layerManager';
 import { composeLayerTransform, transformBounds } from '../scene/layerTransform';
 import { computeCameraRelativeMatrix } from '../scene/chunkTransform';
 import { CpuSplatSort, keyRange, type CpuSortData, type CpuSortRequest, type CpuSortResult, type CpuSortView } from './cpuSplatSort';
@@ -14,6 +14,10 @@ import {
 } from './gpuRadixSort';
 import { PROJECTED_SPLAT } from './splatPacking';
 import { createSyntheticSplats, type SplatDataset } from './syntheticSplats';
+import { SplatStreaming } from './splatStreaming';
+import { fixedSplatCount, MAX_ACTIVE_PAGES, SUB_PAGE_ELEMENTS, SUB_PAGES_PER_PAGE, type SubPage } from './subPageAllocator';
+import type { DecodePool } from '../workers/decode';
+import type { SogSlice } from './sogFileCache';
 import blockScan from './shaders/blockScan.wgsl?raw';
 import common from './shaders/common.wgsl?raw';
 import cull from './shaders/cull.wgsl?raw';
@@ -44,7 +48,7 @@ export function splatBlockLayout(pageCounts: readonly number[]) {
 
 interface State {
   data: SplatDataset;
-  layers: readonly SplatLayer[] | null;
+  layers: readonly SplatRenderLayer[] | null;
   chunkLayers: number[];
   transforms: (LayerTransform | undefined)[];
   chunks: SplatDataset['chunks'];
@@ -67,15 +71,23 @@ interface State {
   order: RadixWork;
   prepass: Record<typeof prepassEntries[number], GPUBindGroup>;
   project: Map<GPUBuffer, GPUBindGroup>;
+  projectSh0?: Map<GPUBuffer, GPUBindGroup>;
   raster: readonly [GPUBindGroup, GPUBindGroup];
   chunkTable: GPUBuffer;
   cpuRefs: GPUBuffer;
+  staticChunks: number;
   dispose(): void;
 }
 
 interface Readback {
   buffer: GPUBuffer;
   busy: boolean;
+}
+interface StaticShUpload {
+  base: number;
+  sh: Uint8Array<ArrayBuffer> | null;
+  offset: number;
+  count: number;
 }
 
 export class SplatPipeline {
@@ -84,6 +96,17 @@ export class SplatPipeline {
   private readonly c: ArenaPageAllocator;
   private readonly cAlt: ArenaPageAllocator;
   private readonly fixedCount: number | null;
+  private streaming: SplatStreaming | null = null;
+  private streamingEpoch = 0;
+  private readonly staticShUploads: StaticShUpload[] = [];
+  private nextStaticSh = 0;
+  private streamingUploadBytes = 0;
+  private readonly shNeutral: Uint8Array<ArrayBuffer> | null;
+  private readonly streamingActive: Uint8Array | null;
+  private readonly streamingTable: Uint32Array<ArrayBuffer> | null;
+  private readonly streamingActiveTable: Uint32Array<ArrayBuffer> | null;
+  private readonly statsWrite = new Uint32Array(3);
+  private rowsDirty = false;
   private pageSlots: number[] = [];
   private spareSlots: number[] = [];
   private retire: Promise<void> | null = null;
@@ -95,7 +118,7 @@ export class SplatPipeline {
   private readonly uniformFloats = new Float32Array(this.uniformBytes);
   private state: State | null = null;
   private sortedRefs: GPUBuffer | null = null;
-  private source: SplatDataset | readonly SplatLayer[] | null = null;
+  private source: SplatDataset | readonly SplatRenderLayer[] | null = null;
   private readonly layerWords = new Uint32Array(256 * 4);
   private readonly layerFloats = new Float32Array(this.layerWords.buffer);
   private lastBackend: ViewerSettings['splatSortBackend'] | null = null;
@@ -146,9 +169,17 @@ export class SplatPipeline {
     private readonly useShared: boolean,
     private readonly wake: () => void,
     readonly arenaBudgetMb: number | null,
+    readonly streamingMode: boolean,
+    private readonly decode?: DecodePool,
+    private readonly streamingError?: (layer: StreamedSplatLayer, error: unknown) => void,
+    reallocated?: () => void,
   ) {
-    this.fixedCount = arenaBudgetMb === null ? null : Math.floor(1_000_000 + Math.max(0, arenaBudgetMb - 512) / 512 * 1_500_000);
-    const options = { fixed: this.fixedCount !== null };
+    this.fixedCount = arenaBudgetMb === null ? null : fixedSplatCount(arenaBudgetMb);
+    this.shNeutral = streamingMode ? new Uint8Array(SUB_PAGE_ELEMENTS * 48).fill(0x80) : null;
+    this.streamingActive = streamingMode ? new Uint8Array(4096) : null;
+    this.streamingTable = streamingMode ? new Uint32Array(4096 * 4) : null;
+    this.streamingActiveTable = streamingMode ? new Uint32Array(MAX_ACTIVE_PAGES * 4) : null;
+    const options = { fixed: this.fixedCount !== null, reallocated };
     this.a = new ArenaPageAllocator(device, tracker, 'Splat Stream A', layout.streamABytes, options);
     this.b = new ArenaPageAllocator(device, tracker, 'Splat Stream B', layout.streamBBytes, options);
     this.c = new ArenaPageAllocator(device, tracker, 'Splat Stream C', layout.streamCSh3StrideBytes, options);
@@ -160,6 +191,8 @@ export class SplatPipeline {
   static async create(
     device: GPUDevice, tracker: GpuResourceTracker, color: GPUTextureFormat, depth: GPUTextureFormat,
     diagnostics: string[], port: MessagePort | null, useShared: boolean, wake: () => void, arenaBudgetMb: number | null,
+    streamingMode = false, decode?: DecodePool, streamingError?: (layer: StreamedSplatLayer, error: unknown) => void,
+    reallocated?: () => void,
   ): Promise<SplatPipeline> {
     const [radix, cullPipelines, scans, projection, rasterModule] = await Promise.all([
       GpuRadixSort.create(device, tracker, diagnostics),
@@ -193,19 +226,22 @@ export class SplatPipeline {
       }))),
     ]);
     return new SplatPipeline(device, tracker, radix, { ...cullPipelines, ...scans }, projection, rasterPipeline,
-      control, dispatchArgs, frameUniform, splatUniform, pageUniform, activePageUniform, layerUniform, readbacks, port, useShared, wake, arenaBudgetMb);
+      control, dispatchArgs, frameUniform, splatUniform, pageUniform, activePageUniform, layerUniform, readbacks, port,
+      useShared, wake, arenaBudgetMb, streamingMode, decode, streamingError, reallocated);
   }
 
-  isPrepared(settings: ViewerSettings, source: SplatDataset | readonly SplatLayer[] | null): boolean {
+  isPrepared(settings: ViewerSettings, source: SplatDataset | readonly SplatRenderLayer[] | null): boolean {
     const state = this.state;
     if (!state || this.source !== source) return false;
-    const legacy = this.isLayers(source) ? source.length === 1 && source[0]?.legacy ? source[0].dataset : undefined : source;
+    if (this.streamingMode) return state.requestedDegree === settings.splatShDegree;
+    const legacy = this.isLayers(source) ? source.length === 1 && source[0]?.legacy && !isStreamedSplatLayer(source[0])
+      ? source[0].dataset : undefined : source;
     if (legacy === undefined) return state.requestedDegree === settings.splatShDegree;
     const count = this.count(settings, legacy);
     return state.data.count === count && state.degree === this.degree(settings, legacy, Math.ceil(count / PAGE_ELEMENTS));
   }
 
-  private isLayers(source: SplatDataset | readonly SplatLayer[] | null): source is readonly SplatLayer[] {
+  private isLayers(source: SplatDataset | readonly SplatRenderLayer[] | null): source is readonly SplatRenderLayer[] {
     return Array.isArray(source);
   }
 
@@ -219,12 +255,23 @@ export class SplatPipeline {
     return actualShDegree(requested, this.fixedCount === null ? pages : Math.ceil(this.fixedCount / PAGE_ELEMENTS), this.device.limits);
   }
 
-  async prepare(settings: ViewerSettings, source: SplatDataset | readonly SplatLayer[] | null,
+  async prepareStatic(settings: ViewerSettings, source: SplatDataset | readonly SplatRenderLayer[] | null,
     setTruncated?: (id: string, truncated: boolean) => void): Promise<void> {
     if (this.isPrepared(settings, source)) return;
+    if (this.streaming && this.state && this.source === source) {
+      if (settings.splatShDegree === 0) {
+        this.streaming.cancelSh3Restream();
+        this.staticShUploads.length = 0;
+        this.state.requestedDegree = this.state.degree = 0;
+      } else {
+        await this.prepareStreamingSh3(this.state);
+      }
+      return;
+    }
     let data: SplatDataset;
     let degree: SplatShDegree;
-    let layers: readonly SplatLayer[] | null = null;
+    let layers: readonly SplatRenderLayer[] | null = null;
+    const streamed: StreamedSplatLayer[] = [];
     const chunkLayers: number[] = [];
     const pageLayers: number[] = [];
     const pageCounts: number[] = [];
@@ -234,8 +281,14 @@ export class SplatPipeline {
       let limit = this.fixedCount === null ? MAX_SCAN_ELEMENTS : Math.min(
         source[0]?.legacy ? settings.splatCount : MAX_SCAN_ELEMENTS, this.fixedCount,
       );
+      if (this.streamingMode) {
+        const physical = Math.ceil(this.fixedCount! / PAGE_ELEMENTS);
+        // Keep space for incremental loads when a static preset could consume the entire arena.
+        limit = Math.min(limit, (physical - Math.ceil(physical / 4)) * PAGE_ELEMENTS);
+      }
       const parts: { layer: SplatLayer; count: number; pages: number }[] = [];
       for (const layer of source) {
+        if (isStreamedSplatLayer(layer)) { streamed.push(layer); continue; }
         const count = Math.min(limit, layer.dataset.count);
         const pages = Math.ceil(count / PAGE_ELEMENTS);
         if (count) parts.push({ layer, count, pages });
@@ -244,7 +297,8 @@ export class SplatPipeline {
       }
       const total = parts.reduce((sum, part) => sum + part.count, 0);
       degree = settings.splatShDegree === 3 && parts.some(({ layer }) => layer.dataset.c) ? 3 : 0;
-      if (source.length === 1 && source[0]?.legacy) {
+      if (this.streamingMode) degree = settings.splatShDegree;
+      else if (source.length === 1 && source[0]?.legacy && !isStreamedSplatLayer(source[0])) {
         degree = this.degree(settings, source[0].dataset, Math.ceil(total / PAGE_ELEMENTS));
       }
       const single = parts.length === 1 ? parts[0] : undefined;
@@ -270,21 +324,21 @@ export class SplatPipeline {
           const countInChunk = Math.min(PAGE_ELEMENTS, count - page * PAGE_ELEMENTS);
           // Multiple small layers share a physical arena page. Each logical page
           // still owns one chunk transform and one layer slot.
-          const first = Math.min(countInChunk, PAGE_ELEMENTS - base % PAGE_ELEMENTS);
-          pageChunks.push(chunkOffset + dataset.pageChunks[page]!);
-          pageLayers.push(layer.layerSlot);
-          pageCounts.push(first);
-          pageBases.push(base);
-          if (first < countInChunk) {
+          const unit = this.streamingMode ? SUB_PAGE_ELEMENTS : PAGE_ELEMENTS;
+          for (let local = 0; local < countInChunk;) {
+            const start = base + local;
+            const countInEntry = Math.min(countInChunk - local, unit - start % unit);
             pageChunks.push(chunkOffset + dataset.pageChunks[page]!);
             pageLayers.push(layer.layerSlot);
-            pageCounts.push(countInChunk - first);
-            pageBases.push(base + first);
+            pageCounts.push(countInEntry);
+            pageBases.push(start);
+            local += countInEntry;
           }
         }
         offset += count;
       }
-      data = { count: total, a, b, c, chunks, pageChunks, bounds: parts[0]!.layer.dataset.bounds, name: single?.layer.dataset.name ?? null };
+      data = { count: total, a, b, c, chunks, pageChunks, bounds: (parts[0]?.layer ?? streamed[0])!.dataset.bounds,
+        name: single?.layer.dataset.name ?? streamed[0]?.dataset.name ?? null };
     } else {
       const count = this.count(settings, source);
       degree = this.degree(settings, source, Math.ceil(count / PAGE_ELEMENTS));
@@ -301,8 +355,10 @@ export class SplatPipeline {
       }
     }
     const pageCount = Math.ceil(data.count / PAGE_ELEMENTS);
-    const totalSlots = pageCount * PAGE_ELEMENTS;
-    const { blocks, maxBlocks, maskBytes, blockBytes, superBytes } = splatBlockLayout(pageCounts);
+    const capacity = this.streamingMode ? Math.min(MAX_SCAN_ELEMENTS / PAGE_ELEMENTS, Math.ceil(this.fixedCount! / PAGE_ELEMENTS)) : pageCount;
+    const totalSlots = capacity * PAGE_ELEMENTS;
+    const { blocks, maxBlocks, maskBytes, blockBytes, superBytes } = this.streamingMode
+      ? { ...splatBlockLayout(Array<number>(MAX_ACTIVE_PAGES).fill(SUB_PAGE_ELEMENTS)), maxBlocks: 32 } : splatBlockLayout(pageCounts);
     // The radix domain is physical capacity. Culling rounds each logical page independently.
     if (pageCounts.length > 1024 || pageCounts.some((count) => !Number.isInteger(count) || count <= 0 || count > PAGE_ELEMENTS) ||
         pageCounts.reduce((sum, count) => sum + count, 0) !== data.count || blocks === 0 || Math.ceil(blocks / SCAN_TILE) > SCAN_TILE) {
@@ -310,12 +366,12 @@ export class SplatPipeline {
     }
     if (totalSlots > MAX_SCAN_ELEMENTS) throw new RangeError('Splat dataset exceeds the 4,194,304 element scan limit.');
     const available = [...this.pageSlots, ...this.spareSlots];
-    const need = pageCount - available.length;
+    const need = this.streamingMode ? 0 : pageCount - available.length;
     if (need > this.a.reusablePages && this.retire) await this.retire;
-    if (need > 0) {
+    if (need > 0 || (this.streamingMode && this.a.pageCapacity === 0)) {
       const capacity = this.fixedCount === null
         ? this.a.pageCapacity + Math.max(0, need - this.a.reusablePages)
-        : Math.ceil(this.fixedCount / PAGE_ELEMENTS);
+        : this.streamingMode ? totalSlots / PAGE_ELEMENTS : Math.ceil(this.fixedCount / PAGE_ELEMENTS);
       await this.a.reserve(capacity);
       await this.b.reserve(this.a.pageCapacity);
     }
@@ -327,8 +383,8 @@ export class SplatPipeline {
       this.spareSlots.push(slot);
     }
     available.sort((a, b) => a - b);
-    const slots = available.slice(0, pageCount);
-    const highestSlot = slots.at(-1)!;
+    const slots = this.streamingMode ? Array.from({ length: pageCount }, (_, i) => i) : available.slice(0, pageCount);
+    const highestSlot = slots.at(-1) ?? 0;
     let order: RadixWork | undefined;
     const buffers: GPUBuffer[] = [];
     let released = false;
@@ -354,18 +410,24 @@ export class SplatPipeline {
         return buffer;
       };
       const logicalSlots = layers ? pageBases.map((_, index) => index) : slots;
+      this.streaming?.dispose();
+      this.streaming = null;
+      this.staticShUploads.length = 0;
+      if (this.streamingMode) await this.device.queue.onSubmittedWorkDone();
       // The dataset changes atomically from the renderer's perspective. Submitted GPU work retains its buffers.
       this.state?.dispose();
       this.state = null;
       order = await this.radix.prepare(totalSlots, this.control, this.dispatchArgs);
+      const staticChunks = data.chunks.length;
+      const chunkCapacity = this.streamingMode ? Math.max(MAX_ACTIVE_PAGES, staticChunks + capacity * SUB_PAGES_PER_PAGE) : staticChunks;
       const [chunkTable, mask, counts, offsets, supers, projected, cpuRefs] = await Promise.all([
-        make('Splat ChunkTable', data.chunks.length * 48, s | usage.COPY_DST),
+        make('Splat ChunkTable', chunkCapacity * 48, s | usage.COPY_DST),
         make('Splat visibility bitmask', maskBytes),
         make('Splat block counts', blockBytes),
         make('Splat block offsets', blockBytes),
         make('Splat block tile sums', superBytes),
         make('ProjectedSplat output', totalSlots * PROJECTED_SPLAT.stride),
-        make('CPU sortedRefs', totalSlots * 4, s | usage.COPY_DST),
+        make('CPU sortedRefs', this.streamingMode ? 4 : totalSlots * 4, s | usage.COPY_DST),
       ]);
       if (this.closing) throw new Error('Splat pipeline is disposed.');
       if (mask.size < blocks * 32 || Math.min(counts.size, offsets.size) < blocks * 4 ||
@@ -387,12 +449,14 @@ export class SplatPipeline {
         }),
       };
       const project = new Map<GPUBuffer, GPUBindGroup>();
+      const projectSh0 = this.streamingMode && degree === 3 ? new Map<GPUBuffer, GPUBindGroup>() : undefined;
       const pipeline = this.projectPipeline(degree, splitPage);
-      for (const refs of [...order.refs, cpuRefs]) {
+      for (const refs of this.streamingMode ? order.refs : [...order.refs, cpuRefs]) {
         const bindings: Record<number, GPUBuffer> = {
           0: this.frameUniform, 1: this.splatUniform, 2: this.pageUniform, 4: this.a.buffer, 5: this.b.buffer, 6: chunkTable,
           7: refs, 8: projected, 9: this.control, 14: this.layerUniform,
         };
+        projectSh0?.set(refs, group(this.projection.csProjectSh0, bindings));
         if (degree === 3) bindings[10] = this.c.buffer;
         if (splitPage) bindings[11] = this.cAlt.buffer;
         project.set(refs, group(pipeline, bindings));
@@ -400,14 +464,22 @@ export class SplatPipeline {
       const rasterBindings = { 0: this.frameUniform, 4: projected };
       const raster = [group(this.rasterPipeline, rasterBindings), group(this.rasterPipeline, rasterBindings)] as const;
       this.uploadData(data, degree, slots, logicalSlots, pageLayers, pageCounts, pageBases, splitPage);
+      if (this.streamingMode) {
+        this.streamingActive!.fill(0);
+        this.streamingTable!.fill(0);
+        this.streamingActiveTable!.fill(0);
+        this.streaming = new SplatStreaming(streamed, capacity * SUB_PAGES_PER_PAGE, pageCount * SUB_PAGES_PER_PAGE,
+          logicalSlots.length, data.count, this.decode!, this.wake, this.streamingError ?? (() => {}));
+      }
       if (degree === 0 && this.fixedCount === null) this.c.dispose();
       if (!splitPage && this.fixedCount === null) this.cAlt.dispose();
       this.pageSlots = slots;
-      this.spareSlots = available.slice(pageCount);
-      const rows = new Float32Array(data.chunks.length * 12);
-      this.state = { data, layers, pageLayers, pageCounts, pageBases, logicalSlots, blocks, maxBlocks, splitPage,
+      this.spareSlots = this.streamingMode ? [] : available.slice(pageCount);
+      const rows = new Float32Array(chunkCapacity * 12);
+      this.state = { data, layers, pageLayers, pageCounts, pageBases, logicalSlots,
+        blocks: this.streamingMode ? splatBlockLayout(pageCounts).blocks : blocks, maxBlocks, splitPage,
         chunkLayers, projected, degree, requestedDegree: settings.splatShDegree, order, prepass, project, raster, chunkTable,
-        cpuRefs, dispose, rows, transforms: [], chunks: data.chunks.slice(),
+        staticChunks, cpuRefs, dispose, rows, transforms: [], chunks: data.chunks.slice(), projectSh0,
         signature: new Float32Array(rows.length + 16 + 5), cameraPosition: new Float64Array(3).fill(NaN),
         cpuPageVisibility: new Uint8Array(pageLayers.length), layerStates: [], visibleBounds: layers ? null : data.bounds };
       this.source = source;
@@ -437,7 +509,7 @@ export class SplatPipeline {
           (second ? slot - splitPage : slot) * PAGE_ELEMENTS * 48, data.c, offset * 48, count * 48);
       }
     }
-    const table = new Uint32Array((Math.max(...logicalSlots) + 1) * 4);
+    const table = new Uint32Array((Math.max(-1, ...logicalSlots) + 1) * 4);
     const active = new Uint32Array(logicalSlots.length * 4);
     let block = 0;
     for (const [i, slot] of logicalSlots.entries()) {
@@ -447,14 +519,130 @@ export class SplatPipeline {
       active.set([slot, block], i * 4);
       block += Math.ceil(pageCounts[i]! / SPLAT_TILE);
     }
-    queue.writeBuffer(this.pageUniform, 0, table);
-    queue.writeBuffer(this.activePageUniform, 0, active);
+    if (table.length) queue.writeBuffer(this.pageUniform, 0, table);
+    if (active.length) queue.writeBuffer(this.activePageUniform, 0, active);
     queue.writeBuffer(this.control, 0, makeArguments(0));
     queue.writeBuffer(this.dispatchArgs, 0, makeArguments(0).subarray(0, 8));
   }
 
   private projectPipeline(degree: SplatShDegree, splitPage: number) {
-    return splitPage ? this.projection.csProjectSh3Split : degree === 3 ? this.projection.csProjectSh3 : this.projection.csProjectSh0;
+    return degree === 0 ? this.projection.csProjectSh0 : splitPage ? this.projection.csProjectSh3Split : this.projection.csProjectSh3;
+  }
+
+  private async prepareStreamingSh3(state: State): Promise<void> {
+    const cPages = Math.floor(arenaByteLimit(this.device.limits) / (PAGE_ELEMENTS * layout.streamCSh3StrideBytes));
+    const pages = this.a.pageCapacity;
+    const splitPage = pages > cPages ? cPages : 0;
+    await this.c.reserve(splitPage || pages);
+    if (splitPage) await this.cAlt.reserve(pages - splitPage);
+    if (this.closing) throw new Error('Splat pipeline is disposed.');
+    state.splitPage = splitPage;
+    if (!state.projectSh0) {
+      state.projectSh0 = state.project;
+      state.project = new Map();
+      const pipeline = this.projectPipeline(3, splitPage);
+      for (const refs of state.order.refs) {
+        const bindings: Record<number, GPUBuffer> = {
+          0: this.frameUniform, 1: this.splatUniform, 2: this.pageUniform, 4: this.a.buffer, 5: this.b.buffer, 6: state.chunkTable,
+          7: refs, 8: state.projected, 9: this.control, 10: this.c.buffer, 14: this.layerUniform,
+        };
+        if (splitPage) bindings[11] = this.cAlt.buffer;
+        state.project.set(refs, bufferGroup(this.device, pipeline, bindings));
+      }
+    }
+    const staticLayers = new Map<number, SplatDataset>();
+    for (const layer of state.layers ?? []) if (!isStreamedSplatLayer(layer)) staticLayers.set(layer.layerSlot, layer.dataset);
+    this.nextStaticSh = 0;
+    this.staticShUploads.length = 0;
+    let previousLayer = -1, layerBase = 0;
+    for (const [i, base] of state.pageBases.entries()) {
+      const layer = state.pageLayers[i]!;
+      if (layer !== previousLayer) { previousLayer = layer; layerBase = base; }
+      this.staticShUploads.push({ base, sh: staticLayers.get(layer)?.c ?? null, offset: base - layerBase, count: state.pageCounts[i]! });
+    }
+    state.requestedDegree = 3;
+    this.streaming!.beginSh3Restream();
+  }
+
+  uploadStreamingPages(camera: Camera64, width: number, height: number, budgetBytes: number,
+    layers?: ReadonlyMap<number, LayerState>): number {
+    if (!this.streaming) return 0;
+    if (this.streaming.restreaming) {
+      let uploaded = 0;
+      for (; this.nextStaticSh < this.staticShUploads.length; this.nextStaticSh++) {
+        const { base, sh, offset, count } = this.staticShUploads[this.nextStaticSh]!;
+        if (uploaded + count * 48 > budgetBytes) {
+          this.wake();
+          this.streamingUploadBytes = uploaded;
+          return uploaded;
+        }
+        this.writeStreamingSh3(base, sh, offset, count);
+        uploaded += count * 48;
+      }
+      this.staticShUploads.length = 0;
+      uploaded += this.streaming.restreamSh3(budgetBytes - uploaded, this.writeRestreamedPage);
+      if (!this.streaming.restreaming) this.state!.degree = 3;
+      this.streamingUploadBytes = uploaded;
+      return uploaded;
+    }
+    this.streaming.plan(camera, height, width / height, layers);
+    this.streamingUploadBytes = this.streaming.uploadStreamingPages(
+      budgetBytes, this.state!.degree === 3 ? 80 : 32, this.writeStreamingPage);
+    return this.streamingUploadBytes;
+  }
+
+  private readonly writeStreamingPage = (page: SubPage, data: SogSlice, offset: number, count: number, layer: number): void => {
+    const queue = this.device.queue, state = this.state!;
+    queue.writeBuffer(this.a.buffer, page.base * 16, data.a, offset * 4, count * 4);
+    queue.writeBuffer(this.b.buffer, page.base * 16, data.b, offset * 4, count * 4);
+    if (state.degree === 3) this.writeStreamingSh3(page.base, data.c, offset, count);
+    const chunk = state.staticChunks + page.physical;
+    state.data.chunks[chunk] = state.chunks[chunk] = data.chunk;
+    state.chunkLayers[chunk] = layer;
+    state.transforms[chunk] = undefined;
+    this.rowsDirty = true;
+    const table = this.streamingTable!, at = page.logical * 4;
+    table[at] = layer;
+    table[at + 1] = page.base;
+    table[at + 2] = count;
+    table[at + 3] = chunk;
+    queue.writeBuffer(this.pageUniform, at * 4, table, at, 4);
+  };
+
+  private readonly writeRestreamedPage = (page: SubPage, data: SogSlice | null, offset: number, count: number) =>
+    this.writeStreamingSh3(page.base, data?.c ?? null, offset, count);
+
+  private writeStreamingSh3(base: number, sh: Uint8Array<ArrayBuffer> | null, offset: number, count: number): void {
+    const split = this.state!.splitPage * PAGE_ELEMENTS;
+    const second = split !== 0 && base >= split;
+    this.device.queue.writeBuffer(second ? this.cAlt.buffer : this.c.buffer, (base - (second ? split : 0)) * 48,
+      sh ?? this.shNeutral!, sh ? offset * 48 : 0, count * 48);
+  }
+
+  private readonly selectStreamingPage = (page: SubPage, active: boolean): void => {
+    this.streamingActive![page.logical] = Number(active);
+  };
+
+  applyStreamingPlan(): boolean {
+    const streaming = this.streaming;
+    if (!streaming?.applyStreamingPlan(this.selectStreamingPage)) return false;
+    const state = this.state!, records = this.streamingActiveTable!, table = this.streamingTable!, active = this.streamingActive!;
+    let block = 0, index = 0;
+    for (; index < state.pageCounts.length; index++) {
+      records[index * 4] = index;
+      records[index * 4 + 1] = block;
+      block += Math.ceil(state.pageCounts[index]! / SPLAT_TILE);
+    }
+    for (let slot = state.pageCounts.length; slot < active.length; slot++) {
+      if (!active[slot]) continue;
+      records[index * 4] = slot;
+      records[index++ * 4 + 1] = block;
+      block += Math.ceil(table[slot * 4 + 2]! / SPLAT_TILE);
+    }
+    state.logicalSlots.length = index;
+    state.blocks = block;
+    if (index) this.device.queue.writeBuffer(this.activePageUniform, 0, records, 0, index * 4);
+    return true;
   }
 
   private startCpuData(state: State): void {
@@ -569,15 +757,16 @@ export class SplatPipeline {
     const { rows } = state;
     const cameraMoved = state.cameraPosition.some((value, i) => value !== camera.position[i]);
     if (cameraMoved) state.cameraPosition.set(camera.position);
-    let rowsChanged = cameraMoved;
+    let rowsChanged = cameraMoved || this.rowsDirty;
     for (const [i, base] of state.data.chunks.entries()) {
+      if (!base) continue;
       const transform = layers?.get(state.chunkLayers[i]!)?.transform;
       const transformChanged = state.transforms[i] !== transform;
       if (transformChanged) {
         state.transforms[i] = transform;
         state.chunks[i] = transform ? composeLayerTransform(transform, base) : base;
       }
-      if (cameraMoved || transformChanged) computeCameraRelativeMatrix(state.chunks[i]!, camera.position, rows, i * 12);
+      if (cameraMoved || transformChanged || this.rowsDirty) computeCameraRelativeMatrix(state.chunks[i]!, camera.position, rows, i * 12);
       rowsChanged ||= transformChanged;
     }
     const queue = this.device.queue;
@@ -585,6 +774,7 @@ export class SplatPipeline {
     queue.writeBuffer(this.splatUniform, 0, this.uniformBytes);
     queue.writeBuffer(this.frameUniform, 0, this.frameData);
     if (rowsChanged) queue.writeBuffer(state.chunkTable, 0, rows);
+    this.rowsDirty = false;
     return { rows, view, near, tanX, tanY, guardband, l0, l1, keyBits: settings.splatSortKeyBits,
       pageVisibility: state.cpuPageVisibility, pageCounts: state.pageCounts };
   }
@@ -615,9 +805,10 @@ export class SplatPipeline {
   ): boolean {
     const state = this.state!;
     this.frame++;
-    const cpu = settings.splatSortBackend === 'cpu';
-    if (this.lastBackend !== settings.splatSortBackend) {
-      this.lastBackend = settings.splatSortBackend;
+    const backend = this.streaming ? 'gpu' : settings.splatSortBackend;
+    const cpu = backend === 'cpu';
+    if (this.lastBackend !== backend) {
+      this.lastBackend = backend;
       this.lastSortAt = -Infinity;
       this.sortedRefs = null;
       this.lastCpuView = null;
@@ -629,6 +820,7 @@ export class SplatPipeline {
       this.sortMs = null;
       this.uploadMs = null;
     }
+    const streamingCutover = this.applyStreamingPlan();
     const view = this.writeView(state, camera, settings, width, height, layers, aspect);
     const interacting = context.state === 'interacting' || context.simulateInteraction ||
       (settings.scene === 'integrated' && context.state === 'continuous');
@@ -652,7 +844,7 @@ export class SplatPipeline {
         this.lastSortAt = context.now;
         this.startCpuSort(view);
       }
-    } else if (!this.sortedRefs || force || (due && (!this.sortedView ||
+    } else if (streamingCutover || !this.sortedRefs || force || (due && (!this.sortedView ||
       signature.some((value, i) => value !== this.sortedView![i])))) {
       this.sortedView ??= new Float32Array(signature.length);
       this.sortedView.set(signature);
@@ -661,13 +853,15 @@ export class SplatPipeline {
       sorted = true;
     }
     const queue = this.device.queue;
-    queue.writeBuffer(this.control, STATS_OFFSET, Uint32Array.of(0, state.data.count, 0));
+    this.statsWrite[1] = this.streaming?.elements ?? state.data.count;
+    queue.writeBuffer(this.control, STATS_OFFSET, this.statsWrite);
     if (sorted) {
       const retiring = this.spareSlots.length > 0;
       for (const slot of this.spareSlots) this.a.release(slot);
       this.spareSlots = [];
       const epoch = this.a.beginSort();
       if (retiring) this.epoch = epoch;
+      this.streamingEpoch = this.streaming?.takeSortEpoch() ?? 0;
       this.sortTimes.push(context.now);
       this.sortFrames++;
     } else {
@@ -679,7 +873,7 @@ export class SplatPipeline {
         label: 'Splat projection', timestampWrites: context.writes('splatProject'),
       });
       projection.setPipeline(this.projectPipeline(state.degree, state.splitPage));
-      projection.setBindGroup(0, state.project.get(this.sortedRefs)!);
+      projection.setBindGroup(0, (state.degree === 0 ? state.projectSh0 ?? state.project : state.project).get(this.sortedRefs)!);
       projection.dispatchWorkgroupsIndirect(this.dispatchArgs, 0);
       projection.end();
       const draw = encoder.beginRenderPass({
@@ -704,15 +898,21 @@ export class SplatPipeline {
 
   afterSubmit() {
     const epoch = this.epoch;
+    const streamingEpoch = this.streamingEpoch;
+    const streaming = this.streaming;
     const slot = this.readback;
     const state = this.state;
     const frame = this.frame;
     this.epoch = 0;
+    this.streamingEpoch = 0;
     this.readback = undefined;
     if (epoch) {
       const pending = this.device.queue.onSubmittedWorkDone().then(() => this.a.completeSort(epoch), () => {});
       this.retire = pending;
       void pending.then(() => { if (this.retire === pending) this.retire = null; });
+    }
+    if (streamingEpoch) {
+      void this.device.queue.onSubmittedWorkDone().then(() => streaming?.completeSort(streamingEpoch), () => {});
     }
     if (slot) {
       void slot.buffer.mapAsync(GPUMapMode.READ).then(() => {
@@ -745,12 +945,13 @@ export class SplatPipeline {
     this.pruneSorts(performance.now());
     const area = this.stats[2]! * 16;
     return {
-      totalSplats: state.data.count, visibleSplats: this.stats[0]!, culledSplats: this.stats[1]!,
+      totalSplats: this.streaming?.elements ?? state.data.count, visibleSplats: this.stats[0]!, culledSplats: this.stats[1]!,
       quadAreaPx: area, overdrawRatio: area / (width * height),
       actualShDegree: state.degree, sortsPerSec: this.sortTimes.length,
       sortSkipRatio: this.skippedFrames / Math.max(1, this.skippedFrames + this.sortFrames),
       sortMs: this.sortMs, uploadMs: this.uploadMs, orderStalenessFrames: this.frame - this.lastOrderFrame,
       loadedAssetName: state.data.name,
+      ...(this.streaming && { ...this.streaming.telemetry(), splatUploadBytesThisFrame: this.streamingUploadBytes }),
     };
   }
 
@@ -760,6 +961,7 @@ export class SplatPipeline {
 
   dispose(): void {
     this.closing = true;
+    this.streaming?.dispose();
     this.port?.removeEventListener('message', this.acceptSort);
     this.state?.dispose();
     this.state = null;

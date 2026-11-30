@@ -21,7 +21,7 @@ interface Meta {
 
 const invalid = (message: string): never => { throw new SceneAssetError('bad_header', message); };
 type FileReader = (name: string) => Promise<Blob>;
-type ScheduleFetch = <T>(task: () => Promise<T>) => Promise<T>;
+export type ScheduleFetch = <T>(task: () => Promise<T>) => Promise<T>;
 const immediately: ScheduleFetch = (task) => task();
 export type SogSource = { blob: Blob } | { url: string; meta?: unknown };
 
@@ -40,13 +40,13 @@ export async function openSogUrl(url: string, signal?: AbortSignal,
 }
 
 export async function loadSog(source: SogSource, name: string, signal?: AbortSignal,
-  decode: WebpDecoder = decodeWebpRgba, modelOverride?: string): Promise<SplatDataset> {
+  decode: WebpDecoder = decodeWebpRgba, modelOverride?: string, schedule: ScheduleFetch = immediately): Promise<SplatDataset> {
   let meta: unknown, file: FileReader;
   if ('url' in source) {
-    if (source.meta === undefined) ({ meta, file } = await openSogUrl(source.url, signal));
+    if (source.meta === undefined) ({ meta, file } = await openSogUrl(source.url, signal, schedule));
     else {
       meta = source.meta;
-      file = sogUrlFiles(source.url, signal);
+      file = sogUrlFiles(source.url, signal, schedule);
     }
   } else {
     if (source.blob.size > MAX_FILE_BYTES) throw new SceneAssetError('too_large', 'SOG exceeds 500 MiB.');

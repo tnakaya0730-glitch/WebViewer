@@ -1,0 +1,381 @@
+{
+  "capturedAt": "2026-11-30T11:05:00.888Z",
+  "integrated": {
+    "caps": {
+      "hostModeRequested": "worker",
+      "hostModeActual": "worker",
+      "limitsMode": "default",
+      "powerPreference": "low",
+      "supported": true,
+      "isFallbackAdapter": false,
+      "crossOriginIsolated": true,
+      "userAgent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/158.0.0.0 Safari/537.36",
+      "adapterInfo": {
+        "vendor": "nvidia",
+        "architecture": "blackwell",
+        "device": "",
+        "description": "",
+        "subgroupMinSize": 32,
+        "subgroupMaxSize": 32,
+        "isFallbackAdapter": false
+      },
+      "requestedFeatures": [
+        "timestamp-query",
+        "subgroups",
+        "shader-f16",
+        "indirect-first-instance",
+        "texture-compression-bc",
+        "float32-blendable",
+        "float32-filterable"
+      ],
+      "enabledFeatures": [
+        "float32-blendable",
+        "texture-compression-bc",
+        "shader-f16",
+        "timestamp-query",
+        "core-features-and-limits",
+        "float32-filterable",
+        "indirect-first-instance",
+        "subgroups"
+      ],
+      "limits": {
+        "maxTextureDimension1D": 8192,
+        "maxTextureDimension2D": 8192,
+        "maxTextureDimension3D": 2048,
+        "maxTextureArrayLayers": 256,
+        "maxBindGroups": 4,
+        "maxBindGroupsPlusVertexBuffers": 24,
+        "maxBindingsPerBindGroup": 1000,
+        "maxDynamicUniformBuffersPerPipelineLayout": 8,
+        "maxDynamicStorageBuffersPerPipelineLayout": 4,
+        "maxSampledTexturesPerShaderStage": 16,
+        "maxSamplersPerShaderStage": 16,
+        "maxStorageBuffersPerShaderStage": 8,
+        "maxStorageTexturesPerShaderStage": 4,
+        "maxUniformBuffersPerShaderStage": 12,
+        "maxUniformBufferBindingSize": 65536,
+        "maxStorageBufferBindingSize": 134217728,
+        "minUniformBufferOffsetAlignment": 256,
+        "minStorageBufferOffsetAlignment": 256,
+        "maxVertexBuffers": 8,
+        "maxBufferSize": 268435456,
+        "maxVertexAttributes": 16,
+        "maxVertexBufferArrayStride": 2048,
+        "maxInterStageShaderVariables": 16,
+        "maxColorAttachments": 8,
+        "maxColorAttachmentBytesPerSample": 32,
+        "maxComputeWorkgroupStorageSize": 16384,
+        "maxComputeInvocationsPerWorkgroup": 256,
+        "maxComputeWorkgroupSizeX": 256,
+        "maxComputeWorkgroupSizeY": 256,
+        "maxComputeWorkgroupSizeZ": 64,
+        "maxComputeWorkgroupsPerDimension": 65535
+      },
+      "timestampQuerySupported": true,
+      "preferredCanvasFormat": "bgra8unorm",
+      "compressedTextureFormat": "bc7-rgba-unorm",
+      "decoders": {
+        "laz": {
+          "status": "available"
+        },
+        "draco": {
+          "status": "available"
+        },
+        "meshopt": {
+          "status": "available"
+        },
+        "sog": {
+          "status": "available"
+        },
+        "ktx2": {
+          "status": "available"
+        }
+      }
+    },
+    "budget": {
+      "physicalBytes": 291235600,
+      "vramBudgetBytes": 536870912,
+      "pointOccupancyRatio": 0.1669921875,
+      "meshOccupancyRatio": 0.7634408602150538,
+      "residentPointNodes": 102,
+      "renderedPoints": 997956,
+      "pointDatasetTotal": 100000000,
+      "residentMeshTiles": 85,
+      "renderedMeshParts": 50000,
+      "meshDrawCalls": 213,
+      "loadQueueLength": 0,
+      "lruEvictionsTotal": 0,
+      "lruEvictionsPerSec": 0,
+      "uploadBytesThisFrame": 458640,
+      "bundleRecordCount": 20,
+      "bundleReuseRatio": 0.3939393939393939,
+      "chunkTableUsed": 187,
+      "chunkTableCapacity": 16384,
+      "arenaReallocationCount": 0,
+      "textureLayersUsed": 0,
+      "textureLayersCapacity": 0,
+      "compressedTextureLayersUsed": 0,
+      "compressedTextureLayersCapacity": 0,
+      "externalTilesetsExpanded": 0,
+      "externalTilesetMaxDepth": 0,
+      "externalTilesetFailures": 0
+    },
+    "vram": {
+      "totalBytes": 278947600,
+      "byCategory": {
+        "pick": 66860,
+        "overlay": 245760,
+        "uniform": 192,
+        "chunk-table": 1048672,
+        "metrics": 512,
+        "scene-points": 100663296,
+        "scene-mesh": 105747916,
+        "scene-texture": 4,
+        "splat-work": 25331956,
+        "splat-arena": 33554432,
+        "render-target": 12288000
+      }
+    },
+    "errors": 0
+  },
+  "streamedSog12m": {
+    "ev": {
+      "ok": true,
+      "name": "http://127.0.0.1:55204/fixtures/phase1c/synthetic-lod-meta.json",
+      "layerId": "sog-12m",
+      "legacy": false,
+      "bounds": {
+        "min": [
+          0,
+          -60,
+          -0.25
+        ],
+        "max": [
+          124,
+          0,
+          0.25
+        ]
+      },
+      "parseMs": 24.025000005960464,
+      "format": "streamed-sog",
+      "formatVersion": "streamed-sog-v1",
+      "splatCount": 12000000,
+      "compression": [
+        "webp"
+      ]
+    },
+    "reallocDelta": 0,
+    "splat": {
+      "totalSplats": 638276,
+      "visibleSplats": 344107,
+      "culledSplats": 294169,
+      "quadAreaPx": 5101616,
+      "overdrawRatio": 8.856972222222222,
+      "actualShDegree": 0,
+      "sortsPerSec": 13,
+      "sortSkipRatio": 0.21052631578947367,
+      "sortMs": 0.134656,
+      "uploadMs": null,
+      "orderStalenessFrames": 0,
+      "loadedAssetName": "http://127.0.0.1:55204/fixtures/phase1c/synthetic-lod-meta.json",
+      "datasetTotalSplats": 12000000,
+      "residentPages": 115,
+      "activePages": 82,
+      "streamingEvictionsTotal": 141,
+      "cutoversTotal": 49,
+      "ancestorDescendantOverlaps": 0,
+      "pendingRetirePages": 0,
+      "logicalSlotsInUse": 115,
+      "refineBlockedByBudget": 13,
+      "sortBackend": "gpu",
+      "splatUploadBytesThisFrame": 0
+    },
+    "budget": {
+      "physicalBytes": 313489536,
+      "vramBudgetBytes": 536870912,
+      "arenaReallocationCount": 1,
+      "pointOccupancyRatio": 0,
+      "meshOccupancyRatio": 0,
+      "residentPointNodes": 0,
+      "renderedPoints": 0,
+      "pointDatasetTotal": 0,
+      "residentMeshTiles": 0,
+      "renderedMeshParts": 0,
+      "meshDrawCalls": 0,
+      "loadQueueLength": 0,
+      "lruEvictionsTotal": 0,
+      "lruEvictionsPerSec": 0,
+      "uploadBytesThisFrame": 0,
+      "bundleRecordCount": 0,
+      "bundleReuseRatio": 0,
+      "chunkTableUsed": 0,
+      "chunkTableCapacity": 0,
+      "textureLayersUsed": 0,
+      "textureLayersCapacity": 0,
+      "compressedTextureLayersUsed": 0,
+      "compressedTextureLayersCapacity": 0,
+      "externalTilesetsExpanded": 0,
+      "externalTilesetMaxDepth": 0,
+      "externalTilesetFailures": 0
+    },
+    "vram": {
+      "totalBytes": 301201536,
+      "byCategory": {
+        "pick": 66860,
+        "overlay": 245760,
+        "uniform": 192,
+        "chunk-table": 1048672,
+        "metrics": 512,
+        "scene-points": 100663296,
+        "scene-mesh": 105747916,
+        "scene-texture": 4,
+        "render-target": 12288000,
+        "splat-work": 47585892,
+        "splat-arena": 33554432
+      }
+    },
+    "errors": 0
+  },
+  "ktx2Bc7": {
+    "events": [
+      {
+        "ok": true,
+        "name": "http://127.0.0.1:55204/fixtures/phase1c/uastc-mask.glb",
+        "layerId": "uastc-mask",
+        "legacy": false,
+        "bounds": {
+          "min": [
+            -1,
+            -1,
+            0
+          ],
+          "max": [
+            1,
+            1,
+            0
+          ]
+        },
+        "parseMs": 57.110000014305115,
+        "format": "glb",
+        "formatVersion": "glb-2.0",
+        "compression": [
+          "ktx2"
+        ],
+        "textureCount": 1
+      },
+      {
+        "ok": true,
+        "name": "http://127.0.0.1:55204/fixtures/phase1c/etc1s-512.glb",
+        "layerId": "etc1s-512",
+        "legacy": false,
+        "bounds": {
+          "min": [
+            -1,
+            -1,
+            0
+          ],
+          "max": [
+            1,
+            1,
+            0
+          ]
+        },
+        "parseMs": 5.225000023841858,
+        "format": "glb",
+        "formatVersion": "glb-2.0",
+        "compression": [
+          "ktx2"
+        ],
+        "textureCount": 1
+      },
+      {
+        "ok": true,
+        "name": "http://127.0.0.1:55204/fixtures/phase1c/uastc-1024.glb",
+        "layerId": "uastc-1024",
+        "legacy": false,
+        "bounds": {
+          "min": [
+            -1,
+            -1,
+            0
+          ],
+          "max": [
+            1,
+            1,
+            0
+          ]
+        },
+        "parseMs": 5.0999999940395355,
+        "format": "glb",
+        "formatVersion": "glb-2.0",
+        "compression": [
+          "ktx2"
+        ],
+        "textureCount": 1
+      }
+    ],
+    "decoders": {
+      "laz": {
+        "status": "available"
+      },
+      "draco": {
+        "status": "available"
+      },
+      "meshopt": {
+        "status": "available"
+      },
+      "sog": {
+        "status": "ready",
+        "initMs": 1.3700000047683716
+      },
+      "ktx2": {
+        "status": "ready",
+        "initMs": 45.07499998807907
+      }
+    },
+    "compressedTextureFormat": "bc7-rgba-unorm",
+    "budget": {
+      "physicalBytes": 299113644,
+      "vramBudgetBytes": 536870912,
+      "pointOccupancyRatio": 0,
+      "meshOccupancyRatio": 0.015706806282722512,
+      "residentPointNodes": 0,
+      "renderedPoints": 0,
+      "pointDatasetTotal": 0,
+      "residentMeshTiles": 3,
+      "renderedMeshParts": 3,
+      "meshDrawCalls": 3,
+      "loadQueueLength": 0,
+      "lruEvictionsTotal": 0,
+      "lruEvictionsPerSec": 0,
+      "uploadBytesThisFrame": 0,
+      "bundleRecordCount": 21,
+      "bundleReuseRatio": 0.4,
+      "chunkTableUsed": 3,
+      "chunkTableCapacity": 16384,
+      "arenaReallocationCount": 1,
+      "textureLayersUsed": 0,
+      "textureLayersCapacity": 0,
+      "compressedTextureLayersUsed": 3,
+      "compressedTextureLayersCapacity": 191,
+      "externalTilesetsExpanded": 0,
+      "externalTilesetMaxDepth": 0,
+      "externalTilesetFailures": 0
+    },
+    "vram": {
+      "totalBytes": 286825644,
+      "byCategory": {
+        "pick": 66860,
+        "overlay": 245760,
+        "uniform": 192,
+        "chunk-table": 1048672,
+        "metrics": 512,
+        "scene-points": 100663296,
+        "scene-mesh": 105747916,
+        "scene-texture": 66764436,
+        "render-target": 12288000
+      }
+    },
+    "errors": 0
+  }
+}

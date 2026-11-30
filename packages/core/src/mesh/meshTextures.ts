@@ -1,10 +1,20 @@
 import type { GpuResourceTracker } from '../gpu/resourceTracker';
 import { closeMeshBitmaps, MESH_TEXTURE_SIZE, type DecodedMesh, type MeshImage } from './meshGeometry';
+import { selectCompressedTextureFormat } from '../workers/ktx2Decoder';
 
 const mipLevels = 10;
 const tableSlots = 4096;
 const entryBytes = 32;
 export const textureLayerBytes = Math.round(MESH_TEXTURE_SIZE ** 2 * 4 * (1 - 0.25 ** mipLevels) / 0.75);
+export const compressedTextureLayerBytes = 349_552;
+type Kind = MeshImage['kind'];
+interface Atlas {
+  texture: GPUTexture;
+  view: GPUTextureView;
+  free: number[];
+  capacity: number;
+  active: boolean;
+}
 const mipSource = `
 @group(0) @binding(0) var image: texture_2d<f32>;
 @group(0) @binding(1) var linearSampler: sampler;
@@ -20,7 +30,9 @@ const mipSource = `
 interface Reservation {
   materials: number[];
   bytes: number;
-  upload(): void;
+  rgba: boolean;
+  compressed: boolean;
+  upload(budget: number): number;
   activate(): void;
   release(): void;
   warning?: string;
@@ -28,25 +40,24 @@ interface Reservation {
 
 export class MeshTextures {
   private readonly freeMaterials = Array.from({ length: tableSlots }, (_, i) => tableSlots - i - 1);
-  private readonly freeLayers: number[] = [];
-  private atlas: GPUTexture | undefined;
-  private loading: Promise<void> | undefined;
+  private readonly atlases: Partial<Record<Kind, Atlas>> = {};
+  private allocating = Promise.resolve();
   private mipPipeline: GPURenderPipeline | undefined;
-  private active = false;
+  private readonly dummyView: GPUTextureView;
+  private dummyUsers = 2;
   private disposed = false;
   private warned = false;
   readonly sampler: GPUSampler;
 
   private constructor(private readonly device: GPUDevice, private readonly tracker: GpuResourceTracker,
-    readonly table: GPUBuffer, private readonly dummy: GPUTexture, private readonly capacity: number,
+    readonly table: GPUBuffer, private readonly dummy: GPUTexture, private readonly budgetBytes: number,
     private readonly changed: () => void) {
     this.sampler = device.createSampler({ minFilter: 'linear', magFilter: 'linear', mipmapFilter: 'linear' });
+    this.dummyView = dummy.createView({ dimension: '2d-array' });
     device.queue.writeTexture({ texture: dummy }, Uint8Array.of(255, 255, 255, 255), {}, [1, 1, 1]);
   }
 
   static async create(device: GPUDevice, tracker: GpuResourceTracker, budgetMb: number, changed: () => void): Promise<MeshTextures> {
-    const maxLayers = Math.min(256, device.limits.maxTextureArrayLayers);
-    const capacity = Math.min(maxLayers, Math.max(16, Math.floor(budgetMb * 0.125 / 1.333)));
     const table = await tracker.createBuffer({
       label: 'Mesh material table', size: tableSlots * entryBytes,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
@@ -56,35 +67,53 @@ export class MeshTextures {
         label: 'Mesh texture placeholder', format: 'rgba8unorm', size: [1, 1, 1],
         usage: GPUTextureUsage.COPY_DST | GPUTextureUsage.TEXTURE_BINDING,
       }, 'scene-texture', 4);
-      return new MeshTextures(device, tracker, table, dummy, capacity, changed);
+      return new MeshTextures(device, tracker, table, dummy, Math.floor(budgetMb * 1024 * 1024 * 0.125), changed);
     } catch (error) {
       tracker.destroy(table);
       throw error;
     }
   }
 
-  get used(): number { return this.atlas ? this.capacity - this.freeLayers.length : 0; }
-  get layerCapacity(): number { return this.atlas ? this.capacity : 0; }
-  get textureView(): GPUTextureView { return (this.active ? this.atlas! : this.dummy).createView({ dimension: '2d-array' }); }
+  used(kind: Kind): number {
+    const atlas = this.atlases[kind];
+    return atlas ? atlas.capacity - atlas.free.length : 0;
+  }
+  capacity(kind: Kind): number { return this.atlases[kind]?.capacity ?? 0; }
+  view(kind: Kind): GPUTextureView {
+    const atlas = this.atlases[kind];
+    return atlas?.active ? atlas.view : this.dummyView;
+  }
 
-  async prepare(): Promise<void> {
-    if (this.disposed || this.atlas) return;
-    this.loading ??= (async () => {
-      const module = this.device.createShaderModule({ code: mipSource, label: 'Mesh texture mipmaps' });
-      const pipeline = await this.device.createRenderPipelineAsync({
-        layout: 'auto', vertex: { module }, fragment: { module, targets: [{ format: 'rgba8unorm' }] },
-      });
+  prepare(kind: Kind): Promise<void> {
+    if (this.disposed || this.atlases[kind]) return Promise.resolve();
+    const allocate = this.allocating.then(async () => {
+      if (this.disposed || this.atlases[kind]) return;
+      const rgba = kind === 'rgba';
+      const format = rgba ? 'rgba8unorm' : selectCompressedTextureFormat(this.device.features);
+      if (!format) throw new Error('Compressed textures are unavailable on this device.');
+      const layerBytes = rgba ? textureLayerBytes : compressedTextureLayerBytes;
+      const other = this.atlases[rgba ? 'compressed' : 'rgba'];
+      const remaining = this.budgetBytes - (other?.capacity ?? 0) * (rgba ? compressedTextureLayerBytes : textureLayerBytes);
+      const capacity = Math.min(this.device.limits.maxTextureArrayLayers, Math.max(other ? (rgba ? 16 : 32) : 1,
+        Math.floor(remaining / layerBytes)));
+      if (rgba) {
+        const module = this.device.createShaderModule({ code: mipSource, label: 'Mesh texture mipmaps' });
+        this.mipPipeline = await this.device.createRenderPipelineAsync({
+          layout: 'auto', vertex: { module }, fragment: { module, targets: [{ format }] },
+        });
+      }
       if (this.disposed) return;
-      const atlas = await this.tracker.createTexture({
-        label: 'Mesh base-color array', size: [MESH_TEXTURE_SIZE, MESH_TEXTURE_SIZE, this.capacity], mipLevelCount: mipLevels,
-        format: 'rgba8unorm', usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_DST | GPUTextureUsage.TEXTURE_BINDING,
-      }, 'scene-texture', this.capacity * textureLayerBytes);
-      if (this.disposed) { this.tracker.destroy(atlas); return; }
-      this.mipPipeline = pipeline;
-      this.atlas = atlas;
-      for (let i = this.capacity - 1; i >= 0; i--) this.freeLayers.push(i);
-    })().finally(() => { this.loading = undefined; });
-    await this.loading;
+      const texture = await this.tracker.createTexture({
+        label: rgba ? 'Mesh base-color array' : 'Mesh compressed base-color array',
+        size: [MESH_TEXTURE_SIZE, MESH_TEXTURE_SIZE, capacity], mipLevelCount: mipLevels,
+        format, usage: GPUTextureUsage.COPY_DST | GPUTextureUsage.TEXTURE_BINDING | (rgba ? GPUTextureUsage.RENDER_ATTACHMENT : 0),
+      }, 'scene-texture', capacity * layerBytes);
+      if (this.disposed) { this.tracker.destroy(texture); return; }
+      this.atlases[kind] = { texture, capacity, active: false, view: texture.createView({ dimension: '2d-array' }),
+        free: Array.from({ length: capacity }, (_, i) => capacity - i - 1) };
+    });
+    this.allocating = allocate.catch(() => {});
+    return allocate;
   }
 
   reserve(mesh: DecodedMesh): Reservation {
@@ -103,8 +132,8 @@ export class MeshTextures {
       slots.push(slot);
       const { image } = material;
       let layer = -1;
-      if (image?.bitmap) {
-        layer = layers.get(image) ?? this.freeLayers.pop() ?? -1;
+      if (image && (image.kind === 'compressed' || image.bitmap)) {
+        layer = layers.get(image) ?? this.atlases[image.kind]?.free.pop() ?? -1;
         if (layer < 0) warn();
         layers.set(image, layer);
       }
@@ -112,39 +141,68 @@ export class MeshTextures {
       material.uvOffset.forEach((value, i) => bytes.setFloat32(i * 4, value, true));
       material.uvScale.forEach((value, i) => bytes.setFloat32(8 + i * 4, value, true));
       bytes.setInt32(16, layer, true);
-      bytes.setUint32(20, material.flags, true);
+      bytes.setUint32(20, material.flags | (layer >= 0 && image?.kind === 'compressed' ? 128 : 0), true);
       bytes.setFloat32(24, material.alphaCutoff, true);
       this.device.queue.writeBuffer(this.table, slot * entryBytes, bytes);
       return slot;
     });
-    const writes = [...layers].filter(([, layer]) => layer >= 0);
+    const writes = [...layers].filter(([, layer]) => layer >= 0).map(([image, layer]) => ({
+      image, layer, bytes: image.kind === 'compressed' ? compressedTextureLayerBytes : textureLayerBytes,
+    }));
     let uploaded = 0;
     return {
-      materials, bytes: writes.length * textureLayerBytes, warning,
-      upload: () => {
-        const [image, layer] = writes[uploaded++]!;
-        const bitmap = image.bitmap!;
-        try { this.upload(bitmap, layer); }
-        finally { bitmap.close(); image.bitmap = undefined; }
+      materials, bytes: writes.reduce((sum, write) => sum + write.bytes, 0), warning,
+      rgba: writes.some(({ image }) => image.kind === 'rgba'),
+      compressed: writes.some(({ image }) => image.kind === 'compressed'),
+      upload: (budget) => {
+        let bytes = 0;
+        while (uploaded < writes.length) {
+          const write = writes[uploaded]!;
+          if (write.bytes > budget - bytes) break;
+          const { image, layer } = write;
+          if (image.kind === 'compressed') this.uploadCompressed(image, layer);
+          else {
+            const bitmap = image.bitmap!;
+            try { this.uploadRgba(bitmap, layer); }
+            finally { bitmap.close(); image.bitmap = undefined; }
+          }
+          uploaded++;
+          bytes += write.bytes;
+        }
+        return bytes;
       },
       activate: () => {
-        if (writes.length && !this.active && this.atlas) {
-          this.active = true;
+        for (const { image } of writes) {
+          const atlas = this.atlases[image.kind]!;
+          if (atlas.active) continue;
+          atlas.active = true;
           this.changed();
-          this.tracker.destroy(this.dummy);
+          if (--this.dummyUsers === 0) this.tracker.destroy(this.dummy);
         }
         closeMeshBitmaps(mesh);
       },
       release: () => {
         closeMeshBitmaps(mesh);
-        for (const [, layer] of writes) this.freeLayers.push(layer);
+        for (const { image, layer } of writes) this.atlases[image.kind]!.free.push(layer);
         for (const slot of slots) this.freeMaterials.push(slot);
       },
     };
   }
 
-  private upload(bitmap: ImageBitmap, layer: number): void {
-    const atlas = this.atlas!, pipeline = this.mipPipeline!;
+  private uploadCompressed(image: Extract<MeshImage, { kind: 'compressed' }>, layer: number): void {
+    const { texture } = this.atlases.compressed!;
+    if (image.format !== texture.format || image.width !== MESH_TEXTURE_SIZE || image.height !== MESH_TEXTURE_SIZE ||
+        image.mipLevels.length !== mipLevels) throw new Error('Compressed image does not match the mesh atlas.');
+    for (const [mipLevel, bytes] of image.mipLevels.entries()) {
+      const blocks = Math.ceil((MESH_TEXTURE_SIZE >> mipLevel) / 4);
+      if (bytes.byteLength !== blocks ** 2 * 16) throw new Error('Invalid compressed mesh mip size.');
+      this.device.queue.writeTexture({ texture, mipLevel, origin: [0, 0, layer] }, bytes,
+        { bytesPerRow: blocks * 16 }, [blocks * 4, blocks * 4, 1]);
+    }
+  }
+
+  private uploadRgba(bitmap: ImageBitmap, layer: number): void {
+    const atlas = this.atlases.rgba!.texture, pipeline = this.mipPipeline!;
     this.device.queue.copyExternalImageToTexture({ source: bitmap },
       { texture: atlas, origin: [0, 0, layer], premultipliedAlpha: false }, [MESH_TEXTURE_SIZE, MESH_TEXTURE_SIZE]);
     const encoder = this.device.createCommandEncoder({ label: 'Mesh base-color mipmaps' });
@@ -167,8 +225,8 @@ export class MeshTextures {
 
   dispose(): void {
     this.disposed = true;
-    if (this.atlas) this.tracker.destroy(this.atlas);
-    this.tracker.destroy(this.dummy);
+    for (const atlas of Object.values(this.atlases)) this.tracker.destroy(atlas.texture);
+    if (this.dummyUsers) this.tracker.destroy(this.dummy);
     this.tracker.destroy(this.table);
   }
 }
