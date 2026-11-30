@@ -7,7 +7,7 @@ import { createOcclusionBoxes, createSyntheticCityHlod } from '../mesh/synthetic
 import { createSyntheticPointOctree } from '../pointcloud/syntheticPointOctree';
 import type { Bounds } from '../scene/layerTransform';
 import type {
-  CapabilityReport, FrameTelemetry, SchedulerState, ViewerCommand, ViewerSettings,
+  AssetFormat, AssetLoadEvent, CapabilityReport, FrameTelemetry, SchedulerState, ViewerCommand, ViewerSettings,
 } from '../api/types';
 import { Camera64 } from '../camera/camera64';
 import { emptyCapabilities, errorMessage, requestDevice, type DeviceOptions } from '../gpu/device';
@@ -16,20 +16,35 @@ import { emptyPasses, Renderer, type GpuCanvasSurface, type RenderedFrame } from
 import { normalizeBenchmark, OrbitBenchmark } from '../metrics/benchmark';
 import { RollingStats } from '../metrics/rollingStats';
 import { resetSyntheticCamera } from '../scene/syntheticScenes';
-import { loadSplatFile, SplatLoadError } from '../splat/loaders';
 import { createSyntheticSplats, isSplatScene, type SplatDataset } from '../splat/syntheticSplats';
 import { RenderScheduler } from '../scheduler/renderScheduler';
 import type { HostEvents, RenderHost } from './renderHost';
-import { SceneAssetError } from '../scene/assetError';
+import { boundedResponse, fetchAsset, SceneAssetError } from '../scene/assetError';
+import { formatFromName } from '../scene/assetFormat';
 import { boundingSphere } from '../scene/streamingGeometry';
 import type { SceneAssets } from '../scene/streamingScene';
 import type { MeshNode } from '../mesh/tilesetLoader';
 import { FeatureIds } from '../mesh/featureState';
-import { resolveCopcColorShift, type LazChunkDecoder } from '../pointcloud/copcLoader';
+import { resolveCopcColorShift, type CopcSource, type LazChunkDecoder } from '../pointcloud/copcLoader';
+import type { Vec3 } from '../scene/streamingGeometry';
 import { DecodePool } from '../workers/decode';
 
 const rateWindowMs = 250;
 const reportIntervalMs = 250;
+const glbLimit = 128 * 1024 * 1024;
+const splatLimit = 500 * 1024 * 1024;
+
+function assetMetadata(dataset: LayerData | undefined, format?: AssetFormat): Partial<AssetLoadEvent> {
+  if (!dataset || !format) return { format };
+  if ('root' in dataset) return { format, formatVersion: 'copc-1.0', compression: ['laz'] };
+  if ('pageChunks' in dataset) return { format, formatVersion: dataset.formatVersion, splatCount: dataset.count,
+    compression: format === 'spz' ? ['gzip'] : format === 'sog' || format === 'streamed-sog' ? ['webp'] : undefined };
+  if (dataset.content?.kind === 'decoded') {
+    const { compression, textureCount, warning } = dataset.content.mesh;
+    return { format, formatVersion: 'glb-2.0', compression, textureCount, warning };
+  }
+  return { format, formatVersion: dataset.formatVersion };
+}
 
 export class RenderEngine implements RenderHost {
   private capabilityReport: CapabilityReport;
@@ -45,8 +60,10 @@ export class RenderEngine implements RenderHost {
   private viewer: ViewerState;
   private readonly animator: CameraAnimator;
   private readonly picks: PickQueue;
-  private readonly objectUrls = new Map<string, string>();
   private readonly additionalLoads = new Map<string, AbortController>();
+  private readonly streamedSogs = new Map<string, { handle: number; level: number; name: string; update?: AbortController }>();
+  private sogIdle: ReturnType<typeof setTimeout> | undefined;
+  private splatLoad: AbortController | undefined;
   private readonly syntheticSplats = new Map<string, { count: number; degree: number }>();
   private readonly scheduler = new RenderScheduler();
   private readonly stats = new RollingStats();
@@ -98,8 +115,12 @@ export class RenderEngine implements RenderHost {
     private readonly assetBaseUrl = globalThis.location.href,
     private readonly laz?: LazChunkDecoder,
   ) {
-    this.decoder = new DecodePool(decodePorts);
-    this.capabilityReport = emptyCapabilities(options);
+    this.decoder = new DecodePool(decodePorts, () => {
+      if (this.disposed) return;
+      this.capabilityReport = { ...this.capabilityReport, decoders: { ...this.decoder.capabilities } };
+      this.events.capabilities(this.capabilityReport);
+    }, laz);
+    this.capabilityReport = { ...emptyCapabilities(options), decoders: { ...this.decoder.capabilities } };
     resetSyntheticCamera(this.camera, settings);
     this.lastCameraPose = this.camera.snapshot();
     this.viewer = createViewerState(settings, this.lastCameraPose);
@@ -169,10 +190,11 @@ export class RenderEngine implements RenderHost {
         this.syntheticSplats.delete(id);
       }
     }
-    for (const [id, url] of this.objectUrls) {
+    for (const [id, entry] of this.streamedSogs) {
       if (!this.viewer.snapshot.layers.some((entry) => entry.id === id)) {
-        URL.revokeObjectURL(url);
-        this.objectUrls.delete(id);
+        entry.update?.abort();
+        this.decoder.releaseManifest(entry.handle);
+        this.streamedSogs.delete(id);
       }
     }
     if (priorSort !== this.layers.sortRevision) this.sortRevision++;
@@ -270,6 +292,7 @@ export class RenderEngine implements RenderHost {
         break;
       case 'clearLoadedSplat':
         this.loadRevision++;
+        this.splatLoad?.abort();
         this.syncPresets();
         if (previous.legacy.splats) {
           if (isSplatScene(this.settings.scene)) this.resetCamera(this.settings);
@@ -360,6 +383,39 @@ export class RenderEngine implements RenderHost {
     this.lastCameraPose = next;
     this.cameraCommitAt = performance.now() + 180;
     this.events.cameraChange(next);
+    this.queueSogSelection();
+  }
+
+  private queueSogSelection(): void {
+    if (!this.streamedSogs.size) return;
+    clearTimeout(this.sogIdle);
+    this.sogIdle = setTimeout(() => {
+      this.sogIdle = undefined;
+      if (this.animator.active || this.benchmark) return;
+      for (const [id, entry] of this.streamedSogs) {
+        if (this.viewer.snapshot.layers.find((layer) => layer.id === id)?.visible === false) continue;
+        const controller = new AbortController();
+        entry.update = controller;
+        void this.decoder.decode({ type: 'streamed-splat', handle: entry.handle, current: entry.level,
+          ...this.sogView() }, controller.signal).then(({ level, dataset }) => {
+          if (!dataset || controller.signal.aborted || this.disposed || this.streamedSogs.get(id) !== entry) return;
+          entry.level = level;
+          this.setLayerData(id, dataset);
+          this.scheduler.invalidate('data', performance.now());
+          this.schedule();
+        }).catch((error: unknown) => {
+          if (controller.signal.aborted || this.disposed) return;
+          this.events.assetLoad({ ok: false, name: entry.name, layerId: id, legacy: false, format: 'streamed-sog',
+            code: error instanceof SceneAssetError ? error.code : 'bad_header', message: errorMessage(error) });
+        }).finally(() => { if (entry.update === controller) entry.update = undefined; });
+      }
+    }, 500);
+    for (const entry of this.streamedSogs.values()) entry.update?.abort();
+  }
+
+  private sogView(): { camera: Vec3; focalPixels: number } {
+    const p = this.camera.position;
+    return { camera: [p[0]!, p[1]!, p[2]!], focalPixels: this.height / (2 * Math.tan(this.camera.fovYRad / 2)) };
   }
 
   private settleCamera(state: SchedulerState, now: number): void {
@@ -379,7 +435,8 @@ export class RenderEngine implements RenderHost {
   private setLayerData(id: string, dataset: LayerData, warning?: string, verticalDatum?: LayerLoadPatch['verticalDatum']) {
     this.layers.setDataset(id, dataset);
     const bounds = 'root' in dataset ? dataset.root.bounds : dataset.bounds;
-    this.applyPatch({ layer: { id, status: 'ready', bounds, verticalDatum, ...(warning ? { error: warning } : {}) } });
+    const kind = 'root' in dataset ? 'points' : 'pageChunks' in dataset ? 'splats' : 'mesh';
+    this.applyPatch({ layer: { id, status: 'ready', bounds, kind, verticalDatum, ...(warning ? { error: warning } : {}) } });
   }
 
   private presetMesh(settings: ViewerSettings): MeshNode {
@@ -435,36 +492,43 @@ export class RenderEngine implements RenderHost {
     this.additionalLoads.set(id, controller);
     const started = performance.now();
     const name = source.type === 'file' ? source.name : source.type === 'url' ? source.url : source.preset;
+    let format: AssetFormat | undefined;
     try {
       let dataset: LayerData;
       if (source.type === 'synthetic') {
         if (kind === 'splats') this.syntheticSplats.set(id, { count: this.settings.splatCount, degree: this.settings.splatShDegree });
         dataset = kind === 'points' ? createSyntheticPointOctree() : kind === 'mesh' ? createSyntheticCityHlod()
           : createSyntheticSplats(this.settings.splatCount, this.settings.splatShDegree);
-      } else if (source.type === 'file') {
-        if (kind === 'points') {
-          const url = URL.createObjectURL(source.file);
-          this.objectUrls.set(id, url);
-          dataset = await this.decoder.decode({ type: 'copc', url }, signal);
-          if (this.laz) await resolveCopcColorShift(dataset, this.laz, signal);
-        } else {
-          dataset = kind === 'splats' ? await loadSplatFile(source.name, source.file) : await this.decodeGlb(source.name, source.file, signal);
-        }
       } else {
-        const url = new URL(source.url, this.assetBaseUrl);
-        if (kind === 'splats') {
-          const response = await fetch(url, { signal });
-          if (!response.ok) throw new SceneAssetError('network', 'Could not load the splat asset.');
-          dataset = await loadSplatFile(decodeURIComponent(url.pathname.split('/').at(-1) || ''), await response.blob());
-        } else if (kind === 'points') {
-          dataset = await this.decoder.decode({ type: 'copc', url: url.href }, signal);
-          if (this.laz) await resolveCopcColorShift(dataset, this.laz, signal);
-        } else if (/\.glb$/i.test(url.pathname)) {
-          const response = await fetch(url, { signal });
-          if (!response.ok) throw new SceneAssetError('network', 'Could not load the GLB asset.');
-          dataset = await this.decodeGlb(url.href, await response.blob(), signal, url.href);
+        const url = source.type === 'url' ? new URL(source.url, this.assetBaseUrl) : undefined;
+        const path = url?.pathname ?? name;
+        const file = source.type === 'file' ? source.file : undefined;
+        format = source.formatHint ?? formatFromName(path);
+        if (/\.json$/i.test(path) || format === 'streamed-sog' || format === '3dtiles' || (!format && url && kind === 'mesh')) {
+          const manifest = await this.decoder.decode({
+            type: 'manifest', source: file ? { blob: file } : { url: url!.href }, name, ...this.sogView(),
+          }, signal);
+          format = manifest.format;
+          dataset = manifest.dataset;
+          if (manifest.format === 'streamed-sog') {
+            const { handle, level } = manifest;
+            if (this.disposed || signal.aborted) {
+              this.decoder.releaseManifest(handle);
+              return;
+            }
+            this.streamedSogs.set(id, { handle, level, name });
+          }
+        } else if (format === 'copc') {
+          dataset = await this.readCopc(file ? { kind: 'blob', blob: file } : { kind: 'url', url: url!.href }, signal);
+        } else if (format === 'glb') {
+          const response = url ? await fetchAsset(url.href, signal) : undefined;
+          const base = response?.url || url?.href;
+          dataset = await this.decodeGlb(name, file ?? await boundedResponse(response!, glbLimit, signal), signal, base);
+        } else if (format === 'ply' || format === 'spz' || format === 'sog') {
+          const payload = file ?? (format === 'sog' ? await boundedResponse(await fetchAsset(url!.href, signal), splatLimit, signal) : undefined);
+          dataset = await this.decoder.decode({ type: 'splat', name, format, source: payload ? { blob: payload } : { url: url!.href } }, signal);
         } else {
-          dataset = await this.decoder.decode({ type: 'tileset', url: url.href }, signal);
+          throw new SceneAssetError('unsupported_format', 'Unrecognized asset format.');
         }
       }
       if (this.disposed || signal.aborted) return;
@@ -474,27 +538,30 @@ export class RenderEngine implements RenderHost {
         this.animator.cancel();
         this.focusBounds(bounds, 350, id, performance.now());
       }
-      this.events.assetLoad({ ok: true, name, layerId: id, legacy: false, bounds: bounds ?? undefined, parseMs: performance.now() - started });
+      this.events.assetLoad({ ok: true, name, layerId: id, legacy: false, bounds: bounds ?? undefined,
+        parseMs: performance.now() - started, ...assetMetadata(dataset, format) });
       this.scheduler.invalidate('data', performance.now());
       this.schedule();
     } catch (error) {
       if (this.disposed || signal.aborted) return;
       const message = errorMessage(error);
-      const url = this.objectUrls.get(id);
-      if (url) {
-        URL.revokeObjectURL(url);
-        this.objectUrls.delete(id);
-      }
       this.applyPatch({ layer: { id, status: 'error', error: message } });
-      this.events.assetLoad({ ok: false, name, layerId: id, legacy: false, code: error instanceof SceneAssetError || error instanceof SplatLoadError ? error.code : 'bad_header', message });
+      this.events.assetLoad({ ok: false, name, layerId: id, legacy: false, format,
+        code: error instanceof SceneAssetError ? error.code : 'bad_header', message });
     } finally {
       if (this.additionalLoads.get(id) === controller) this.additionalLoads.delete(id);
     }
   }
 
-  private async decodeGlb(name: string, file: Blob, signal: AbortSignal, tileUri = 'file:' + name): Promise<MeshNode> {
-    if (!/\.glb(?:[?#]|$)/i.test(name)) throw new SceneAssetError('unsupported_format', 'Expected a .glb file.');
-    const mesh = await this.decoder.decode({ type: 'mesh', chunk: { kind: 'file', tileUri, file },
+  private async readCopc(source: CopcSource, signal: AbortSignal) {
+    const point = await this.decoder.decode({ type: 'copc', source, custom: !!this.laz }, signal);
+    if (this.laz) await resolveCopcColorShift(point, this.laz, signal);
+    return point;
+  }
+
+  private async decodeGlb(name: string, file: Blob, signal: AbortSignal, url?: string): Promise<MeshNode> {
+    const tileUri = url ?? 'file:' + name;
+    const mesh = await this.decoder.decode({ type: 'mesh', chunk: { kind: 'file', tileUri, file, url },
       bounds: { min: [0, 0, 0], max: [0, 0, 0] } }, signal);
     return { id: tileUri, bounds: mesh.bounds, sphere: boundingSphere(mesh.bounds), lodLevel: 0, error: 0,
       content: { kind: 'decoded', mesh, tileUri }, children: [] };
@@ -529,10 +596,10 @@ export class RenderEngine implements RenderHost {
     this.sceneLoads.set(kind, controller);
     const { signal } = controller;
     const name = command.type === 'loadGlbFile' ? command.name : command.url;
+    const format = command.type === 'loadCopcUrl' ? 'copc' : command.type === 'loadGlbFile' ? 'glb' : '3dtiles';
     const startedAt = performance.now();
     try {
       let next: Partial<SceneAssets>;
-      let warning: string | undefined;
       if (command.type === 'loadGlbFile') {
         next = { mesh: await this.decodeGlb(command.name, command.file, signal) };
       } else {
@@ -541,10 +608,7 @@ export class RenderEngine implements RenderHost {
           throw new SceneAssetError('network', 'Invalid asset URL.');
         }
         if (command.type === 'loadCopcUrl') {
-          const point = await this.decoder.decode({ type: 'copc', url }, signal);
-          if (this.laz) await resolveCopcColorShift(point, this.laz, signal);
-          else warning = 'COPC hierarchy loaded. An LAZ decoder is required to render points.';
-          next = { point };
+          next = { point: await this.readCopc({ kind: 'url', url }, signal) };
         } else {
           next = { mesh: await this.decoder.decode({ type: 'tileset', url }, signal) };
         }
@@ -562,12 +626,14 @@ export class RenderEngine implements RenderHost {
       this.sortRevision++;
       this.scheduler.invalidate('data', performance.now());
       this.schedule();
-      this.events.assetLoad({ ok: true, name, layerId: id, legacy: true, bounds, warning, parseMs: performance.now() - startedAt });
+      this.events.assetLoad({ ok: true, name, layerId: id, legacy: true, bounds, parseMs: performance.now() - startedAt,
+        ...assetMetadata(dataset ?? undefined, format) });
     } catch (error) {
       if (!this.disposed && !signal.aborted) {
         const id = this.viewer.legacy[kind === 'mesh' ? 'mesh' : 'points'];
         if (id) this.applyPatch({ layer: { id, status: 'error', error: errorMessage(error) } });
-        this.events.assetLoad({ ok: false, name, layerId: id, legacy: true, code: error instanceof SceneAssetError ? error.code : 'bad_header', message: errorMessage(error) });
+        this.events.assetLoad({ ok: false, name, layerId: id, legacy: true, format,
+          code: error instanceof SceneAssetError ? error.code : 'bad_header', message: errorMessage(error) });
       }
     } finally {
       if (this.sceneLoads.get(kind) === controller) this.sceneLoads.delete(kind);
@@ -576,9 +642,16 @@ export class RenderEngine implements RenderHost {
 
   private async loadAsset(name: string, file: Blob): Promise<void> {
     const revision = ++this.loadRevision;
+    this.splatLoad?.abort();
+    const controller = new AbortController();
+    this.splatLoad = controller;
     const startedAt = performance.now();
+    const format = formatFromName(name);
     try {
-      const data = await loadSplatFile(name, file);
+      if (format !== 'ply' && format !== 'spz' && format !== 'sog') {
+        throw new SceneAssetError('unsupported_format', 'Only .ply, .spz and .sog splat files are supported.');
+      }
+      const data = await this.decoder.decode({ type: 'splat', name, format, source: { blob: file } }, controller.signal);
       if (this.disposed || revision !== this.loadRevision) return;
       const id = this.viewer.legacy.splats;
       if (id) this.setLayerData(id, data);
@@ -593,6 +666,7 @@ export class RenderEngine implements RenderHost {
       const actual = limits ? actualShDegree(requested, data.pageChunks.length, limits) : requested;
       const downgrade = requested > actual ? 'The device arena limit reduced SH3 to SH0.' : undefined;
       this.events.assetLoad({
+        ...assetMetadata(data, format),
         ok: true, name, layerId: id, legacy: true, splatCount: data.count, shDegree, actualShDegree: actual,
         parseMs: performance.now() - startedAt, bounds: data.bounds,
         warning: [data.warning, downgrade].filter(Boolean).join(' ') || undefined,
@@ -602,8 +676,11 @@ export class RenderEngine implements RenderHost {
       const id = this.viewer.legacy.splats;
       if (id) this.applyPatch({ layer: { id, status: 'error', error: errorMessage(error) } });
       this.events.assetLoad({
-        ok: false, name, layerId: id, legacy: true, code: error instanceof SplatLoadError ? error.code : 'bad_header', message: errorMessage(error),
+        ok: false, name, layerId: id, legacy: true, format,
+        code: error instanceof SceneAssetError ? error.code : 'bad_header', message: errorMessage(error),
       });
+    } finally {
+      if (this.splatLoad === controller) this.splatLoad = undefined;
     }
   }
 
@@ -618,8 +695,13 @@ export class RenderEngine implements RenderHost {
     this.animator.cancel();
     for (const controller of this.additionalLoads.values()) controller.abort();
     this.additionalLoads.clear();
-    for (const url of this.objectUrls.values()) URL.revokeObjectURL(url);
-    this.objectUrls.clear();
+    this.splatLoad?.abort();
+    clearTimeout(this.sogIdle);
+    for (const entry of this.streamedSogs.values()) {
+      entry.update?.abort();
+      this.decoder.releaseManifest(entry.handle);
+    }
+    this.streamedSogs.clear();
     this.cancelScheduledFrame();
     if (this.idleReport !== null) clearTimeout(this.idleReport);
     const current = this.renderer;
@@ -633,6 +715,7 @@ export class RenderEngine implements RenderHost {
 
   private async openRenderer(probe: GpuCanvasSurface | null): Promise<CapabilityReport> {
     const { report, device, format } = await requestDevice(this.options);
+    report.decoders = { ...this.decoder.capabilities };
     if (!device || !format) {
       this.lastError = report.reason ?? 'No WebGPU device was available.';
       return report;
@@ -656,8 +739,13 @@ export class RenderEngine implements RenderHost {
         },
         error: (content, error, owner) => {
           if (this.disposed) return;
-          const name = content.kind === 'copc' ? content.url : 'tileUri' in content ? content.tileUri : 'Synthetic point octree';
+          const name = typeof content === 'string' ? content : content.kind === 'copc' ? (content.source.kind === 'url' ? content.source.url : 'Local COPC') :
+            'tileUri' in content ? content.tileUri : 'Synthetic point octree';
           this.events.assetLoad({ ok: false, name, layerId: owner?.id, legacy: owner?.legacy, code: error instanceof SceneAssetError ? error.code : 'bad_header', message: errorMessage(error) });
+        },
+        warning: (content, warning, owner) => {
+          if (this.disposed) return;
+          this.events.assetLoad({ ok: true, name: content.tileUri, layerId: owner?.id, legacy: owner?.legacy, warning });
         },
       }, this.arenaReallocationCount, this.overlays);
     const diagnostics: string[] = [];

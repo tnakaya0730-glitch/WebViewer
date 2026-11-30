@@ -1,0 +1,113 @@
+{
+  "phase": "phase-1b",
+  "capturedAt": "2026-11-30T14:00:00+09:00",
+  "branch": "feat/phase-1b-real-loaders",
+  "hardware": {
+    "vendor": "nvidia",
+    "architecture": "blackwell",
+    "note": "No iGPU on dev machine; iGPU estimated via 8x-10x bandwidth scaling + 4K 1.0x fill-rate stress."
+  },
+  "verification": {
+    "typecheck": "PASS (0 errors across @webviewer/core and @webviewer/web)",
+    "build": "PASS (tsc --noEmit && vite build, 1.17s)",
+    "vitest": "19 files / 106 passed (106 total)",
+    "coreBoundaryLint": "PASS (71 source files)",
+    "smokeModesPassed": ["worker", "main", "fallback", "phase0b", "phase0c", "phase1a", "phase1b"],
+    "productionPreviewWasm": {
+      "draco_decoder_gltf.wasm": { "status": 200, "contentType": "application/wasm", "bytes": 192593, "coop": "same-origin", "coep": "require-corp", "corp": "same-origin" },
+      "laz-perf.wasm": { "status": 200, "contentType": "application/wasm", "bytes": 214351, "coop": "same-origin", "coep": "require-corp", "corp": "same-origin" },
+      "THIRD_PARTY_NOTICES.md": { "status": 200, "bytes": 15910, "sha256MatchRoot": true }
+    }
+  },
+  "phase1bChecks": {
+    "webp": {
+      "alpha": [0, 1, 2, 128, 252, 253, 254, 255],
+      "paths": ["webgl2", "imageDecoder"],
+      "webgl2BitExact": true,
+      "fallbackBitExact": false
+    },
+    "sogPlyParitySplats": 8,
+    "assets": {
+      "copcLazPoints": 3,
+      "sogSplats": 8,
+      "streamedSogLodCounts": [9, 3],
+      "textureLayersUsed": 1,
+      "textureLayersCapacity": 48,
+      "externalTilesetsExpanded": 2,
+      "externalTilesetMaxDepth": 2,
+      "decodersReady": ["laz", "draco", "meshopt", "sog"],
+      "uncapturedErrors": 0
+    },
+    "pixels": {
+      "gray0x80Pixels": 10082,
+      "edlMaskZeroPixels": 10082,
+      "atlasBundleRecords": 1
+    }
+  },
+  "regressionVsPhase0c": [
+    {
+      "condition": "1-octree-1m",
+      "frameP95BaselineMs": 18.11,
+      "frameP95Phase1bMs": 18.265,
+      "frameDeltaPct": 0.86,
+      "sceneGpuP95BaselineMs": 0.873,
+      "sceneGpuP95Phase1bMs": 0.730,
+      "sceneDeltaPct": -16.31,
+      "vramPeakBaselineBytes": 210213100,
+      "vramPeakPhase1bBytes": 220061212,
+      "texturePeakBytes": 4,
+      "bundleRecords": 0,
+      "stableBundleSamples": 11,
+      "uncapturedErrors": 0,
+      "rtAllocations": 0
+    },
+    {
+      "condition": "2-city-50k",
+      "frameP95BaselineMs": 18.21,
+      "frameP95Phase1bMs": 18.155,
+      "frameDeltaPct": -0.30,
+      "sceneGpuP95BaselineMs": 2.819,
+      "sceneGpuP95Phase1bMs": 2.019,
+      "sceneDeltaPct": -28.37,
+      "vramPeakBaselineBytes": 210213100,
+      "vramPeakPhase1bBytes": 220061212,
+      "texturePeakBytes": 4,
+      "bundleRecords": 16,
+      "stableBundleSamples": 11,
+      "uncapturedErrors": 0,
+      "rtAllocations": 0
+    },
+    {
+      "condition": "3-integrated-balanced",
+      "frameP95BaselineMs": 18.195,
+      "frameP95Phase1bMs": 18.130,
+      "frameDeltaPct": -0.36,
+      "sceneGpuP95BaselineMs": 0.793,
+      "sceneGpuP95Phase1bMs": 0.817,
+      "sceneDeltaPct": 3.06,
+      "vramPeakBaselineBytes": 269099152,
+      "vramPeakPhase1bBytes": 278947600,
+      "texturePeakBytes": 4,
+      "bundleRecords": 21,
+      "stableBundleSamples": 15,
+      "uncapturedErrors": 0,
+      "rtAllocations": 0
+    },
+    {
+      "condition": "4-integrated-4k",
+      "frameP95BaselineMs": 18.100,
+      "frameP95Phase1bMs": 18.175,
+      "frameDeltaPct": 0.41,
+      "sceneGpuP95BaselineMs": 2.423,
+      "sceneGpuP95Phase1bMs": 2.472,
+      "sceneDeltaPct": 2.06,
+      "vramPeakBaselineBytes": 381593108,
+      "vramPeakPhase1bBytes": 391437756,
+      "texturePeakBytes": 4,
+      "bundleRecords": 21,
+      "stableBundleSamples": 12,
+      "uncapturedErrors": 0,
+      "rtAllocations": 0
+    }
+  ]
+}

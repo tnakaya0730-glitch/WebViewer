@@ -57,8 +57,8 @@ describe('GLB and explicit 3D Tiles', () => {
     expect([...p.features]).toEqual([0, 1, 2, 2, 1, 3]);
     expect(Array.from(p.normals, (component) => component || 0)).toEqual(Array.from({ length: 6 }, () => [0, 0, 1]).flat());
     const page = splitMesh(mesh, 12, (id) => id + 100)[0]!;
-    expect(page.vertices.byteLength).toBe(6 * 28);
-    expect(page.vertices.slice(5, 7)).toEqual(Uint32Array.of(100, 12));
+    expect(page.vertices.byteLength).toBe(6 * 32);
+    expect(page.vertices.slice(5, 7)).toEqual(Uint32Array.of(100, 0xffff000c));
   });
 
   it('unpacks both b3dm headers and composes cumulative tile, up-axis, node and RTC transforms', () => {
@@ -143,7 +143,8 @@ it('keeps RenderBundles across visibility changes and invalidates before arena s
   const commands = { size: 200 } as GPUBuffer;
   const arena = { commands, vertices: { buffer: {} }, indices: { buffer: {} } };
   const mesh = await MeshPipeline.create(device as unknown as GPUDevice, 'rgba8unorm', {} as GPUBuffer, {} as GPUBuffer,
-    {} as GPUBuffer, { buffer: {} } as Parameters<typeof MeshPipeline.create>[5], arena as Parameters<typeof MeshPipeline.create>[6]);
+    {} as GPUBuffer, { buffer: {} } as Parameters<typeof MeshPipeline.create>[5], arena as Parameters<typeof MeshPipeline.create>[6],
+    { table: {}, textureView: {}, sampler: {} } as Parameters<typeof MeshPipeline.create>[7]);
   vi.unstubAllGlobals();
   const pass = { executeBundles: vi.fn() } as unknown as GPURenderPassEncoder;
   const first = { command: 4, indexCount: 3 }, second = { command: 6, indexCount: 9 };

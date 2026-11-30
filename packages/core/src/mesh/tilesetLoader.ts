@@ -1,5 +1,5 @@
-import { fetchAsset, SceneAssetError } from '../scene/assetError';
-import { boundingSphere, type Bounds, type LodNode, type Sphere, type Vec3 } from '../scene/streamingGeometry';
+import { boundedResponse, fetchAsset, readAssetJson, SceneAssetError } from '../scene/assetError';
+import { boundingSphere, type Bounds, type ExternalTilesetContext, type LodNode, type Sphere, type Vec3 } from '../scene/streamingGeometry';
 import { viewerFromZUp } from '../contracts/coordinates';
 import { emptyBounds, identityMatrix, includePoint, multiply, transformPoint } from './meshGeometry';
 import type { DecodedMesh } from './meshGeometry';
@@ -23,6 +23,7 @@ export interface FileMeshChunk {
   kind: 'file';
   tileUri: string;
   file: Blob;
+  url?: string;
 }
 export interface DecodedMeshChunk {
   kind: 'decoded';
@@ -120,23 +121,42 @@ function tileMatrix(tile: TilesetTile, parent: Float64Array<ArrayBuffer>): Float
   return multiply(parent, tile.transform);
 }
 
-export function parseTileset(model: Tileset, url: string): MeshNode {
-  if (model.asset?.version !== '1.0' && model.asset?.version !== '1.1') {
+const jsonLimit = 64 * 1024 * 1024;
+export const MAX_TILE_NODES = 50_000;
+const canonicalUrl = (url: string) => url.split('#', 1)[0]!;
+
+export function parseTileset(data: unknown, url: string, context?: ExternalTilesetContext): MeshNode {
+  const model = data as Tileset | null;
+  if (model?.asset?.version !== '1.0' && model?.asset?.version !== '1.1') {
     throw new SceneAssetError('unsupported_format', 'Supported 3D Tiles versions are 1.0 and 1.1.');
   }
+  const unsupported = model.extensionsRequired?.find((name) => name !== '3DTILES_content_gltf');
+  if (unsupported) throw new SceneAssetError('unsupported_format', 'Unsupported required 3D Tiles extension: ' + unsupported);
   const root = model.root;
   if (!root?.boundingVolume) throw new SceneAssetError('bad_header', 'Missing 3D Tiles root or its volume.');
-  const rootWorld = tileMatrix(root, identityMatrix());
-  const rootSphere = toSphere(root.boundingVolume, rootWorld);
-  const ecef = !!root.boundingVolume.region || Math.hypot(...rootSphere.center) > 5_000_000;
-  const anchor = ecef ? enuFromEcef(rootSphere.center) : identityMatrix();
-  const viewerFromWorld = multiply(viewerFromZUp, anchor);
+  const ancestors = context?.ancestorUrls ?? [];
+  const base = canonicalUrl(url);
+  if (ancestors.includes(base) || (context && ancestors.includes(canonicalUrl(context.externalUri)))) {
+    throw new SceneAssetError('bad_header', 'Cyclic external tileset reference: ' + url);
+  }
+  const ancestorUrls = [...new Set([...ancestors, ...(context ? [canonicalUrl(context.externalUri)] : []), base])];
+  const depth = context?.externalDepth ?? 0;
+  if (depth > 16) throw new SceneAssetError('too_large', 'External tileset depth exceeds 16.');
+  const rootTransform = context?.transform ?? identityMatrix();
+  const viewerFromWorld = context?.viewerFromWorld ?? (() => {
+    const rootSphere = toSphere(root.boundingVolume, tileMatrix(root, rootTransform));
+    const ecef = !!root.boundingVolume.region || Math.hypot(...rootSphere.center) > 5_000_000;
+    return multiply(viewerFromZUp, ecef ? enuFromEcef(rootSphere.center) : identityMatrix());
+  })();
+  let nodes = 0;
 
-  function visit(tile: TilesetTile, parent: Float64Array<ArrayBuffer>, id: string, lodLevel: number, inherited: 'add' | 'replace'): MeshNode {
+  function visit(tile: TilesetTile, parent: Float64Array<ArrayBuffer>, id: string, lodLevel: number,
+    inherited: 'add' | 'replace', tileDepth: number): MeshNode {
+    if (++nodes > MAX_TILE_NODES || tileDepth > 64) throw new SceneAssetError('too_large', '3D Tiles hierarchy exceeds its node or depth limit.');
     if (tile.implicitTiling || tile.extensions?.['3DTILES_implicit_tiling']) {
       throw new SceneAssetError('unsupported_format', 'Implicit 3D Tiles are unsupported.');
     }
-    if (!tile.boundingVolume || !Number.isFinite(tile.geometricError) || tile.geometricError < 0 || lodLevel > 64) {
+    if (!tile.boundingVolume || !Number.isFinite(tile.geometricError) || tile.geometricError < 0) {
       throw new SceneAssetError('bad_header', 'Invalid 3D Tiles node.');
     }
     const world = tileMatrix(tile, parent);
@@ -144,31 +164,47 @@ export function parseTileset(model: Tileset, url: string): MeshNode {
     const sphere = { center: transformPoint(viewerFromWorld, worldSphere.center), radius: worldSphere.radius };
     const { center: [x, y, z], radius: r } = sphere;
     const bounds: Bounds = { min: [x - r, y - r, z - r], max: [x + r, y + r, z + r] };
-    const urls = (tile.contents ?? (tile.content ? [tile.content] : [])).map((entry) => {
+    const urls = (tile.contents ?? (tile.content ? [tile.content] : [])).flatMap((entry) => {
       const raw = entry.uri ?? entry.url;
       if (!raw) throw new SceneAssetError('bad_header', 'Missing 3D Tiles content URI.');
       const uri = new URL(raw, url);
-      if (!/\.(glb|b3dm)$/i.test(uri.pathname)) throw new SceneAssetError('unsupported_format', 'Unsupported tile content: ' + uri.pathname);
-      return uri.href;
+      if (!/\.(glb|b3dm|json)$/i.test(uri.pathname)) {
+        if (tile.contents) return [];
+        throw new SceneAssetError('unsupported_format', 'Unsupported tile content: ' + uri.pathname);
+      }
+      return [uri];
     });
+    const externalUri = urls.find((uri) => /\.json$/i.test(uri.pathname))?.href;
+    const meshUrls = urls.filter((uri) => /\.(glb|b3dm)$/i.test(uri.pathname)).map((uri) => uri.href);
     const refine = tile.refine?.toLowerCase() ?? inherited;
     if (refine !== 'replace' && refine !== 'add') throw new SceneAssetError('bad_header', 'Invalid 3D Tiles refinement mode.');
-    return { id, lodLevel, bounds, sphere, error: tile.geometricError * maxScale(world), refine,
-      content: urls.length ? { kind: 'tile', urls, tileUri: urls.length === 1 ? urls[0]! : url + '#' + id,
+    const node: MeshNode = { id, lodLevel, bounds, sphere, error: tile.geometricError * maxScale(world), refine,
+      content: meshUrls.length ? { kind: 'tile', urls: meshUrls, tileUri: meshUrls.length === 1 ? meshUrls[0]! : url + '#' + id,
         transform: multiply(viewerFromWorld, world), origin: sphere.center } : null,
-      children: (tile.children ?? []).map((child, i) => visit(child, world, id + '/' + i, lodLevel + 1, refine)) };
+      children: (tile.children ?? []).map((child, i) => visit(child, world, id + '/' + i, lodLevel + 1, refine, tileDepth + 1)) };
+    if (externalUri) {
+      const externalDepth = depth + 1;
+      node.externalState = 'unexpanded';
+      node.externalUri = externalUri;
+      node.externalDepth = externalDepth;
+      node.ancestorUrls = ancestorUrls;
+      node.externalContext = { externalUri, externalDepth, ancestorUrls, viewerFromWorld, transform: world, refine,
+        id: id + '/' + node.children.length, lodLevel: lodLevel + 1 };
+    }
+    return node;
   }
-  return visit(root, identityMatrix(), 'root', 0, 'replace');
+  const node = visit(root, rootTransform, context?.id ?? 'root', context?.lodLevel ?? 0, context?.refine ?? 'replace', 0);
+  node.formatVersion = 'tileset-' + model.asset.version;
+  return node;
 }
 
-export async function loadTileset(url: string, signal?: AbortSignal): Promise<MeshNode> {
-  const response = await fetchAsset(url, signal);
-  let model: Tileset;
-  try {
-    model = await response.json() as Tileset;
-  } catch (error) {
-    if (signal?.aborted) throw signal.reason;
-    throw new SceneAssetError('bad_header', 'Invalid tileset JSON: ' + String(error));
+export async function loadTileset(url: string, signal?: AbortSignal, context?: ExternalTilesetContext): Promise<MeshNode> {
+  if (context && (context.externalDepth > 16 || context.ancestorUrls.includes(canonicalUrl(url)))) {
+    if (context.externalDepth > 16) throw new SceneAssetError('too_large', 'External tileset depth exceeds 16.');
+    throw new SceneAssetError('bad_header', 'Cyclic external tileset reference: ' + url);
   }
-  return parseTileset(model, response.url || url);
+  const response = await fetchAsset(url, signal);
+  const model = await readAssetJson(await boundedResponse(response, jsonLimit, signal), jsonLimit);
+  signal?.throwIfAborted();
+  return parseTileset(model, response.url || url, context);
 }

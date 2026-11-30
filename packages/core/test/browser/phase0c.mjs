@@ -143,7 +143,7 @@ async function cityResidents() {
     if (!viewer) canvas.remove();
   }
   try {
-    expect(viewer.capabilities.supported && viewer.capabilities.hostModeActual === 'main' && decodeWorkers === 2,
+    expect(viewer.capabilities.supported && viewer.capabilities.hostModeActual === 'main' && decodeWorkers === 3,
       'Main host did not launch its two decode workers: ' + viewer.capabilities.reason);
     viewer.dispatch({ type: 'pointerOrbit', dx: 0, dy: 220 });
     viewer.dispatch({ type: 'pointerZoom', delta: 550 });
@@ -175,13 +175,13 @@ async function loadAsset(viewer, command, name) {
 }
 
 async function assetFixtures(viewer) {
-  const path = '/test/browser/fixtures/hierarchy.copc.laz';
+  const path = '/test/fixtures/phase1b/points-7.copc.laz';
   const response = await fetch(path, { headers: { Range: 'bytes=704-767' } });
   expect(response.status === 206 && (await response.arrayBuffer()).byteLength === 64, 'Vite did not serve the COPC Range with 206.');
   const result = await loadAsset(viewer, { type: 'loadCopcUrl', url: path }, path);
-  expect(result.ok && result.legacy === true && result.layerId === 'legacy-points' && result.warning?.includes('LAZ decoder') && result.bounds.min[0] === 984,
-    'Worker did not parse the COPC hierarchy: ' + JSON.stringify(result));
-  await frame(viewer, (t) => t.budget?.pointDatasetTotal === 7, 'loaded COPC hierarchy telemetry');
+  expect(result.ok && result.legacy === true && result.layerId === 'legacy-points' && result.compression?.includes('laz') && result.bounds.min[0] === -2,
+    'Worker did not decode COPC: ' + JSON.stringify(result));
+  await frame(viewer, (t) => t.budget?.pointDatasetTotal === 3 && t.budget?.renderedPoints === 3, 'loaded COPC telemetry');
   const invalid = await loadAsset(viewer, { type: 'loadCopcUrl', url: '/__core_smoke__' }, '/__core_smoke__');
   expect(!invalid.ok && invalid.code === 'network', 'A server without Range support did not notify a network error.');
 

@@ -1,5 +1,6 @@
 import type { Camera64 } from '../camera/camera64';
 import { screenSpaceError, sphereInFrustum, type LodNode } from '../scene/streamingGeometry';
+import { SceneAssetError } from '../scene/assetError';
 
 export const HIGH_WATERMARK = 0.90;
 export const LOW_WATERMARK = 0.75;
@@ -14,14 +15,17 @@ interface Root<T> { node: LodNode<T>; kind: StreamKind }
 export interface Upload<R> {
   value: R;
   bytes: number;
-  write(offset: number, size: number): void;
+  write(offset: number, size: number): number | void;
   commit?(generation: number): void;
   release(generation: number): void;
 }
 export interface StreamBackend<T, D, R> {
   load(node: LodNode<T>, signal: AbortSignal): Promise<D>;
+  expand?(node: LodNode<T>, signal: AbortSignal): Promise<void>;
+  discard?(data: D): void;
   reserve(node: LodNode<T>, data: D): Upload<R> | null;
   occupancy(kind: StreamKind): number;
+  preferEviction?(kind: StreamKind, value: R): boolean;
   canLoad(node: LodNode<T>): boolean;
   pointCount(node: LodNode<T>): number;
   ready(): void;
@@ -180,13 +184,18 @@ export class GlobalBudgetManager<T, D, R> {
     const desired = new Map<LodNode<T>, Demand<T>>();
     const selected: Entry<T, D, R>[] = [];
     const aspect = view.width / view.height;
-    const ready = (node: LodNode<T>): boolean => this.entries.get(node)?.phase === 'resident' ||
-      (node.content === null && node.children.every(ready));
+    const ready = (node: LodNode<T>): boolean => (!node.externalState || node.externalState === 'expanded') &&
+      (this.entries.get(node)?.phase === 'resident' || (node.content === null && node.children.every(ready)));
     const visitMesh = (node: LodNode<T>, ancestors: readonly LodNode<T>[],
       siblingPriority: number | null, drawAllowed: boolean) => {
       const visible = sphereInFrustum((this.backend.geometry?.(node) ?? node).sphere, view.camera, aspect);
       if (!visible && siblingPriority === null) return;
       const sse = visible ? this.sse(node, view) : 0;
+      if (node.externalState && node.externalState !== 'expanded') {
+        // Reaching an external child means its parent met the refinement test.
+        desired.set(node, { node, kind: 'mesh', ancestors, sse: Math.max(sse, siblingPriority ?? 0) });
+        return;
+      }
       if (node.content) desired.set(node, { node, kind: 'mesh', ancestors, sse: Math.max(sse, siblingPriority ?? 0) });
       const entry = this.entries.get(node);
       const resident = entry?.phase === 'resident';
@@ -260,7 +269,10 @@ export class GlobalBudgetManager<T, D, R> {
     }
     ranked.sort((a, b) => a.entry.lastVisibleFrame - b.entry.lastVisibleFrame || a.sse - b.sse || b.entry.node.lodLevel - a.entry.node.lodLevel);
     while (this.backend.occupancy(kind) > LOW_WATERMARK) {
-      const index = ranked.findIndex(({ entry }) => !descendants.get(entry.node));
+      const preferred = this.backend.preferEviction && ranked.findIndex(({ entry }) =>
+        !descendants.get(entry.node) && this.backend.preferEviction!(kind, entry.resident!.value));
+      const index = preferred !== undefined && preferred >= 0 ? preferred :
+        ranked.findIndex(({ entry }) => !descendants.get(entry.node));
       if (index < 0) break;
       const { entry } = ranked.splice(index, 1)[0]!;
       this.release(entry);
@@ -279,8 +291,27 @@ export class GlobalBudgetManager<T, D, R> {
     };
     this.entries.set(entry.node, entry);
     ++this.running;
+    if (this.backend.expand && entry.node.externalState && entry.node.externalState !== 'expanded') {
+      entry.node.externalState = 'loading';
+      void this.backend.expand(entry.node, entry.abort.signal).then(() => {
+        if (entry.abort.signal.aborted) return;
+        entry.node.externalState = 'expanded';
+        this.entries.delete(entry.node);
+      }).catch((error: unknown) => {
+        if (entry.abort.signal.aborted) return;
+        entry.node.externalState = 'failed';
+        this.fail(entry, error, !(error instanceof SceneAssetError) || error.code === 'network');
+      }).finally(() => {
+        --this.running;
+        this.backend.ready();
+      });
+      return;
+    }
     void this.backend.load(entry.node, entry.abort.signal).then((data) => {
-      if (entry.abort.signal.aborted) return;
+      if (entry.abort.signal.aborted) {
+        this.backend.discard?.(data);
+        return;
+      }
       entry.data = data;
       entry.phase = 'queued';
     }).catch((error: unknown) => {
@@ -292,11 +323,12 @@ export class GlobalBudgetManager<T, D, R> {
     });
   }
 
-  private fail(entry: Entry<T, D, R>, error: unknown): void {
+  private fail(entry: Entry<T, D, R>, error: unknown, retry = true): void {
     entry.phase = 'failed';
+    if (entry.data !== undefined) this.backend.discard?.(entry.data);
     entry.data = undefined;
     if (entry.attempts === 1) this.backend.error(entry.node, error);
-    if (entry.attempts > MAX_RETRIES) return;
+    if (!retry || entry.attempts > MAX_RETRIES) return;
     const delay = RETRY_DELAY_MS * 2 ** (entry.attempts - 1);
     entry.retryAt = performance.now() + delay;
     entry.retryTimer = setTimeout(() => {
@@ -324,9 +356,16 @@ export class GlobalBudgetManager<T, D, R> {
         }
       }
       const bytes = Math.min(entry.upload.bytes - entry.uploaded, UPLOAD_BYTES_PER_FRAME - this.uploadBytesThisFrame);
-      if (bytes) entry.upload.write(entry.uploaded, bytes);
-      entry.uploaded += bytes;
-      this.uploadBytesThisFrame += bytes;
+      try {
+        const written = bytes ? entry.upload.write(entry.uploaded, bytes) ?? bytes : 0;
+        entry.uploaded += written;
+        this.uploadBytesThisFrame += written;
+      } catch (error) {
+        entry.upload.release(this.frame);
+        entry.upload = undefined;
+        this.fail(entry, error);
+        continue;
+      }
       if (entry.uploaded === entry.upload.bytes) {
         const { value, release, commit } = entry.upload;
         commit?.(this.frame);
@@ -337,13 +376,16 @@ export class GlobalBudgetManager<T, D, R> {
         entry.lastVisibleAt = view.now;
       }
     }
-    if (this.uploadBytesThisFrame === UPLOAD_BYTES_PER_FRAME && this.loadQueueLength) this.backend.ready();
+    if ((this.uploadBytesThisFrame === UPLOAD_BYTES_PER_FRAME && this.loadQueueLength > 0) ||
+        ranked.some((entry) => entry.phase === 'queued' && entry.upload)) this.backend.ready();
   }
 
   private release(entry: Entry<T, D, R>): void {
     this.entries.delete(entry.node);
     entry.abort.abort();
+    if (entry.node.externalState === 'loading') entry.node.externalState = 'unexpanded';
     if (entry.retryTimer !== undefined) clearTimeout(entry.retryTimer);
+    if (entry.data !== undefined) this.backend.discard?.(entry.data);
     (entry.resident ?? entry.upload)?.release(this.frame);
   }
 }

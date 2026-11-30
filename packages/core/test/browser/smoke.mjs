@@ -9,7 +9,7 @@ import { createServer } from 'vite';
 
 const coreRoot = fileURLToPath(new URL('../../', import.meta.url));
 const phase0cBaselines = ['point-octree-1m', 'city-hlod-50k', 'integrated-balanced', 'integrated-quality-4k'];
-const modes = process.env.CORE_SMOKE_MODES?.split(',') ?? ['worker', 'main', 'fallback', 'phase0b', 'phase0c', 'phase1a'];
+const modes = process.env.CORE_SMOKE_MODES?.split(',') ?? ['worker', 'main', 'fallback', 'phase0b', 'phase0c', 'phase1a', 'phase1b'];
 
 async function chromePath() {
   const { CHROME_PATH, LOCALAPPDATA, PATH, ProgramFiles } = process.env;
@@ -517,6 +517,7 @@ async function main() {
     server = await createServer({
       root: coreRoot,
       configFile: false,
+      optimizeDeps: { include: ['laz-perf/lib/worker/laz-perf.js'], exclude: ['@webviewer/core'] },
       plugins: [{
         name: 'core-smoke-page',
         configureServer(vite) {
@@ -568,11 +569,13 @@ async function main() {
         });
         return evaluation.result.value === true;
       }, mode + ' page');
-      const benchmarkBaselines = mode === 'phase1a-bench' ? await Promise.all(phase0cBaselines.map(async (name) =>
+      const benchmarkBaselines = mode === 'phase1a-bench' || mode === 'phase1b' ? await Promise.all(phase0cBaselines.map(async (name) =>
         JSON.parse(await readFile(new URL('../../../../reports/phase-0c/bench-' + name + '.json', import.meta.url), 'utf8')))) : null;
       const evaluation = await cdp.send('Runtime.evaluate', {
         expression: mode === 'phase0c' ? "import('/test/browser/phase0c.mjs').then((module) => module.runPhase0c(" +
           JSON.stringify(Math.max(10, Number(process.env.CORE_SMOKE_ORBIT_SECONDS) || 13)) + '))'
+          : mode === 'phase1b' ? "import('/test/browser/phase1b.mjs').then((module) => module.runPhase1b(" +
+            JSON.stringify(benchmarkBaselines) + '))'
           : benchmarkBaselines ? "import('/test/browser/phase1a.mjs').then((module) => module.benchmarkPhase1a(" +
             JSON.stringify(benchmarkBaselines) + '))'
           : mode === 'phase1a' ? "import('/test/browser/phase1a.mjs').then((module) => module.runPhase1a())"

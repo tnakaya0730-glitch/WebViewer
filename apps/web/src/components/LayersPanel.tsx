@@ -1,6 +1,7 @@
 import { memo, useEffect, useState } from 'react';
-import type { ViewerCommand, ViewerController, ViewerSnapshot } from '@webviewer/core';
+import type { AddLayerSource, ViewerCommand, ViewerController, ViewerSnapshot } from '@webviewer/core';
 import { dispatchCommand } from '../commands';
+import { recommendAsset } from '../assetFormat';
 
 type UpdateLayerPatch = Extract<ViewerCommand, { type: 'updateLayer' }>['patch'];
 type LayerKind = Extract<ViewerCommand, { type: 'addLayer' }>['kind'];
@@ -11,28 +12,23 @@ export const LayersPanel = memo(function LayersPanel({ viewer, layers }: LayersP
   const [url, setUrl] = useState('');
   const [urlKind, setUrlKind] = useState<'auto' | LayerKind>('auto');
   const update = (id: string, patch: UpdateLayerPatch) => dispatchCommand(viewer, { type: 'updateLayer', id, patch });
+  const addSource = (kind: LayerKind, name: string, source: AddLayerSource) => {
+    dispatchCommand(viewer, { type: 'addLayer', kind, name, source, focus: true });
+  };
   const addFile = (file?: File) => {
     if (!file) return;
-    const ext = file.name.split('.').pop()?.toLowerCase();
-    const kind: LayerKind | null = ext === 'glb' ? 'mesh' : ext === 'ply' || ext === 'spz' ? 'splats' : null;
-    if (kind) dispatchCommand(viewer, { type: 'addLayer', kind, name: file.name, source: { type: 'file', name: file.name, file }, focus: true });
+    const recommendation = recommendAsset(file.name);
+    if (recommendation) addSource(recommendation.kind, file.name, { type: 'file', name: file.name, file, formatHint: recommendation.formatHint });
   };
-  const inferUrlKind = (raw: string): LayerKind | null => {
-    let pathname = raw;
-    try { pathname = new URL(raw).pathname; } catch { /* incomplete URL draft */ }
-    if (/\.(?:glb|json)$/i.test(pathname)) return 'mesh';
-    if (/\.(?:ply|spz)$/i.test(pathname)) return 'splats';
-    if (/\.(?:laz|copc)$/i.test(pathname)) return 'points';
-    return null;
-  };
-  const inferred = inferUrlKind(url);
-  const effectiveKind = urlKind === 'auto' ? inferred : urlKind;
+  const inferred = recommendAsset(url);
+  const effectiveKind = urlKind === 'auto' ? inferred?.kind ?? null : urlKind;
   return <div className="feature-panel">
     <div className="panel-heading"><span className="eyebrow">SCENE CONTENT</span><h2>Layers</h2></div>
-    <label className="file-picker">Add .ply / .spz / .glb<input type="file" accept=".ply,.spz,.glb" onChange={e => { addFile(e.currentTarget.files?.[0]); e.currentTarget.value = ''; }}/></label>
-    <label>URL<input type="url" value={url} onChange={e => setUrl(e.target.value)} placeholder="COPC or tileset.json URL"/></label>
+    <label className="file-picker">Add .ply / .spz / .sog / .glb / .copc.laz<input type="file" accept=".ply,.spz,.sog,.glb,.copc.laz,.las,.laz" onChange={e => { addFile(e.currentTarget.files?.[0]); e.currentTarget.value = ''; }}/></label>
+    <p className="submetric">Drop or choose PLY, SPZ, SOG, GLB, LAS, or LAZ files. LAS/LAZ files must use COPC.</p>
+    <label>URL<input type="url" value={url} onChange={e => setUrl(e.target.value)} placeholder=".copc.laz, .sog, meta.json, lod-meta.json, tileset.json, .glb, .ply, or .spz URL"/></label>
     <label>URL layer kind<select value={urlKind} onChange={e => setUrlKind(e.target.value as 'auto' | LayerKind)}><option value="auto">Detect from extension</option><option value="points">points</option><option value="mesh">mesh</option><option value="splats">splats</option></select></label>
-    <button className="full-button" disabled={!url.trim() || !effectiveKind} onClick={() => { const clean=url.trim(); const kind=effectiveKind; if (!kind) return; dispatchCommand(viewer,{type:'addLayer',kind,name:clean.split('/').pop()||clean,source:{type:'url',url:clean},focus:true});setUrl('');setUrlKind('auto'); }}>Add URL layer{effectiveKind ? ` (${effectiveKind})` : ''}</button>
+    <button className="full-button" disabled={!url.trim() || !effectiveKind} onClick={() => { const clean=url.trim(); const kind=effectiveKind; if (!kind) return; const recommendation = recommendAsset(clean); addSource(kind, clean.split('/').pop()||clean, {type:'url',url:clean,formatHint:recommendation?.formatHint});setUrl('');setUrlKind('auto'); }}>Add URL layer{effectiveKind ? ` (${effectiveKind})` : ''}</button>
     {layers.map(layer => <LayerCard key={layer.id} layer={layer} update={update} viewer={viewer}/>) }
     {layers.length===0 && <p className="empty-state">No layers loaded.</p>}
   </div>;

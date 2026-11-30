@@ -13,6 +13,7 @@ export interface SplatDataset {
   bounds: { min: Vec3; max: Vec3 };
   name: string | null;
   warning?: string;
+  formatVersion?: string;
 }
 
 export function isSplatScene(scene: string): boolean {

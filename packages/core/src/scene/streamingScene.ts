@@ -5,10 +5,11 @@ import { CHUNK_TABLE_CAPACITY, ChunkTableManager } from '../gpu/chunkTableManage
 import type { GpuResourceTracker } from '../gpu/resourceTracker';
 import { FeatureIds, FeatureState } from '../mesh/featureState';
 import { MeshArena, splitMesh, type MeshBatch, type MeshPage } from '../mesh/meshArena';
-import { chunkAt, type DecodedMesh } from '../mesh/meshGeometry';
+import { chunkAt, closeMeshBitmaps, meshImages, prepareMeshBitmaps, type DecodedMesh, type MeshImage } from '../mesh/meshGeometry';
 import { MeshPipeline } from '../mesh/meshPipeline';
+import { MeshTextures, textureLayerBytes } from '../mesh/meshTextures';
 import { createSyntheticCityHlod } from '../mesh/syntheticCityHlod';
-import type { MeshChunk, MeshNode } from '../mesh/tilesetLoader';
+import { MAX_TILE_NODES, type MeshChunk, type MeshNode } from '../mesh/tilesetLoader';
 import { copcBounds, decodeCopcChunk, type LazChunkDecoder } from '../pointcloud/copcLoader';
 import type { PointChunk, PointOctree } from '../pointcloud/pointOctree';
 import { pointTransform } from '../pointcloud/pointPacking';
@@ -29,7 +30,7 @@ export interface SceneAssets {
 type Content = PointChunk | MeshChunk;
 type Decoded = Uint32Array<ArrayBuffer> | DecodedMesh;
 type Resident = { kind: 'point'; slot: number; batch: PointBatch } |
-  { kind: 'mesh'; slot: number; batches: MeshBatch[]; parts: number; generation: number };
+  { kind: 'mesh'; slot: number; batches: MeshBatch[]; parts: number; generation: number; hasTextureLayers: boolean };
 
 export function usesStreaming(settings: ViewerSettings, assets: SceneAssets): boolean {
   if (assets.layers) return assets.layers.length > 0;
@@ -42,8 +43,11 @@ export interface StreamServices {
   laz?: LazChunkDecoder;
   ids: FeatureIds;
   ready(): void;
-  error(content: Content, error: unknown, owner?: StreamLayer): void;
+  error(content: Content | string, error: unknown, owner?: StreamLayer): void;
+  warning?(content: MeshChunk, message: string, owner?: StreamLayer): void;
 }
+
+interface TilesetMetrics { nodes: number; expanded: number; maxDepth: number; failures: number }
 
 export class StreamingScene {
   private readonly manager: GlobalBudgetManager<Content, Decoded, Resident>;
@@ -58,6 +62,7 @@ export class StreamingScene {
   private visibleMeshes = new Set<MeshBatch>();
   private visiblePoints: Extract<Resident, { kind: 'point' }>[] = [];
   private readonly preparedMeshes = new WeakMap<DecodedMesh, MeshPage[]>();
+  private readonly externalMetrics = new WeakMap<LodNode<Content>, TilesetMetrics>();
 
   private constructor(
     private readonly device: GPUDevice,
@@ -67,6 +72,7 @@ export class StreamingScene {
     private readonly mesh: MeshPipeline,
     private readonly arena: MeshArena,
     private readonly features: FeatureState,
+    private readonly textures: MeshTextures,
     private readonly services: StreamServices,
     readonly budgetMb: number,
   ) {
@@ -83,13 +89,20 @@ export class StreamingScene {
         return next;
       },
       load: (node, signal) => this.decode(node, signal),
+      expand: (node, signal) => this.expand(node, signal),
+      discard: (data) => { if (!(data instanceof Uint32Array)) closeMeshBitmaps(data); },
       reserve: (node, data) => this.reserve(node, data),
-      canLoad: ({ content }) => content?.kind !== 'copc' || !!services.laz,
+      canLoad: ({ content }) => content?.kind !== 'copc' || services.decoder.capabilities.laz.status !== 'error',
       pointCount: ({ content }) => content?.kind === 'copc' ? content.entry.pointCount :
         content?.kind === 'synthetic' && 'seed' in content ? content.count : 0,
-      occupancy: (kind) => kind === 'point' ? this.points.occupancy : this.arena.occupancy,
+      occupancy: (kind) => kind === 'point' ? this.points.occupancy : this.meshOccupancy,
+      preferEviction: (kind, value) => kind === 'mesh' && value.kind === 'mesh' && value.hasTextureLayers &&
+        this.textureOccupancy >= this.arena.occupancy,
       ready: services.ready,
-      error: (node, error) => { if (node.content) services.error(node.content, error, this.owners.get(node)); },
+      error: (node, error) => {
+        if (node.externalState === 'failed') services.error(node.externalUri!, error, this.owners.get(node));
+        else if (node.content) services.error(node.content, error, this.owners.get(node));
+      },
     });
   }
 
@@ -100,13 +113,16 @@ export class StreamingScene {
     let arena: MeshArena | undefined;
     let features: FeatureState | undefined;
     let mesh: MeshPipeline | undefined;
+    let textures: MeshTextures | undefined;
     try {
       points = await PointPipeline.create(device, tracker, frame, chunks.buffer, chunks.meta, budgetMb, color);
       arena = await MeshArena.create(device, tracker, budgetMb);
       features = await FeatureState.create(device, tracker, () => mesh?.invalidate());
-      mesh = await MeshPipeline.create(device, color, frame, chunks.buffer, chunks.meta, features, arena);
-      return new StreamingScene(device, tracker, chunks, points, mesh, arena, features, services, budgetMb);
+      textures = await MeshTextures.create(device, tracker, budgetMb, () => mesh?.textureBindingChanged());
+      mesh = await MeshPipeline.create(device, color, frame, chunks.buffer, chunks.meta, features, arena, textures);
+      return new StreamingScene(device, tracker, chunks, points, mesh, arena, features, textures, services, budgetMb);
     } catch (error) {
+      textures?.dispose();
       features?.dispose();
       arena?.dispose();
       points?.dispose();
@@ -116,23 +132,89 @@ export class StreamingScene {
     }
   }
 
+  private get meshOccupancy(): number {
+    return Math.max(this.arena.occupancy, this.textureOccupancy);
+  }
+
+  private get textureOccupancy(): number {
+    return this.textures.used / Math.max(1, this.textures.layerCapacity);
+  }
+
+  private registerTileset(node: LodNode<Content>, metrics: TilesetMetrics, owner?: StreamLayer): number {
+    let count = 0;
+    const visit = (tile: LodNode<Content>) => {
+      count++;
+      if (tile.externalContext || tile === node) this.externalMetrics.set(tile, metrics);
+      if (owner) this.owners.set(tile, owner);
+      for (const child of tile.children) visit(child);
+    };
+    visit(node);
+    return count;
+  }
+
+  private initTileset(node: LodNode<Content>): void {
+    if (!node.formatVersion?.startsWith('tileset-') || this.externalMetrics.has(node)) return;
+    const metrics: TilesetMetrics = { nodes: 0, maxDepth: 0, expanded: 0, failures: 0 };
+    metrics.nodes = this.registerTileset(node, metrics);
+  }
+
+  private async expand(node: LodNode<Content>, signal: AbortSignal): Promise<void> {
+    const context = node.externalContext!;
+    const metrics = this.externalMetrics.get(node)!;
+    try {
+      const child = await this.services.decoder.decode({ type: 'tileset-external', context }, signal);
+      signal.throwIfAborted();
+      const added = this.registerTileset(child, metrics, this.owners.get(node));
+      if (metrics.nodes + added > MAX_TILE_NODES) throw new SceneAssetError('too_large', '3D Tiles exceed 50,000 nodes.');
+      node.children.push(child);
+      metrics.nodes += added;
+      metrics.expanded++;
+      metrics.maxDepth = Math.max(metrics.maxDepth, context.externalDepth);
+    } catch (error) {
+      if (!signal.aborted) metrics.failures++;
+      throw error;
+    }
+  }
+
   private async decode(node: LodNode<Content>, signal: AbortSignal): Promise<Decoded> {
     const content = node.content!;
     if (content.kind === 'copc') {
       if (content.entry.pointCount > this.points.capacity) throw new SceneAssetError('too_large', 'COPC node exceeds the point arena capacity.');
-      return decodeCopcChunk(content, copcBounds(content.header, content.entry), this.services.laz!, signal);
+      if (content.sample) return content.sample;
+      if (this.services.laz) return decodeCopcChunk(content, copcBounds(content.header, content.entry), this.services.laz, signal);
+      return this.services.decoder.decode({ type: 'copc-chunk', chunk: content, colorShift: content.header.colorShift }, signal);
     }
     if (content.kind === 'synthetic' && 'seed' in content) {
       return this.services.decoder.decode({ type: 'point', chunk: content, bounds: node.bounds }, signal);
     }
-    const data = content.kind === 'decoded' ? content.mesh :
+    let data = content.kind === 'decoded' ? content.mesh :
       await this.services.decoder.decode({ type: 'mesh', chunk: content, bounds: node.bounds }, signal);
-    signal.throwIfAborted();
-    const featureId = this.services.ids.forTile(content.tileUri);
-    for (const primitive of data.primitives) for (const local of primitive.features) featureId(local);
-    await this.features.ensure(this.services.ids.count);
-    signal.throwIfAborted();
-    return data;
+    if (content.kind === 'decoded') {
+      const images = meshImages(data);
+      if (images.size) {
+        const copies = new Map<MeshImage, MeshImage>([...images].map((image) => [image, { ...image, bitmap: undefined }]));
+        data = { ...data, primitives: data.primitives.map((p) => {
+          const image = p.material?.image;
+          return image ? { ...p, material: { ...p.material!, image: copies.get(image)! } } : p;
+        }) };
+      }
+    }
+    try {
+      signal.throwIfAborted();
+      const featureId = this.services.ids.forTile(content.tileUri);
+      for (const primitive of data.primitives) for (const local of primitive.features) featureId(local);
+      await this.features.ensure(this.services.ids.count);
+      if (meshImages(data).size) {
+        await prepareMeshBitmaps(data, signal);
+        await this.textures.prepare();
+      }
+      signal.throwIfAborted();
+      if (data.warning && content.kind !== 'decoded') this.services.warning?.(content, data.warning, this.owners.get(node));
+      return data;
+    } catch (error) {
+      closeMeshBitmaps(data);
+      throw error;
+    }
   }
 
   private reserve(node: LodNode<Content>, data: Decoded): Upload<Resident> | null {
@@ -144,6 +226,7 @@ export class StreamingScene {
       : chunkAt(data.origin), owner?.layerSlot, owner?.id);
     if (slot === undefined) return null;
     let reserved = false;
+    let texture: ReturnType<MeshTextures['reserve']> | undefined;
     try {
       if (point) {
         const upload = this.points.reserve(data);
@@ -158,26 +241,48 @@ export class StreamingScene {
       const content = node.content as MeshChunk;
       let pages = this.preparedMeshes.get(data);
       if (!pages) {
-        pages = splitMesh(data, 0, this.services.ids.forTile(content.tileUri));
+        pages = splitMesh(data, 0, this.services.ids.forTile(content.tileUri),
+          data.primitives.map(({ material }, index) => material ? Math.min(index, 0xffff) : 0xffff));
         this.preparedMeshes.set(data, pages);
+      }
+      if (!this.arena.canReserve(pages.length)) return null;
+      texture = this.textures.reserve(data);
+      for (const { vertices } of pages) {
+        for (let i = 6; i < vertices.length; i += 8) {
+          const material = vertices[i]! >>> 16;
+          vertices[i] = ((material === 0xffff ? 0xffff : texture.materials[material]!) << 16) >>> 0;
+        }
       }
       const upload = this.arena.reserve(pages, slot);
       if (!upload) return null;
       this.preparedMeshes.delete(data);
       reserved = true;
       const { release, bytes, write, batches } = upload;
-      const value: Resident = { kind: 'mesh', slot, batches, parts: data.parts, generation: -1 };
+      const material = texture;
+      if (material.warning) this.services.warning?.(content, material.warning, owner);
+      const value: Resident = { kind: 'mesh', slot, batches, parts: data.parts, generation: -1, hasTextureLayers: material.bytes > 0 };
       return {
-        bytes, write, value,
-        commit: (generation) => { value.generation = generation; this.mesh.add(batches); },
+        bytes: bytes + material.bytes, value,
+        write: (offset, size) => {
+          const geometry = Math.max(0, Math.min(size, bytes - offset));
+          if (geometry) write(offset, geometry);
+          const layers = Math.floor((size - geometry) / textureLayerBytes);
+          for (let i = 0; i < layers; i++) material.upload();
+          return geometry + layers * textureLayerBytes;
+        },
+        commit: (generation) => { value.generation = generation; material.activate(); this.mesh.add(batches); },
         release: (generation) => {
           if (value.generation >= 0 && value.generation <= generation) this.mesh.remove(batches);
           release();
+          material.release();
           this.chunks.release(slot);
         },
       };
     } finally {
-      if (!reserved) this.chunks.release(slot);
+      if (!reserved) {
+        texture?.release();
+        this.chunks.release(slot);
+      }
     }
   }
 
@@ -193,7 +298,9 @@ export class StreamingScene {
       const next = new Map<StreamLayer, LodNode<Content>>();
       for (const entry of layers) {
         const existing = [...this.copies].find(([old]) => old.id === entry.id && old.dataset === entry.dataset && old.layerSlot === entry.layerSlot)?.[1];
-        next.set(entry, existing ?? copy('root' in entry.dataset ? entry.dataset.root : entry.dataset, entry));
+        const root = existing ?? copy('root' in entry.dataset ? entry.dataset.root : entry.dataset, entry);
+        this.initTileset(root);
+        next.set(entry, root);
       }
       this.copies.clear();
       for (const [entry, node] of next) this.copies.set(entry, node);
@@ -231,6 +338,7 @@ export class StreamingScene {
     const city = assets.mesh ?? (settings.scene === 'city_hlod' || settings.scene === 'integrated'
       ? this.cityTree ??= createSyntheticCityHlod() : null);
     this.pointTotal = cloud?.count ?? 0;
+      if (city) this.initTileset(city);
     this.manager.setRoots([
       ...(cloud ? [{ kind: 'point' as const, node: cloud.root }] : []),
       ...(city ? [{ kind: 'mesh' as const, node: city }] : []),
@@ -262,11 +370,13 @@ export class StreamingScene {
     this.visiblePoints = points;
     const meshDrawCalls = this.mesh.draw(pass, visible);
     const pointDrawCalls = this.points.draw(pass, points);
+    const tileStats = assets.layers ? [...this.copies.values()].map((node) => this.externalMetrics.get(node)) :
+      [assets.mesh ? this.externalMetrics.get(assets.mesh) : undefined];
     const budget: BudgetTelemetry = {
       physicalBytes: this.tracker.bytes + width * height * 12,
       vramBudgetBytes: Math.round(this.budgetMb * 1024 * 1024),
       pointOccupancyRatio: this.points.occupancy,
-      meshOccupancyRatio: this.arena.occupancy,
+      meshOccupancyRatio: this.meshOccupancy,
       residentPointNodes: this.manager.residentCount('point'),
       renderedPoints, pointDatasetTotal: this.pointTotal,
       residentMeshTiles: this.manager.residentCount('mesh'),
@@ -280,6 +390,11 @@ export class StreamingScene {
       chunkTableUsed: this.chunks.used,
       chunkTableCapacity: CHUNK_TABLE_CAPACITY,
       arenaReallocationCount,
+      textureLayersUsed: this.textures.used,
+      textureLayersCapacity: this.textures.layerCapacity,
+      externalTilesetsExpanded: tileStats.reduce((sum, stats) => sum + (stats?.expanded ?? 0), 0),
+      externalTilesetMaxDepth: tileStats.reduce((depth, stats) => Math.max(depth, stats?.maxDepth ?? 0), 0),
+      externalTilesetFailures: tileStats.reduce((sum, stats) => sum + (stats?.failures ?? 0), 0),
     };
     return { budget, drawCalls: pointDrawCalls + meshDrawCalls, vertices: meshVertices + 6 * renderedPoints, points: renderedPoints, occlusionBoxes };
   }
@@ -295,6 +410,7 @@ export class StreamingScene {
   dispose(): void {
     this.clear();
     this.features.dispose();
+    this.textures.dispose();
     this.points.dispose();
     this.arena.dispose();
     this.tracker.destroy(this.chunks.buffer);

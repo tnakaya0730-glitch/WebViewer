@@ -1,0 +1,366 @@
+{
+  "capturedAt": "2026-11-30T05:00:03.735Z",
+  "integrated": {
+    "caps": {
+      "laz": {
+        "status": "available"
+      },
+      "draco": {
+        "status": "available"
+      },
+      "meshopt": {
+        "status": "available"
+      },
+      "sog": {
+        "status": "available"
+      }
+    },
+    "budget": {
+      "physicalBytes": 291235600,
+      "vramBudgetBytes": 536870912,
+      "pointOccupancyRatio": 0.1669921875,
+      "meshOccupancyRatio": 0.7634408602150538,
+      "residentPointNodes": 102,
+      "renderedPoints": 997956,
+      "pointDatasetTotal": 100000000,
+      "residentMeshTiles": 85,
+      "renderedMeshParts": 50000,
+      "meshDrawCalls": 213,
+      "loadQueueLength": 0,
+      "lruEvictionsTotal": 0,
+      "lruEvictionsPerSec": 0,
+      "uploadBytesThisFrame": 294912,
+      "bundleRecordCount": 19,
+      "bundleReuseRatio": 0.42424242424242425,
+      "chunkTableUsed": 187,
+      "chunkTableCapacity": 16384,
+      "arenaReallocationCount": 0,
+      "textureLayersUsed": 0,
+      "textureLayersCapacity": 0,
+      "externalTilesetsExpanded": 0,
+      "externalTilesetMaxDepth": 0,
+      "externalTilesetFailures": 0
+    },
+    "vram": {
+      "totalBytes": 278947600,
+      "byCategory": {
+        "pick": 66860,
+        "overlay": 245760,
+        "uniform": 192,
+        "chunk-table": 1048672,
+        "metrics": 512,
+        "scene-points": 100663296,
+        "scene-mesh": 105747916,
+        "scene-texture": 4,
+        "splat-work": 25331956,
+        "splat-arena": 33554432,
+        "render-target": 12288000
+      }
+    }
+  },
+  "realLoaders": {
+    "events": [
+      {
+        "ok": true,
+        "name": "http://127.0.0.1:64140/fixtures/phase1b/points-7.copc.laz",
+        "layerId": "copc-laz",
+        "legacy": false,
+        "bounds": {
+          "min": [
+            -2,
+            -2,
+            -2
+          ],
+          "max": [
+            2,
+            2,
+            2
+          ]
+        },
+        "parseMs": 20.985000014305115,
+        "format": "copc",
+        "formatVersion": "copc-1.0",
+        "compression": [
+          "laz"
+        ]
+      },
+      {
+        "ok": true,
+        "name": "http://127.0.0.1:64140/fixtures/phase1b/draco.glb",
+        "layerId": "draco-glb",
+        "legacy": false,
+        "bounds": {
+          "min": [
+            99,
+            -1,
+            0
+          ],
+          "max": [
+            101,
+            1,
+            0
+          ]
+        },
+        "parseMs": 11.4549999833107,
+        "format": "glb",
+        "formatVersion": "glb-2.0",
+        "compression": [
+          "draco"
+        ],
+        "textureCount": 1
+      },
+      {
+        "ok": true,
+        "name": "http://127.0.0.1:64140/fixtures/phase1b/meshopt.glb",
+        "layerId": "meshopt-tex",
+        "legacy": false,
+        "bounds": {
+          "min": [
+            -1,
+            -1,
+            0
+          ],
+          "max": [
+            1,
+            1,
+            0
+          ]
+        },
+        "parseMs": 2.320000022649765,
+        "format": "glb",
+        "formatVersion": "glb-2.0",
+        "compression": [
+          "meshopt"
+        ],
+        "textureCount": 1
+      },
+      {
+        "ok": true,
+        "name": "http://127.0.0.1:64140/fixtures/phase1b/example.sog",
+        "layerId": "sog-v2",
+        "legacy": false,
+        "bounds": {
+          "min": [
+            -1,
+            -0.125,
+            0.25
+          ],
+          "max": [
+            0.9676458637084875,
+            -0.125,
+            0.25
+          ]
+        },
+        "parseMs": 65.81499999761581,
+        "format": "sog",
+        "formatVersion": "sog-v2",
+        "splatCount": 8,
+        "compression": [
+          "webp"
+        ]
+      },
+      {
+        "ok": true,
+        "name": "http://127.0.0.1:64140/fixtures/phase1b/tiles/tileset.json",
+        "layerId": "nested-tiles",
+        "legacy": false,
+        "bounds": {
+          "min": [
+            -4,
+            -4,
+            -4
+          ],
+          "max": [
+            4,
+            4,
+            4
+          ]
+        },
+        "parseMs": 3.115000009536743,
+        "format": "3dtiles",
+        "formatVersion": "tileset-1.1"
+      }
+    ],
+    "decoders": {
+      "laz": {
+        "status": "ready",
+        "initMs": 9.76000002026558
+      },
+      "draco": {
+        "status": "ready",
+        "initMs": 6.840000003576279
+      },
+      "meshopt": {
+        "status": "ready",
+        "initMs": 0.010000020265579224
+      },
+      "sog": {
+        "status": "ready",
+        "initMs": 63.900000005960464
+      }
+    },
+    "budget": {
+      "physicalBytes": 304787668,
+      "vramBudgetBytes": 536870912,
+      "pointOccupancyRatio": 0.0009765625,
+      "meshOccupancyRatio": 0.020833333333333332,
+      "residentPointNodes": 1,
+      "renderedPoints": 3,
+      "pointDatasetTotal": 3,
+      "residentMeshTiles": 3,
+      "renderedMeshParts": 2,
+      "meshDrawCalls": 3,
+      "loadQueueLength": 0,
+      "lruEvictionsTotal": 0,
+      "lruEvictionsPerSec": 0,
+      "uploadBytesThisFrame": 0,
+      "bundleRecordCount": 22,
+      "bundleReuseRatio": 0.4358974358974359,
+      "chunkTableUsed": 4,
+      "chunkTableCapacity": 16384,
+      "arenaReallocationCount": 0,
+      "textureLayersUsed": 1,
+      "textureLayersCapacity": 48,
+      "externalTilesetsExpanded": 2,
+      "externalTilesetMaxDepth": 2,
+      "externalTilesetFailures": 0
+    },
+    "splat": {
+      "totalSplats": 8,
+      "visibleSplats": 6,
+      "culledSplats": 2,
+      "quadAreaPx": 14832,
+      "overdrawRatio": 0.02575,
+      "actualShDegree": 0,
+      "sortsPerSec": 2,
+      "sortSkipRatio": 0.6666666666666666,
+      "sortMs": 0.05072,
+      "uploadMs": null,
+      "orderStalenessFrames": 0,
+      "loadedAssetName": "http://127.0.0.1:64140/fixtures/phase1b/example.sog"
+    },
+    "vram": {
+      "totalBytes": 292499668,
+      "byCategory": {
+        "pick": 66860,
+        "overlay": 245760,
+        "uniform": 192,
+        "chunk-table": 1048672,
+        "metrics": 512,
+        "scene-points": 100663296,
+        "scene-mesh": 105747916,
+        "render-target": 12288000,
+        "scene-texture": 67108800,
+        "splat-work": 3232508,
+        "splat-arena": 2097152
+      }
+    },
+    "uncapturedErrorCount": 0
+  },
+  "maskAndStreamedSog": {
+    "ev1": {
+      "ok": true,
+      "name": "http://127.0.0.1:64140/fixtures/phase1b/mask.glb",
+      "layerId": "mask-webp",
+      "legacy": false,
+      "bounds": {
+        "min": [
+          -1,
+          -1,
+          0
+        ],
+        "max": [
+          1,
+          1,
+          0
+        ]
+      },
+      "parseMs": 1.9000000059604645,
+      "format": "glb",
+      "formatVersion": "glb-2.0",
+      "compression": [],
+      "textureCount": 1
+    },
+    "ev2": {
+      "ok": true,
+      "name": "http://127.0.0.1:64140/fixtures/phase1b/lod-meta.json",
+      "layerId": "streamed-sog",
+      "legacy": false,
+      "bounds": {
+        "min": [
+          -1,
+          -0.125,
+          0.25
+        ],
+        "max": [
+          0.9676458835601807,
+          -0.125,
+          0.25
+        ]
+      },
+      "parseMs": 19.765000015497208,
+      "format": "streamed-sog",
+      "formatVersion": "streamed-sog-v1",
+      "splatCount": 9,
+      "compression": [
+        "webp"
+      ]
+    },
+    "budget": {
+      "physicalBytes": 304787668,
+      "vramBudgetBytes": 536870912,
+      "pointOccupancyRatio": 0,
+      "meshOccupancyRatio": 0.020833333333333332,
+      "residentPointNodes": 0,
+      "renderedPoints": 0,
+      "pointDatasetTotal": 0,
+      "residentMeshTiles": 1,
+      "renderedMeshParts": 1,
+      "meshDrawCalls": 1,
+      "loadQueueLength": 0,
+      "lruEvictionsTotal": 0,
+      "lruEvictionsPerSec": 0,
+      "uploadBytesThisFrame": 0,
+      "bundleRecordCount": 23,
+      "bundleReuseRatio": 0.43902439024390244,
+      "chunkTableUsed": 1,
+      "chunkTableCapacity": 16384,
+      "arenaReallocationCount": 0,
+      "textureLayersUsed": 1,
+      "textureLayersCapacity": 48,
+      "externalTilesetsExpanded": 0,
+      "externalTilesetMaxDepth": 0,
+      "externalTilesetFailures": 0
+    },
+    "splat": {
+      "totalSplats": 9,
+      "visibleSplats": 6,
+      "culledSplats": 3,
+      "quadAreaPx": 17360,
+      "overdrawRatio": 0.03013888888888889,
+      "actualShDegree": 0,
+      "sortsPerSec": 2,
+      "sortSkipRatio": 0,
+      "sortMs": 0.090496,
+      "uploadMs": null,
+      "orderStalenessFrames": 0,
+      "loadedAssetName": "http://127.0.0.1:64140/fixtures/phase1b/lod-meta.json"
+    },
+    "vram": {
+      "totalBytes": 292499668,
+      "byCategory": {
+        "pick": 66860,
+        "overlay": 245760,
+        "uniform": 192,
+        "chunk-table": 1048672,
+        "metrics": 512,
+        "scene-points": 100663296,
+        "scene-mesh": 105747916,
+        "render-target": 12288000,
+        "scene-texture": 67108800,
+        "splat-work": 3232508,
+        "splat-arena": 2097152
+      }
+    }
+  }
+}

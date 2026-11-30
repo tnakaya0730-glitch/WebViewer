@@ -11,14 +11,17 @@ const tick = async () => { await Promise.resolve(); await Promise.resolve(); awa
 const camera = new Camera64();
 const view = (now = 0, threshold = 1) => ({ camera, width: 600, height: 400, now, pointThreshold: threshold, tileThreshold: threshold });
 
-function setup(root: LodNode<string>, kind: StreamKind, capacity = 12, bytes = 4) {
+function setup(root: LodNode<string>, kind: StreamKind, capacity = 12, bytes = 4,
+  preferEviction?: (kind: StreamKind, id: string) => boolean) {
   const reserved = new Set<string>();
   const released: string[] = [];
   const load = vi.fn(async (node: LodNode<string>) => node.id);
   const write = vi.fn();
+  const ready = vi.fn();
   const manager = new GlobalBudgetManager({
     load, occupancy: (arena) => arena === kind ? reserved.size / capacity : 0,
-    canLoad: () => true, pointCount: () => 1, ready() {}, error(error, detail) { throw new Error(error.id + ': ' + detail); },
+    canLoad: () => true, pointCount: () => 1, ready, preferEviction,
+    error(error, detail) { throw new Error(error.id + ': ' + detail); },
     reserve: (node) => {
       if (reserved.size >= capacity) return null;
       reserved.add(node.id);
@@ -29,7 +32,7 @@ function setup(root: LodNode<string>, kind: StreamKind, capacity = 12, bytes = 4
   manager.setRoots([{ node: root, kind }]);
   const frame = (now = 0, threshold = 1, budget = 100) =>
     manager.update(view(now, threshold), budget).map(({ value }) => value);
-  return { manager, reserved, released, load, write, frame };
+  return { manager, reserved, released, load, write, ready, frame };
 }
 
 describe('Global Budget Manager', () => {
@@ -86,6 +89,27 @@ describe('Global Budget Manager', () => {
     expect(released).toEqual(['root']);
     frame();
     expect(write.mock.calls).toHaveLength(1);
+  });
+
+  it('re-arms an on-demand frame when a whole upload fills the frame budget', async () => {
+    const root = node('root', 0, 2, [node('a', 1, 0), node('b', 1, 0)]);
+    const { frame, manager, ready } = setup(root, 'mesh', 12, UPLOAD_BYTES_PER_FRAME);
+    frame(); await tick(); frame(); await tick();
+    ready.mockClear();
+    expect(frame()).toEqual(['root']);
+    expect(manager.uploadBytesThisFrame).toBe(UPLOAD_BYTES_PER_FRAME);
+    expect(manager.loadQueueLength).toBe(1);
+    expect(ready).toHaveBeenCalledOnce();
+    expect(frame()).toEqual(['a', 'b']);
+  });
+
+  it('reclaims a preferred textured leaf ahead of an otherwise higher-ranked untextured leaf', async () => {
+    const root = node('root', 0, 2, [node('untextured', 1, 0), node('textured', 1, 0.05)]);
+    const { frame, released } = setup(root, 'mesh', 3, 4, (kind, id) => kind === 'mesh' && id === 'textured');
+    frame(); await tick(); frame(); await tick();
+    expect(frame()).toEqual(['untextured', 'textured']);
+    for (let i = 0; i < 31; i++) frame(1600, 1000);
+    expect(released).toEqual(['textured']);
   });
 
   it('evicts stale leaves only after both time gates and hysteresis, and stops at the low watermark', async () => {

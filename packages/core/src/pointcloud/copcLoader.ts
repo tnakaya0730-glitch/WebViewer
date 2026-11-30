@@ -36,11 +36,14 @@ export interface CopcEntry {
   pointCount: number;
 }
 
+export type CopcSource = { kind: 'url'; url: string } | { kind: 'blob'; blob: Blob };
+
 export interface CopcChunk {
   kind: 'copc';
-  url: string;
+  source: CopcSource;
   entry: CopcEntry;
   header: CopcHeader;
+  sample?: Uint32Array<ArrayBuffer>;
 }
 
 export interface LazChunkDecoder {
@@ -63,8 +66,13 @@ function requireBytes(bytes: Uint8Array, length: number): void {
 }
 
 export function parseCopcHeader(bytes: Uint8Array): CopcHeader {
-  requireBytes(bytes, 589);
   const v = viewOf(bytes);
+  if (bytes.length >= 26 && text(bytes, 0, 4) === 'LASF' &&
+      (bytes[24] !== 1 || bytes[25] !== 4 || (bytes.length >= 375 && v.getUint32(100, true) === 0) ||
+        (bytes.length >= 431 && text(bytes, 377, 16) !== 'copc'))) {
+    throw new SceneAssetError('unsupported_format', 'Only COPC 1.0 is supported. This is a non-COPC LAS/LAZ file.');
+  }
+  requireBytes(bytes, 589);
   if (text(bytes, 0, 4) !== 'LASF' || v.getUint8(24) !== 1 || v.getUint8(25) !== 4 ||
       v.getUint16(94, true) !== 375 || v.getUint32(100, true) < 1 ||
       text(bytes, 377, 16) !== 'copc' || v.getUint16(393, true) !== 1 || v.getUint16(395, true) !== 160) {
@@ -118,13 +126,16 @@ export function copcBounds(header: CopcHeader, entry: Pick<CopcEntry, 'depth' | 
   return { min, max: [min[0] + size, min[1] + size, min[2] + size] };
 }
 
-export function httpRangeReader(url: string): RangeReader {
+export function httpRangeReader(url: string, allowShortHeader = false): RangeReader {
   return async (offset, size, signal) => {
     const end = offset + size - 1;
     if (size <= 0 || !Number.isSafeInteger(end)) throw new SceneAssetError('bad_header', 'Invalid COPC range.');
     const response = await fetchAssetRange(url, offset, end, signal);
     const contentRange = response.headers.get('Content-Range');
-    if (contentRange && !new RegExp('^bytes ' + offset + '-' + end + '/(?:[0-9]+|\\*)$').test(contentRange)) {
+    const parsed = contentRange && /^bytes (\d+)-(\d+)\/(\d+|\*)$/.exec(contentRange);
+    const shortHeader = allowShortHeader && offset === 0 && parsed && +parsed[1]! === 0 &&
+      +parsed[2]! === +parsed[3]! - 1 && +parsed[3]! < size;
+    if (contentRange && (!parsed || +parsed[1]! !== offset || (+parsed[2]! !== end && !shortHeader))) {
       void response.body?.cancel().catch(() => {});
       throw new SceneAssetError('network', 'The server returned a different COPC byte range.');
     }
@@ -135,7 +146,7 @@ export function httpRangeReader(url: string): RangeReader {
       if (signal?.aborted) throw signal.reason;
       throw new SceneAssetError('network', String(error));
     }
-    if (bytes.length !== size) throw new SceneAssetError('truncated', 'Incomplete COPC range.');
+    if (bytes.length !== (shortHeader ? +parsed[3]! : size)) throw new SceneAssetError('truncated', 'Incomplete COPC range.');
     return bytes;
   };
 }
@@ -155,14 +166,32 @@ async function fetchAssetRange(url: string, offset: number, end: number, signal?
 export function blobRangeReader(blob: Blob): RangeReader {
   return async (offset, size, signal) => {
     signal?.throwIfAborted();
-    const bytes = new Uint8Array(await blob.slice(offset, offset + size).arrayBuffer());
+    if (offset < 0 || size <= 0 || !Number.isSafeInteger(offset + size)) throw new SceneAssetError('bad_header', 'Invalid COPC range.');
+    let bytes: Uint8Array<ArrayBuffer>;
+    try {
+      bytes = new Uint8Array(await blob.slice(offset, offset + size).arrayBuffer());
+    } catch (error) {
+      signal?.throwIfAborted();
+      if (error instanceof Error && error.name === 'NotReadableError') throw new SceneAssetError('network', error.message);
+      throw error;
+    }
+    signal?.throwIfAborted();
     requireBytes(bytes, size);
     return bytes;
   };
 }
 
-export async function loadCopc(url: string, signal?: AbortSignal, read = httpRangeReader(url)): Promise<PointOctree> {
-  const header = parseCopcHeader(await read(0, 589, signal));
+function sourceReader(source: CopcSource): RangeReader {
+  return source.kind === 'url' ? httpRangeReader(source.url) : blobRangeReader(source.blob);
+}
+
+export async function loadCopc(input: string | CopcSource, signal?: AbortSignal, reader?: RangeReader): Promise<PointOctree> {
+  const source: CopcSource = typeof input === 'string' ? { kind: 'url', url: input } : input;
+  const read = reader ?? sourceReader(source);
+  const readHeader = !reader && source.kind === 'url' ? httpRangeReader(source.url, true) : read;
+  const bytes = source.kind === 'blob' && source.blob.size === 0
+    ? new Uint8Array() : await readHeader(0, source.kind === 'blob' ? Math.min(source.blob.size, 589) : 589, signal);
+  const header = parseCopcHeader(bytes);
   let position = 589;
   for (let i = 1; i < header.vlrCount; i++) {
     if (position + 54 > header.pointOffset) throw new SceneAssetError('bad_header', 'COPC VLR exceeds point data offset.');
@@ -215,7 +244,7 @@ export async function loadCopc(url: string, signal?: AbortSignal, read = httpRan
           const current = node(entry.depth, entry.x, entry.y, entry.z);
           if (seenEntries.has(current.id)) throw new SceneAssetError('bad_header', 'Duplicate COPC hierarchy node.');
           seenEntries.add(current.id);
-          if (entry.pointCount) current.content = { kind: 'copc', header, entry, url };
+          if (entry.pointCount) current.content = { kind: 'copc', header, entry, source };
         }
       }
     }
@@ -225,8 +254,8 @@ export async function loadCopc(url: string, signal?: AbortSignal, read = httpRan
 }
 
 async function decodeRecords(chunk: CopcChunk, laz: LazChunkDecoder, signal?: AbortSignal): Promise<DataView> {
-  const { header, entry, url } = chunk;
-  const bytes = await httpRangeReader(url)(entry.offset, entry.byteSize, signal);
+  const { header, entry, source } = chunk;
+  const bytes = await sourceReader(source)(entry.offset, entry.byteSize, signal);
   const data = await laz.decode(bytes, header, entry.pointCount, signal);
   requireBytes(data, entry.pointCount * header.recordLength);
   return viewOf(data);
@@ -247,24 +276,36 @@ export async function resolveCopcColorShift(tree: PointOctree, laz: LazChunkDeco
     header.colorShift = laz.colorShift ?? 0;
     return;
   }
+  let rootRecords: DataView | undefined;
+  header.colorShift = 0;
   for (const node of [tree.root, ...tree.root.children.slice(0, 8)]) {
     if (node.content?.kind !== 'copc') continue;
     const chunk = node.content;
     const records = await decodeRecords(chunk, laz, signal);
+    if (node === tree.root) rootRecords = records;
     if (colorShift(records, chunk.entry.pointCount, header.recordLength) === 8) {
       header.colorShift = 8;
-      return;
+      break;
     }
   }
-  header.colorShift = 0;
+  const root = tree.root.content;
+  if (rootRecords && root?.kind === 'copc') {
+    root.sample = packRecords(root, copcBounds(header, root.entry), rootRecords, header.colorShift);
+  }
 }
 
 export async function decodeCopcChunk(chunk: CopcChunk, bounds: Bounds, laz: LazChunkDecoder, signal?: AbortSignal): Promise<Uint32Array<ArrayBuffer>> {
+  signal?.throwIfAborted();
+  if (chunk.sample) return chunk.sample;
   const { header, entry } = chunk;
-  const stride = header.recordLength;
   const v = await decodeRecords(chunk, laz, signal);
+  const shift = header.colorShift ?? laz.colorShift ?? (header.pointFormat !== 6 ? colorShift(v, entry.pointCount, header.recordLength) : 0);
+  return packRecords(chunk, bounds, v, shift);
+}
+
+function packRecords({ header, entry }: CopcChunk, bounds: Bounds, v: DataView, shift: 0 | 8): Uint32Array<ArrayBuffer> {
+  const stride = header.recordLength;
   const colored = header.pointFormat !== 6;
-  const shift = header.colorShift ?? laz.colorShift ?? (colored ? colorShift(v, entry.pointCount, stride) : 0);
   const packed = new Uint32Array(entry.pointCount * 3);
   for (let i = 0; i < entry.pointCount; i++) {
     const base = i * stride;

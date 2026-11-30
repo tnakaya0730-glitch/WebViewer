@@ -12,8 +12,13 @@
     "test": "vitest run",
     "test:browser": "node test/browser/smoke.mjs"
   },
+  "dependencies": {
+    "laz-perf": "0.0.7",
+    "meshoptimizer": "1.3.0"
+  },
   "devDependencies": {
     "@webgpu/types": "^0.1.51",
+    "draco3dgltf": "1.5.9",
     "typescript": "^5.7.0",
     "vitest": "^3.0.0"
   }

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type { PickResult, ViewerController } from '@webviewer/core';
 import { createViewer } from '@webviewer/core';
+import { recommendAsset } from './assetFormat';
 import type { UrlOptions } from './urlParams';
 import type { ToolMode } from './components/InspectPanel';
 import { dispatchCommand } from './commands';
@@ -111,7 +112,7 @@ export function Viewport({ options, onReady, onError, mode, onPick }: ViewportPr
     };
     const onDoubleClick = () => { if (modeRef.current === 'navigate' && viewer) dispatchCommand(viewer, { type: 'cameraReset' }); };
     const onContext = (event: MouseEvent) => event.preventDefault();
-    const isSupportedFile = (file: File) => /\.(ply|spz|glb)$/i.test(file.name);
+    const isSupportedFile = (file: File) => recommendAsset(file.name) !== null;
     const onDragOver = (event: DragEvent) => {
       if (!Array.from(event.dataTransfer?.items ?? []).some((item) => item.kind === 'file')) return;
       event.preventDefault(); setDragging(true);
@@ -124,8 +125,9 @@ export function Viewport({ options, onReady, onError, mode, onPick }: ViewportPr
       event.preventDefault(); setDragging(false);
       const file = Array.from(event.dataTransfer?.files ?? []).find(isSupportedFile);
       if (!viewer || !file) return;
-      const kind = /\.glb$/i.test(file.name) ? 'mesh' : 'splats';
-      dispatchCommand(viewer, { type: 'addLayer', kind, name: file.name, source: { type: 'file', name: file.name, file }, focus: true });
+      const recommendation = recommendAsset(file.name);
+      if (!recommendation) return;
+      dispatchCommand(viewer, { type: 'addLayer', kind: recommendation.kind, name: file.name, source: { type: 'file', name: file.name, file, formatHint: recommendation.formatHint }, focus: true });
     };
     const onKey = (event: KeyboardEvent) => {
       if (event.key.toLowerCase() === 'r' && !/input|textarea|select/i.test((event.target as HTMLElement | null)?.tagName ?? '') && viewer) dispatchCommand(viewer, { type: 'cameraReset' });
@@ -162,7 +164,7 @@ export function Viewport({ options, onReady, onError, mode, onPick }: ViewportPr
 
   return <>
     <canvas ref={canvasRef} className="viewport-canvas" aria-label="WebGPU 3D viewer" />
-    {dragging && <div className="drop-hint">Drop a .ply or .spz file to load 3DGS, or a .glb file to load City HLOD</div>}
+    {dragging && <div className="drop-hint">Drop a .ply, .spz, .sog, .glb, .copc.laz, .las, or .laz file to load it</div>}
     {unsupported && <div className="notice unsupported"><strong>WebGPU unavailable</strong><span>{unsupported}</span><span>Check COOP / COEP headers and use a browser with WebGPU support.</span></div>}
   </>;
 }

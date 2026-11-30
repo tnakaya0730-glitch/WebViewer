@@ -1,16 +1,18 @@
 import type { AssetLoadErrorCode } from '../api/types';
 import { PAGE_ELEMENTS } from '../gpu/arenaAllocator';
+import { SceneAssetError } from '../scene/assetError';
 import { ANTIALIASED, SH_DC, encodeSh, packColorOpacity, packQuaternion, writeStreamA, writeStreamB,
   writeStreamC, type Quaternion, type Vec3 } from './splatPacking';
 import type { SplatDataset } from './syntheticSplats';
 
 export const MAX_FILE_BYTES = 500 * 1024 * 1024;
-const MAX_SPLAT_POINTS = 3_000_000;
+export const MAX_SPLAT_POINTS = 3_000_000;
 const MAX_HEADER_BYTES = 1024 * 1024;
 
-export class SplatLoadError extends Error {
-  constructor(readonly code: AssetLoadErrorCode, message: string) {
-    super(message);
+export class SplatLoadError extends SceneAssetError {
+  constructor(code: AssetLoadErrorCode, message: string) {
+    super(code, message);
+    this.name = 'SplatLoadError';
   }
 }
 
@@ -18,7 +20,7 @@ function fail(code: AssetLoadErrorCode, message: string): never {
   throw new SplatLoadError(code, message);
 }
 
-function allocate(count: number, degree: number, name: string, ply: boolean): SplatDataset {
+export function allocate(count: number, degree: number, name: string, ply: boolean): SplatDataset {
   return {
     count: 0, a: new Uint32Array(count * 4), b: new Uint32Array(count * 4),
     c: degree ? new Uint8Array(count * 48) : null,
@@ -32,7 +34,7 @@ function allocate(count: number, degree: number, name: string, ply: boolean): Sp
   };
 }
 
-function addPosition(data: SplatDataset, floats: Float32Array, pos: Vec3, rgba: number): number {
+export function addPosition(data: SplatDataset, floats: Float32Array, pos: Vec3, rgba: number): number {
   const index = data.count++;
   writeStreamA(data.a, floats, index, pos, rgba);
   const linear = data.chunks[0]!.linear;
@@ -44,7 +46,7 @@ function addPosition(data: SplatDataset, floats: Float32Array, pos: Vec3, rgba: 
   return index;
 }
 
-function finish(data: SplatDataset): SplatDataset {
+export function finish(data: SplatDataset): SplatDataset {
   if (data.count === 0) fail('bad_header', 'The file contains no finite splats.');
   data.a = data.a.subarray(0, data.count * 4);
   data.b = data.b.subarray(0, data.count * 4);
@@ -126,6 +128,7 @@ async function loadPly(file: Blob, name: string): Promise<SplatDataset> {
   );
   if (requiredBytes > file.size) fail('truncated', 'PLY element data is incomplete.');
   const data = allocate(vertex.count, channels, name, true);
+  data.formatVersion = 'ply-1.0';
   const floats = new Float32Array(data.a.buffer);
   const fields = plyNames.map((key) => vertex.properties.get(key)!);
   const stride = vertex.properties.size * 4;
@@ -219,6 +222,7 @@ async function loadSpz(file: Blob, name: string): Promise<SplatDataset> {
   const view = new DataView(bytes.buffer);
   const { count, degree, version, fractionalBits, flags, shBytes, rotationBytes } = spzHeader(view);
   const data = allocate(count, degree, name, false);
+  data.formatVersion = 'spz-v' + version;
   const floats = new Float32Array(data.a.buffer);
   const alphaOffset = 16 + count * 9;
   const colorOffset = alphaOffset + count;
@@ -263,9 +267,9 @@ async function loadSpz(file: Blob, name: string): Promise<SplatDataset> {
   return finish(data);
 }
 
-export async function loadSplatFile(name: string, file: Blob): Promise<SplatDataset> {
+export async function loadSplatFile(name: string, file: Blob, format?: 'ply' | 'spz'): Promise<SplatDataset> {
   if (file.size > MAX_FILE_BYTES) fail('too_large', 'Splat files must be at most 500 MiB.');
-  if (/\.ply$/i.test(name)) return loadPly(file, name);
-  if (/\.spz$/i.test(name)) return loadSpz(file, name);
+  if (format === 'ply' || (!format && /\.ply$/i.test(name))) return loadPly(file, name);
+  if (format === 'spz' || (!format && /\.spz$/i.test(name))) return loadSpz(file, name);
   fail('unsupported_format', 'Only .ply and .spz splat files are supported.');
 }

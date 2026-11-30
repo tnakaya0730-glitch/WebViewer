@@ -153,7 +153,9 @@ function detachLayer(state: ViewerState, id: string): ViewerState {
   } };
 }
 
-export type LayerLoadPatch = Pick<LayerState, 'id' | 'status'> & { version?: number; bounds?: Bounds; error?: string; verticalDatum?: LayerState['verticalDatum'] };
+export type LayerLoadPatch = Pick<LayerState, 'id' | 'status'> & {
+  version?: number; bounds?: Bounds; error?: string; verticalDatum?: LayerState['verticalDatum']; kind?: LayerState['kind'];
+};
 export type SnapshotPatch = { layer?: LayerLoadPatch; camera?: CameraStateSnapshot; cameraSettled?: true; bookmark?: CameraBookmark };
 
 export function mergeSnapshotPatch(state: ViewerState, patch: SnapshotPatch): ViewerState {
