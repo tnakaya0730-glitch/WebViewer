@@ -5,6 +5,7 @@
 @group(0) @binding(8) var<storage, read_write> projectedOut: array<u32>;
 @group(0) @binding(9) var<storage, read_write> controlAndStats: array<atomic<u32>>;
 @group(0) @binding(10) var<storage, read> streamC: array<vec4<u32>>;
+@group(0) @binding(11) var<storage, read> streamCAlt: array<vec4<u32>>;
 
 var<workgroup> statsVisible: atomic<u32>;
 var<workgroup> statsArea: atomic<u32>;
@@ -41,9 +42,19 @@ fn shByte(coefficients: array<vec4<u32>, 3>, i: u32) -> f32 {
   return signedValue / select(127.0, 128.0, signedValue < 0.0);
 }
 
-fn sh(index: u32, direction: vec3<f32>) -> vec3<f32> {
+fn shCoefficients(index: u32) -> array<vec4<u32>, 3> {
   let base = index * 3u;
-  let coefficients = array<vec4<u32>, 3>(streamC[base], streamC[base + 1u], streamC[base + 2u]);
+  return array<vec4<u32>, 3>(streamC[base], streamC[base + 1u], streamC[base + 2u]);
+}
+
+fn shSplitCoefficients(index: u32) -> array<vec4<u32>, 3> {
+  // The projection settings reuse the radix shift word for the Stream C boundary.
+  if (index < uSplat.radixShift) { return shCoefficients(index); }
+  let base = (index - uSplat.radixShift) * 3u;
+  return array<vec4<u32>, 3>(streamCAlt[base], streamCAlt[base + 1u], streamCAlt[base + 2u]);
+}
+
+fn sh(coefficients: array<vec4<u32>, 3>, direction: vec3<f32>) -> vec3<f32> {
   let x = direction.x;
   let y = direction.y;
   let z = direction.z;
@@ -74,11 +85,11 @@ struct Footprint {
   depth: f32,
 }
 
-fn makeFootprint(a: vec4<u32>, b: vec4<u32>, linear: mat3x3<f32>, world: vec3<f32>) -> Footprint {
+fn makeFootprint(a: vec4<u32>, b: vec4<u32>, linear: mat3x3<f32>, world: vec3<f32>, layerOpacity: f32) -> Footprint {
   var result: Footprint;
   let p = cameraRelative(world);
   let z = -p.z;
-  let alpha = f32(a.w >> 24u) / 255.0;
+  let alpha = f32(a.w >> 24u) / 255.0 * layerOpacity;
   if (z <= uFrame.near || alpha < 1.0 / 255.0) { return result; }
 
   let q = p.xy / z;
@@ -179,6 +190,7 @@ struct Splat {
   linear: mat3x3<f32>,
   world: vec3<f32>,
   color: vec3<f32>,
+  opacity: f32,
 }
 
 fn splatAt(i: u32) -> Splat {
@@ -189,7 +201,8 @@ fn splatAt(i: u32) -> Splat {
   let c = chunkTable[page.w];
   let linear = transpose(mat3x3(c.x.xyz, c.y.xyz, c.z.xyz));
   return Splat(index, a, streamB[index], linear,
-    worldRelative(c, bitcast<vec3<f32>>(a.xyz)), unpack4x8unorm(a.w).rgb * 2.0 - vec3(0.5));
+    worldRelative(c, bitcast<vec3<f32>>(a.xyz)), unpack4x8unorm(a.w).rgb * 2.0 - vec3(0.5),
+    select(0.0, bitcast<f32>(layerTable[page.x].x), layerTable[page.x].y != 0u));
 }
 
 fn localDirection(m: mat3x3<f32>, world: vec3<f32>) -> vec3<f32> {
@@ -206,7 +219,7 @@ fn csProjectSh0(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocati
   let i = stageIndex(group) * 256u + lane;
   if (i < atomicLoad(&controlAndStats[15])) {
     let s = splatAt(i);
-    writeFootprint(i, makeFootprint(s.a, s.b, s.linear, s.world), s.color);
+    writeFootprint(i, makeFootprint(s.a, s.b, s.linear, s.world, s.opacity), s.color);
   }
   flushStats(lane);
 }
@@ -217,9 +230,23 @@ fn csProjectSh3(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocati
   let i = stageIndex(group) * 256u + lane;
   if (i < atomicLoad(&controlAndStats[15])) {
     let s = splatAt(i);
-    let footprint = makeFootprint(s.a, s.b, s.linear, s.world);
+    let footprint = makeFootprint(s.a, s.b, s.linear, s.world, s.opacity);
     var rgb = s.color;
-    if (footprint.alpha > 0.0) { rgb += sh(s.index, localDirection(s.linear, s.world)); }
+    if (footprint.alpha > 0.0) { rgb += sh(shCoefficients(s.index), localDirection(s.linear, s.world)); }
+    writeFootprint(i, footprint, rgb);
+  }
+  flushStats(lane);
+}
+
+@compute @workgroup_size(256)
+fn csProjectSh3Split(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
+  resetStats(lane);
+  let i = stageIndex(group) * 256u + lane;
+  if (i < atomicLoad(&controlAndStats[15])) {
+    let s = splatAt(i);
+    let footprint = makeFootprint(s.a, s.b, s.linear, s.world, s.opacity);
+    var rgb = s.color;
+    if (footprint.alpha > 0.0) { rgb += sh(shSplitCoefficients(s.index), localDirection(s.linear, s.world)); }
     writeFootprint(i, footprint, rgb);
   }
   flushStats(lane);

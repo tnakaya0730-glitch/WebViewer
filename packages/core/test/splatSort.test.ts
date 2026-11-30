@@ -1,3 +1,4 @@
+import { splatBlockLayout } from '../src/splat/splatPipeline';
 import { describe, expect, it } from 'vitest';
 import { CpuRadixSort, CpuSplatSort, keyRange, splatSortKey } from '../src/splat/cpuSplatSort';
 import { packColorOpacity, writeStreamA, writeStreamB } from '../src/splat/splatPacking';
@@ -63,4 +64,10 @@ describe('splat sorting', () => {
     });
     expect([...sorted]).toEqual([3 << 16, (3 << 16) + 1]);
   });
+});
+
+it('allocates every cull block for 32,769 and 98,303 splats packed into two physical pages', () => {
+  const blocks = splatBlockLayout([32769, 32767, 32769, 32767]);
+  expect(blocks).toEqual({ blocks: 514, maxBlocks: 129, maskBytes: 16448, blockBytes: 2056, superBytes: 4 });
+  expect(blocks.maskBytes).toBeGreaterThan((32769 + 98303) / 8);
 });

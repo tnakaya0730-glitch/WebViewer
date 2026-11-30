@@ -1,6 +1,6 @@
 import type { VramBreakdown } from '../api/types';
 
-export type ResourceCategory = 'render-target' | 'scene-mesh' | 'scene-points' | 'chunk-table' | 'metrics' | 'uniform' | 'splat-arena' | 'splat-work';
+export type ResourceCategory = 'render-target' | 'scene-mesh' | 'scene-points' | 'chunk-table' | 'metrics' | 'uniform' | 'splat-arena' | 'splat-work' | 'pick' | 'overlay';
 
 type TrackedResource = GPUBuffer | GPUTexture;
 

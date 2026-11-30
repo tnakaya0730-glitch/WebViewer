@@ -7,9 +7,12 @@ const TINT = 0xff32cdff;
 
 export class FeatureIds {
   private readonly tiles = new Map<number, Map<string, Map<number, number>>>();
+  private readonly keys: { tileUri: string; localFeatureId: number }[] = [];
   private next = 0;
 
   get count(): number { return this.next; }
+
+  key(id: number) { return this.keys[id]; }
 
   forTile(uri: string): (localId: number) => number {
     let hash = 2166136261;
@@ -23,6 +26,7 @@ export class FeatureIds {
       if (known !== undefined) return known;
       const id = this.next++;
       ids.set(localId, id);
+      this.keys[id] = { tileUri: uri, localFeatureId: localId };
       return id;
     };
   }

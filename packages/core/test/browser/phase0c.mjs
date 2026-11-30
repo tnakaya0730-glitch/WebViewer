@@ -179,7 +179,7 @@ async function assetFixtures(viewer) {
   const response = await fetch(path, { headers: { Range: 'bytes=704-767' } });
   expect(response.status === 206 && (await response.arrayBuffer()).byteLength === 64, 'Vite did not serve the COPC Range with 206.');
   const result = await loadAsset(viewer, { type: 'loadCopcUrl', url: path }, path);
-  expect(result.ok && result.warning?.includes('LAZ decoder') && result.bounds.min[0] === 984,
+  expect(result.ok && result.legacy === true && result.layerId === 'legacy-points' && result.warning?.includes('LAZ decoder') && result.bounds.min[0] === 984,
     'Worker did not parse the COPC hierarchy: ' + JSON.stringify(result));
   await frame(viewer, (t) => t.budget?.pointDatasetTotal === 7, 'loaded COPC hierarchy telemetry');
   const invalid = await loadAsset(viewer, { type: 'loadCopcUrl', url: '/__core_smoke__' }, '/__core_smoke__');

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { BenchmarkConfig, BenchmarkResult, ViewerController } from '@webviewer/core';
 import { useLongTaskProbe } from './useLongTaskProbe';
+import { dispatchCommand } from '../commands';
 
 export type WebBenchmarkResult = BenchmarkResult & {
   hiddenDuringRun: boolean;
@@ -58,12 +59,12 @@ export function useBenchmarkProbe(
     document.addEventListener('visibilitychange', onVisibilityChange);
     startLongTaskProbe(config.warmupSeconds);
     setRunning(true);
-    viewer.dispatch({ type: 'startBenchmark', config });
+    dispatchCommand(viewer, { type: 'startBenchmark', config });
   }, [startLongTaskProbe, stopRunProbes, viewer]);
 
   const cancelBenchmark = useCallback(() => {
     if (!viewer) return;
-    viewer.dispatch({ type: 'cancelBenchmark' });
+    dispatchCommand(viewer, { type: 'cancelBenchmark' });
     finishLongTaskProbe();
     stopRunProbes();
     setRunning(false);

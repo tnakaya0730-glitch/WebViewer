@@ -1,4 +1,4 @@
-import type { FrameTelemetry, PassTimingMs, SchedulerState, ViewerSettings } from '../api/types';
+import type { FrameTelemetry, LayerState, PassTimingMs, SchedulerState, ViewerSettings, ViewerSnapshot } from '../api/types';
 import type { Camera64 } from '../camera/camera64';
 import { createReversedZPerspective } from '../camera/projection';
 import { DepthContractConstants as depth } from '../contracts/coordinates';
@@ -9,12 +9,17 @@ import { isSplatScene, type SplatDataset } from '../splat/syntheticSplats';
 import {
   ChunkCount, InstanceBytes, JitterGridQuadCount, OcclusionBoxes, SceneIds, writeBoxInstances, writePointInstances, writeSceneChunks,
 } from '../scene/syntheticScenes';
+import { OVERLAY_CAPACITY, OVERLAY_STRIDE, OverlayFrame } from '../annotations/overlayMath';
+import { Picker, type PickQueue } from '../picking/picker';
+import { pickBindGroupLayout } from '../picking/pickLayout';
+import type { SplatLayer } from '../scene/layerManager';
 import { GpuResourceTracker } from './resourceTracker';
 import { StreamingScene, usesStreaming, type SceneAssets, type StreamServices } from '../scene/streamingScene';
 import sceneWgsl from './shaders/scene.wgsl?raw';
 import edlWgsl from './shaders/edl.wgsl?raw';
 import upscaleWgsl from './shaders/upscale.wgsl?raw';
 import overlayWgsl from './shaders/overlay.wgsl?raw';
+import legacyPickShader from '../picking/legacyPick.wgsl?raw';
 
 export interface GpuCanvasSurface {
   width: number;
@@ -48,6 +53,7 @@ interface Targets {
   edl: Pipeline;
   upscale: readonly [Pipeline, Pipeline];
   overlay: Pipeline;
+  decorations: Pipeline;
 }
 
 export interface RenderedFrame {
@@ -76,6 +82,13 @@ export class Renderer {
   private context: GPUCanvasContext | null = null;
   private targets: Targets | null = null;
   private disposed = false;
+  private overlaysUploaded = false;
+  private picker!: Picker;
+  private legacyPickPipelines!: Readonly<Record<'boxes' | 'points' | 'demo', GPURenderPipeline>>;
+  private drawData = new WeakMap<Pipeline, GPUBuffer>();
+  private decorationPipeline!: GPURenderPipeline;
+  private decorations!: GPUBuffer;
+  private targetsGeneration = 0;
   private readonly frameData = new ArrayBuffer(uniformSize);
   private readonly frameFloats = new Float32Array(this.frameData);
   private readonly frameFlags = new Uint32Array(this.frameData);
@@ -105,8 +118,36 @@ export class Renderer {
     private readonly onCpuSortReady: () => void,
     private readonly streamServices?: StreamServices,
     public arenaReallocationCount = 0,
+    private readonly overlays = new OverlayFrame(),
   ) {
     this.tracker = new GpuResourceTracker(device);
+  }
+
+  private async initializePicking(diagnostics: string[]) {
+    const device = this.device;
+    // Reuse the Phase 0 vertex calculations without changing the ordinary shader.
+    const functions = sceneWgsl.replace(/@vertex\s+fn (vsBoxes|vsPoints|vsDemo)/g, 'fn $1')
+      .replace(/@builtin\((?:vertex_index|instance_index)\) /g, '');
+    const module = await compile(device, 'Legacy pick IDs', functions + legacyPickShader, diagnostics);
+    const baseEntries: GPUBindGroupLayoutEntry[] = [0, 1, 2].map((binding) => ({
+      binding, visibility: GPUShaderStage.VERTEX,
+      buffer: { type: binding === 0 ? 'uniform' : 'read-only-storage' },
+    }));
+    const build = (entryPoint: string, instanced: boolean, cullMode: GPUCullMode = 'none') => {
+      const base = device.createBindGroupLayout({ entries: instanced ? baseEntries : baseEntries.slice(0, 2) });
+      return device.createRenderPipelineAsync({
+        layout: device.createPipelineLayout({ bindGroupLayouts: [base, pickBindGroupLayout(device)] }),
+        vertex: { module, entryPoint }, fragment: { module, entryPoint: 'fsPick', targets: [{ format: 'rg32uint' }] },
+        primitive: { cullMode },
+        depthStencil: { format: depth.format, depthWriteEnabled: true, depthCompare: depth.compare },
+      });
+    };
+    const [picker, boxes, points, demo] = await Promise.all([
+      Picker.create(device, this.tracker, diagnostics), build('pickBoxes', true, 'back'),
+      build('pickPoints', true), build('pickDemo', false),
+    ]);
+    this.legacyPickPipelines = { boxes, points, demo };
+    this.picker = picker;
   }
 
   async initialize(diagnostics: string[]): Promise<void> {
@@ -128,7 +169,7 @@ export class Renderer {
       depthStencil: { format: depth.format, depthWriteEnabled: true, depthCompare: depth.compare },
       multisample: { count: depth.sampleCount },
     });
-    const [boxes, points, demo, edlPass, upscalePass, overlayPass] = await Promise.all([
+    const [boxes, points, demo, edlPass, upscalePass, overlayPass, decorations] = await Promise.all([
       scenePipeline('vsBoxes', 'back'),
       scenePipeline('vsPoints'),
       scenePipeline('vsDemo'),
@@ -148,12 +189,25 @@ export class Renderer {
         fragment: { module: overlay, entryPoint: 'fsOverlay', targets: [{ format: this.format }] },
         primitive: { topology: 'line-list' },
       }),
+      device.createRenderPipelineAsync({
+        label: 'Annotation pins and measurements', layout: 'auto',
+        vertex: { module: overlay, entryPoint: 'vsDecoration' },
+        fragment: { module: overlay, entryPoint: 'fsDecoration', targets: [{ format: this.format, blend: {
+          color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha' },
+          alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha' },
+        } }] },
+        primitive: { topology: 'triangle-strip' },
+      }),
+      this.initializePicking(diagnostics),
     ]);
     this.boxPipeline = boxes;
     this.pointPipeline = points;
     this.edlPipeline = edlPass;
     this.upscalePipeline = upscalePass;
     this.overlayPipeline = overlayPass;
+    this.decorationPipeline = decorations;
+    this.decorations = await this.tracker.createBuffer({ label: 'Overlay instances', size: OVERLAY_CAPACITY * OVERLAY_STRIDE * 4,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST }, 'overlay');
     this.frameUniform = await this.tracker.createBuffer({
       label: 'Frame uniform', size: uniformSize, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     }, 'uniform');
@@ -177,22 +231,28 @@ export class Renderer {
     return this.tracker.bytes;
   }
 
-  isPrepared(width: number, height: number, settings: ViewerSettings, loaded: SplatDataset | null, assets = noSceneAssets): boolean {
-    return this.targets?.width === width && this.targets.height === height && !this.needsInstances(settings) &&
+  isPrepared(width: number, height: number, settings: ViewerSettings, loaded: SplatDataset | readonly SplatLayer[] | null, assets = noSceneAssets): boolean {
+    return this.targets?.width === width && this.targets.height === height && !this.needsInstances(settings, assets) &&
       (!usesStreaming(settings, assets) || this.streaming?.budgetMb === settings.vramBudgetMb) &&
-      (!isSplatScene(settings.scene) || (this.splats?.arenaBudgetMb === this.splatArenaBudget(settings) &&
+      (!this.usesSplats(settings, loaded) || (this.splats?.arenaBudgetMb === this.splatArenaBudget(settings, loaded) &&
         this.splats.isPrepared(settings, loaded)));
   }
 
-  private splatArenaBudget(settings: ViewerSettings): number | null {
-    return settings.scene === 'integrated' ? settings.vramBudgetMb : null;
+  private usesSplats(settings: ViewerSettings, loaded: SplatDataset | readonly SplatLayer[] | null): boolean {
+    return Array.isArray(loaded) ? loaded.length > 0 : isSplatScene(settings.scene);
+  }
+
+  private splatArenaBudget(settings: ViewerSettings, loaded: SplatDataset | readonly SplatLayer[] | null): number | null {
+    return settings.scene === 'integrated' && (!Array.isArray(loaded) || (loaded.length === 1 &&
+      (loaded[0]!.preset || loaded[0]!.legacy))) ? settings.vramBudgetMb : null;
   }
 
   async prepare(
     width: number, height: number, settings: ViewerSettings, canvas: GpuCanvasSurface,
-    loaded: SplatDataset | null, diagnostics: string[], assets = noSceneAssets,
+    loaded: SplatDataset | readonly SplatLayer[] | null, diagnostics: string[], assets = noSceneAssets,
+    truncated?: (id: string, truncated: boolean) => void,
   ): Promise<boolean> {
-    if (this.needsInstances(settings)) await this.prepareInstances(settings);
+    if (this.needsInstances(settings, assets)) await this.prepareInstances(settings);
     if (usesStreaming(settings, assets) && this.streaming?.budgetMb !== settings.vramBudgetMb) {
       if (!this.streamServices) throw new Error('Streaming services were not configured.');
       const prior = this.streaming;
@@ -209,8 +269,8 @@ export class Renderer {
       }
       this.streaming = streaming;
     }
-    if (isSplatScene(settings.scene)) {
-      const arenaBudget = this.splatArenaBudget(settings);
+    if (this.usesSplats(settings, loaded)) {
+      const arenaBudget = this.splatArenaBudget(settings, loaded);
       if (this.splats?.arenaBudgetMb !== arenaBudget) {
         this.splats?.dispose();
         this.splats = null;
@@ -226,7 +286,7 @@ export class Renderer {
         }
         this.splats = splats;
       }
-      await this.splats.prepare(settings, loaded);
+      await this.splats.prepare(settings, loaded, truncated);
     }
     return this.ensureTargets(width, height, canvas);
   }
@@ -261,10 +321,14 @@ export class Renderer {
       const overlay = this.pipelineWithBindings(this.overlayPipeline, [
         uniform, { binding: 1, resource: depthView }, { binding: 2, resource: { buffer: this.chunkTable } },
       ]);
+      const decorations = this.pipelineWithBindings(this.decorationPipeline, [
+        uniform, { binding: 1, resource: depthView }, { binding: 3, resource: { buffer: this.decorations } },
+      ]);
       if (canvas.width !== width) canvas.width = width;
       if (canvas.height !== height) canvas.height = height;
       this.releaseTargets();
-      this.targets = { width, height, colors: [color, colorB], depth: depthTexture, colorViews, depthView, edl, upscale, overlay };
+      this.targets = { width, height, colors: [color, colorB], depth: depthTexture, colorViews, depthView, edl, upscale, overlay, decorations };
+      this.targetsGeneration++;
       return true;
     } catch (error) {
       this.tracker.destroy(color);
@@ -277,6 +341,9 @@ export class Renderer {
   render(
     camera: Camera64, settings: ViewerSettings, activeScale: number, now: number, state: SchedulerState,
     simulateInteraction: boolean, forceSort: boolean, assets = noSceneAssets, highlight: number | null = null,
+    loaded: SplatDataset | readonly SplatLayer[] | null = null, layerStates?: ReadonlyMap<number, LayerState>,
+    snapshot?: ViewerSnapshot, picks?: PickQueue, frameId = 0, dpr = 1,
+    projections?: (packet: import('../api/types').OverlayProjectionPacket) => void,
   ): RenderedFrame {
     const targets = this.targets;
     const context = this.context;
@@ -299,7 +366,7 @@ export class Renderer {
       timestampWrites: frame.writes('scene'),
     });
     scene.setViewport(0, 0, internalWidth, internalHeight, depth.ndcMin, depth.ndcMax);
-    const { draw, vertices, instances, points } = this.sceneDraw(settings);
+    const { draw, vertices, instances, points } = this.sceneDraw(settings, assets);
     if (draw) {
       scene.setPipeline(draw.pipeline);
       scene.setBindGroup(0, draw.group);
@@ -324,8 +391,29 @@ export class Renderer {
       pass.draw(3);
       pass.end();
     }
-    const splat = isSplatScene(settings.scene) ? this.splats : null;
-    const splatOrderUpdated = splat?.encode(encoder, camera, settings, frame, depthView, internalWidth, internalHeight) ?? false;
+    const splat = this.usesSplats(settings, loaded) ? this.splats : null;
+    const splatOrderUpdated = splat?.encode(encoder, camera, settings, frame, depthView, internalWidth, internalHeight, layerStates, width / height) ?? false;
+    if (picks?.hasPending) {
+      const splatPick = (frame.passMask & passBit('splatRaster')) !== 0 ? splat?.pickBindings() ?? null : null;
+      const stream = streams ? this.streaming : null;
+      const layerIds = new Map<number, string>();
+      for (const [slot, entry] of layerStates ?? []) layerIds.set(slot, entry.id);
+      this.picker.encode(encoder, picks, {
+        frameId, cameraPos64: camera.position.slice(), cameraRot64: camera.rotation.slice(), fovYRad: camera.fovYRad,
+        near: camera.near, canvasW: width, canvasH: height, internalW: internalWidth, internalH: internalHeight, activeScale,
+        splatGeneration: splatPick?.generation ?? 0, targetsGeneration: this.targetsGeneration,
+      }, depthView, splatPick, layerIds, draw || stream?.hasPickGeometry ? (pass, matrix) => {
+        if (draw) {
+          const pipeline = this.legacyPickPipelines[settings.scene === 'points' ? 'points' :
+            settings.scene === 'boxes' || settings.scene === 'splats_occluded' ? 'boxes' : 'demo'];
+          pass.setPipeline(pipeline);
+          pass.setBindGroup(0, this.sceneGroup(pipeline, this.drawData.get(draw)));
+          pass.setBindGroup(1, matrix);
+          pass.draw(vertices, instances);
+        }
+        stream?.drawPick(pass, matrix);
+      } : null);
+    }
     const swapchain = context.getCurrentTexture().createView();
     const up = encoder.beginRenderPass({
       label: 'Upscale',
@@ -345,10 +433,23 @@ export class Renderer {
     over.setPipeline(overlay.pipeline);
     over.setBindGroup(0, overlay.group);
     over.draw(10);
+    const items = snapshot && this.overlays.prepare(snapshot, { position: camera.position, rotation: camera.rotation,
+      near: camera.near, fov: camera.fovYRad, width, height, dpr }, frameId);
+    if (items && items.count > 0) {
+      if (items.packet || !this.overlaysUploaded) {
+        this.device.queue.writeBuffer(this.decorations, 0, this.overlays.instances, 0, items.count * OVERLAY_STRIDE);
+        this.overlaysUploaded = true;
+      }
+      over.setPipeline(targets.decorations.pipeline);
+      over.setBindGroup(0, targets.decorations.group);
+      over.draw(4, items.count);
+    }
     over.end();
     const slot = this.timestamps?.encodeReadback(encoder);
     this.device.queue.submit([encoder.finish()]);
     splat?.afterSubmit();
+    if (picks) this.picker.afterSubmit(picks, (id) => this.streamServices?.ids.key(id));
+    if (items?.packet) projections?.(items.packet);
 
     const timing = this.timestamps
       ? (slot ? this.timestamps.read(slot, frame).then((passes) => ({ passes, submitLatencyMs: null })) : null)
@@ -358,7 +459,7 @@ export class Renderer {
       counts: {
         drawCalls: 2 + Number(runEdl) + Number(draw !== null) + (streams?.drawCalls ?? 0) + Number((frame.passMask & passBit('splatRaster')) !== 0),
         vertices: vertices * instances + (streams?.vertices ?? 0) + 13 + Number(runEdl) * 3,
-        instances, points: points + (streams?.points ?? 0),
+        instances: instances + (streams?.occlusionBoxes ?? 0), points: points + (streams?.points ?? 0),
       },
       budget: streams?.budget ?? null,
       passMask: frame.passMask,
@@ -367,6 +468,8 @@ export class Renderer {
       timing,
     };
   }
+
+  abortPicks(queue: PickQueue): void { this.picker.abortFrame(queue); }
 
   splatTelemetry(frame: RenderedFrame) {
     return frame.splatScene ? this.splats?.telemetry(frame.resolution.internalWidth, frame.resolution.internalHeight) ?? null : null;
@@ -395,7 +498,7 @@ export class Renderer {
     this.tracker.dispose();
   }
 
-  private sceneDraw(settings: ViewerSettings): {
+  private sceneDraw(settings: ViewerSettings, assets: SceneAssets): {
     draw: Pipeline | null; vertices: number; instances: number; points: number;
   } {
     switch (settings.scene) {
@@ -407,12 +510,13 @@ export class Renderer {
       case 'point_octree':
       case 'city_hlod':
       case 'integrated': return { draw: null, vertices: 0, instances: 0, points: 0 };
-      case 'splats_occluded': return { draw: this.occluders!, vertices: 36, instances: OcclusionBoxes.length / 4, points: 0 };
+      case 'splats_occluded': return assets.layers ? { draw: null, vertices: 0, instances: 0, points: 0 }
+        : { draw: this.occluders!, vertices: 36, instances: OcclusionBoxes.length / 4, points: 0 };
     }
   }
 
-  private needsInstances(settings: ViewerSettings): boolean {
-    if (settings.scene === 'splats_occluded') return this.occluders === null;
+  private needsInstances(settings: ViewerSettings, assets: SceneAssets): boolean {
+    if (settings.scene === 'splats_occluded') return !assets.layers && this.occluders === null;
     if (settings.scene === 'boxes') return (this.boxes?.capacity ?? 0) < settings.boxCount;
     if (settings.scene === 'points') return (this.points?.capacity ?? 0) < settings.pointCount;
     return false;
@@ -425,6 +529,7 @@ export class Renderer {
       }, 'scene-mesh');
       this.device.queue.writeBuffer(buffer, 0, OcclusionBoxes);
       this.occluders = { pipeline: this.boxPipeline, group: this.sceneGroup(this.boxPipeline, buffer) };
+      this.drawData.set(this.occluders, buffer);
       return;
     }
     const points = settings.scene === 'points';
@@ -443,6 +548,7 @@ export class Renderer {
       buffer.unmap();
       const pipeline = points ? this.pointPipeline : this.boxPipeline;
       const next = { buffer, capacity, pipeline, group: this.sceneGroup(pipeline, buffer) };
+      this.drawData.set(next, buffer);
       if (points) this.points = next;
       else this.boxes = next;
       if (old) this.tracker.destroy(old.buffer);

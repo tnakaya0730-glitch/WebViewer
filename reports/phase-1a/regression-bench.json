@@ -1,0 +1,10 @@
+[
+  {"condition":"1-octree-1m","path":"legacy","baselineMs":18.11,"currentMs":18.185,"degradationPct":0.414,"equivalentAdapter":true,"frames":342,"uncapturedErrors":0},
+  {"condition":"2-city-50k","path":"legacy","baselineMs":18.21,"currentMs":18.24,"degradationPct":0.165,"equivalentAdapter":true,"frames":342,"uncapturedErrors":0},
+  {"condition":"3-integrated-balanced","path":"legacy","baselineMs":18.195,"currentMs":18.145,"degradationPct":-0.275,"equivalentAdapter":true,"frames":457,"uncapturedErrors":0},
+  {"condition":"4-integrated-4k","path":"legacy","baselineMs":18.1,"currentMs":18.2,"degradationPct":0.552,"equivalentAdapter":true,"frames":343,"uncapturedErrors":0},
+  {"condition":"1-octree-1m","path":"layers","baselineMs":18.11,"currentMs":18.095,"degradationPct":-0.083,"equivalentAdapter":true,"frames":342,"uncapturedErrors":0},
+  {"condition":"2-city-50k","path":"layers","baselineMs":18.21,"currentMs":18.065,"degradationPct":-0.796,"equivalentAdapter":true,"frames":343,"uncapturedErrors":0},
+  {"condition":"3-integrated-balanced","path":"layers","baselineMs":18.195,"currentMs":18.11,"degradationPct":-0.467,"equivalentAdapter":true,"frames":457,"uncapturedErrors":0},
+  {"condition":"4-integrated-4k","path":"layers","baselineMs":18.1,"currentMs":18.115,"degradationPct":0.083,"equivalentAdapter":true,"frames":343,"uncapturedErrors":0}
+]

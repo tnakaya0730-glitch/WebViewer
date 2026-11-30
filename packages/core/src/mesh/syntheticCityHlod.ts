@@ -1,6 +1,7 @@
 import { rgba8 } from '../pointcloud/pointPacking';
 import { boundingSphere, type Bounds, type Vec3 } from '../scene/streamingGeometry';
-import type { DecodedMesh } from './meshGeometry';
+import { emptyBounds, includePoint, type DecodedMesh } from './meshGeometry';
+import { OcclusionBoxes } from '../scene/syntheticScenes';
 import type { MeshNode, SyntheticMeshChunk } from './tilesetLoader';
 
 export const syntheticCityParts = 50_000;
@@ -63,4 +64,35 @@ export function generateCityChunk(chunk: SyntheticMeshChunk, bounds: Bounds): De
     }
   }
   return { origin, bounds, parts: count, primitives: [{ positions, normals, colors, features, indices }] };
+}
+
+export function createOcclusionBoxes(): MeshNode {
+  const tileUri = 'synthetic:occlusion-boxes';
+  const bounds = emptyBounds();
+  const parts = OcclusionBoxes.length / 4;
+  const positions = new Float32Array(parts * 72), normals = new Float32Array(parts * 72);
+  const colors = new Uint32Array(parts * 24), features = new Uint32Array(parts * 24), indices = new Uint32Array(parts * 36);
+  for (let box = 0; box < parts; box++) {
+    const offset = box * 4;
+    const x = OcclusionBoxes[offset]!, y = OcclusionBoxes[offset + 1]!, z = OcclusionBoxes[offset + 2]!, h = OcclusionBoxes[offset + 3]!;
+    const hue = (box * 0.618034) % 1;
+    const color = rgba8(Math.round((0.18 + 0.78 * hue) * 255), Math.round((0.62 - 0.08 * hue) * 255),
+      Math.round((0.96 - 0.73 * hue) * 255));
+    includePoint(bounds, [x - h, y - h, z - h]);
+    includePoint(bounds, [x + h, y + h, z + h]);
+    for (const [i, face] of faces.entries()) {
+      const first = box * 24 + i * 4;
+      for (const [j, corner] of face.corners.entries()) {
+        const v = first + j;
+        positions.set([x + ((corner & 1) ? h : -h), y + ((corner & 2) ? h : -h), z + ((corner & 4) ? h : -h)], v * 3);
+        normals.set(face.normal, v * 3);
+        colors[v] = color;
+        features[v] = box;
+      }
+      indices.set([first, first + 1, first + 2, first + 2, first + 1, first + 3], box * 36 + i * 6);
+    }
+  }
+  const mesh: DecodedMesh = { origin: [0, 0, 0], bounds, parts, primitives: [{ positions, normals, colors, features, indices }] };
+  return { id: tileUri, bounds, sphere: boundingSphere(bounds), lodLevel: 0, error: 0,
+    content: { kind: 'decoded', mesh, tileUri }, children: [] };
 }

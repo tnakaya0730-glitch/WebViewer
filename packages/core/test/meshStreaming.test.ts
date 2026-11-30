@@ -133,16 +133,18 @@ describe('GLB and explicit 3D Tiles', () => {
 });
 
 it('keeps RenderBundles across visibility changes and invalidates before arena slot reuse', async () => {
+  vi.stubGlobal('GPUShaderStage', { VERTEX: 1, FRAGMENT: 2 });
   const pipeline = { getBindGroupLayout: vi.fn() };
   const encoder = { setPipeline: vi.fn(), setVertexBuffer: vi.fn(), setIndexBuffer: vi.fn(),
     setBindGroup: vi.fn(), drawIndexedIndirect: vi.fn(), finish: vi.fn(() => ({})) };
   const writeBuffer = vi.fn((_buffer: GPUBuffer, _offset: number, data: Uint32Array) => data.slice());
-  const device = { queue: { writeBuffer }, createShaderModule: vi.fn(), createRenderPipelineAsync: vi.fn(async () => pipeline),
-    createBindGroup: vi.fn(), createRenderBundleEncoder: vi.fn(() => encoder) };
+  const device = { queue: { writeBuffer }, createShaderModule: vi.fn(() => ({ getCompilationInfo: async () => ({ messages: [] }) })), createRenderPipelineAsync: vi.fn(async () => pipeline),
+    createBindGroup: vi.fn(), createBindGroupLayout: vi.fn(() => ({})), createPipelineLayout: vi.fn(), createRenderBundleEncoder: vi.fn(() => encoder) };
   const commands = { size: 200 } as GPUBuffer;
   const arena = { commands, vertices: { buffer: {} }, indices: { buffer: {} } };
   const mesh = await MeshPipeline.create(device as unknown as GPUDevice, 'rgba8unorm', {} as GPUBuffer, {} as GPUBuffer,
-    { buffer: {} } as Parameters<typeof MeshPipeline.create>[4], arena as Parameters<typeof MeshPipeline.create>[5]);
+    {} as GPUBuffer, { buffer: {} } as Parameters<typeof MeshPipeline.create>[5], arena as Parameters<typeof MeshPipeline.create>[6]);
+  vi.unstubAllGlobals();
   const pass = { executeBundles: vi.fn() } as unknown as GPURenderPassEncoder;
   const first = { command: 4, indexCount: 3 }, second = { command: 6, indexCount: 9 };
   mesh.add([first, second]);
