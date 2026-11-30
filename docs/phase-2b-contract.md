@@ -95,7 +95,7 @@ tools/optimizer/
 - **空ノード禁止**：`count === 0` の `lods` は絶対に書かない（REPLACE 切替時の穴を防止するため、空ノードは枝刈りする）。
 - `bound: { min, max }` は軸反転前の生座標で、スプラット半径（約 `3 * exp(maxScale)`）でパディング。
 - 総ノード数 `<= 50,000`、深度 `<= 64`、子分岐数 `<= 8`（`childrenCut` が予算内に収まるため）、葉ノード群は入力スプラットをちょうど 1 回ずつ分割し、各葉は目標 `16k–64k`（小テストデータでは `--min-node-splats` で調整可能）、ラン範囲 `[offset, offset + count)` は連続。
-- **粗 LOD 集約アルゴリズム（固定）**：各親ノードの粗 LOD は **自部分木の葉のみ** から重要度 `sigmoid(opacity) * exp(s0 + s1 + s2)` 上位＋空間ボクセル層化サンプリングで `target_count = max(1, child_total / 4)` 点を選出し、代表スプラットの log-scale を `+ln(cbrt(child_total / target_count))` だけわずかに補正して面積被覆を維持する（`count < child_total` を厳守）。
+- **粗 LOD 集約アルゴリズム（固定）**：各親ノードの粗 LOD は **自部分木の葉のみ** から重要度 `sigmoid(opacity) * exp(s0 + s1 + s2)` 上位＋空間ボクセル層化サンプリングで `target_count = max(1, child_total / 4)` 点を選出し、代表スプラットの log-scale を `+ln(cbrt(subtree_leaf_total / target_count))` だけ補正して多段階層でも面積被覆を維持する（`count < child_total` を厳守、1 ファイル上限はランタイム 64 MiB キャッシュに収まる既定 `262,144` スプラット）。
 
 ---
 
@@ -111,7 +111,7 @@ tools/optimizer/
 - **GLB 出力規約（I1）**：
   - 単一 BIN バッファ（4 B アライン・sparse なし・`TRIANGLES` のみ）。
   - `u16` インデックスは **`verts <= 65535`** のときのみ使用（`65536` 以上は `u32`）。
-  - `_FEATURE_ID_0`（`UNSIGNED_SHORT` / `UNSIGNED_INT` / `FLOAT`）＋ `EXT_mesh_features: { featureIds: [{ attribute: 0, featureCount }] }` を出力（入力が `_BATCHID` なら `_FEATURE_ID_0` へ移行、無ければ元ノード添字から合成してバッチ化によるピッキング退行を防止）。
+  - `_FEATURE_ID_0`（glTF 仕様準拠：`<= 65535` は `UNSIGNED_SHORT`、`<= 2^24` は `FLOAT`、超過時は密リマップまたはエラー。`UNSIGNED_INT` は使用しない）＋ `EXT_mesh_features: { featureIds: [{ attribute: 0, featureCount }] }` を出力（入力が `_BATCHID` なら `_FEATURE_ID_0` へ移行、無ければ元ノード添字から衝突しない名前空間で合成してバッチ化によるピッキング退行を防止）。共有テクスチャは出力ディレクトリ内の `textures/<n>.<ext>` へ 1 度だけ書き出し、各タイル GLB から相対 `image.uri` で参照する。
   - 入力ノード変換は `f64` でベイクし、`det(linear) < 0` 時は三角形ワインディング反転＋法線再正規化。
   - `baseColorFactor`・`baseColorTexture`・`TEXCOORD_0`・`KHR_texture_transform`・`alphaMode`/`alphaCutoff`・`KHR_materials_unlit`・`EXT_texture_webp`・`KHR_texture_basisu` を維持。Draco / Meshopt / スキン付入力 GLB は明示エラー（`UnsupportedInput`）。
 - **純 Rust 頂点クラスタリング簡略化（I2）**：

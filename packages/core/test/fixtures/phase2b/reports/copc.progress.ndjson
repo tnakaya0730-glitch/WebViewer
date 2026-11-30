@@ -1,0 +1,7 @@
+{"type":"progress","schemaVersion":1,"pipeline":"copc","stage":"read","done":0,"total":1,"fraction":0}
+{"type":"progress","schemaVersion":1,"pipeline":"copc","stage":"normalize","done":1,"total":1,"fraction":1}
+{"type":"progress","schemaVersion":1,"pipeline":"copc","stage":"index","done":5000,"total":5000,"fraction":1}
+{"type":"progress","schemaVersion":1,"pipeline":"copc","stage":"encode","done":25,"total":25,"fraction":1}
+{"type":"progress","schemaVersion":1,"pipeline":"copc","stage":"write","done":1,"total":1,"fraction":1}
+{"type":"progress","schemaVersion":1,"pipeline":"copc","stage":"finalize","done":0,"total":1,"fraction":0}
+{"type":"progress","schemaVersion":1,"pipeline":"copc","stage":"done","done":1,"total":1,"fraction":1}

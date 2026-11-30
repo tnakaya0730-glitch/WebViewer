@@ -1,0 +1,6 @@
+{"type":"progress","schemaVersion":1,"pipeline":"tiles","stage":"read","done":0,"total":1,"fraction":0}
+{"type":"progress","schemaVersion":1,"pipeline":"tiles","stage":"index","done":1,"total":1,"fraction":1}
+{"type":"progress","schemaVersion":1,"pipeline":"tiles","stage":"simplify","done":33,"total":33,"fraction":1}
+{"type":"progress","schemaVersion":1,"pipeline":"tiles","stage":"write","done":37,"total":37,"fraction":1}
+{"type":"progress","schemaVersion":1,"pipeline":"tiles","stage":"finalize","done":0,"total":1,"fraction":0}
+{"type":"progress","schemaVersion":1,"pipeline":"tiles","stage":"done","done":1,"total":1,"fraction":1}

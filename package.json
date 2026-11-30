@@ -10,6 +10,7 @@
     "typecheck": "npm --workspace @webviewer/core run typecheck && npm --workspace @webviewer/web run typecheck",
     "test": "npm --workspace @webviewer/core run test",
     "smoke": "node packages/core/test/browser/smoke.mjs",
+    "test:optimizer": "node packages/core/test/fixtures/run-optimizer-e2e.mjs",
     "lint": "node scripts/check-core-boundaries.mjs"
   }
 }

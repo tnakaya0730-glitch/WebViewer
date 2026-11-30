@@ -1,0 +1,23 @@
+{
+  "details": {
+    "droppedNonFinite": 0,
+    "files": 3,
+    "lodLevels": 3,
+    "lodSplats": 1284,
+    "mode": "streamed",
+    "shBands": 3,
+    "splats": 1000
+  },
+  "elapsedMs": 0,
+  "input": "sources/splats.ply",
+  "inputBytes": 237475,
+  "items": 1000,
+  "maxDepth": 2,
+  "nodes": 33,
+  "output": "streamed-sog",
+  "outputBytes": 140673,
+  "pipeline": "sog",
+  "schemaVersion": 1,
+  "type": "report",
+  "warnings": []
+}

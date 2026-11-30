@@ -1,0 +1,20 @@
+[package]
+name = "optimizer-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Pure-Rust WebViewer optimization pipeline (COPC, SOG, 3D Tiles)."
+
+[dependencies]
+laz.workspace = true
+image-webp.workspace = true
+crc32fast.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,361 @@
+//! `webviewer-opt`: command line front end for `optimizer-core`.
+//!
+//! * Progress: `--progress json` writes throttled NDJSON events to stderr; in that mode stderr
+//!   carries JSON lines only (a failure ends with an `error` or `cancelled` event).
+//! * Result: one `OptimizeReport` JSON document on stdout (or an error document).
+//! * Exit codes: 0 success, 1 failure, 2 unsupported/invalid/too large input,
+//!   3 output exists (use `--force`), 130 cancelled (Ctrl-C).
+
+mod interrupt;
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::Arc;
+
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use optimizer_core::copc::CopcOptions;
+use optimizer_core::sog::{SogMode, SogOptions};
+use optimizer_core::tiles::TilesOptions;
+use optimizer_core::{
+    CancelToken, OptimizeContext, OptimizeProgress, OptimizeReport, OptimizerError, Pipeline, ProgressReporter, Result,
+    SCHEMA_VERSION,
+};
+use serde_json::{Value, json};
+
+#[derive(Parser)]
+#[command(name = "webviewer-opt", version, about = "Optimize point clouds, Gaussian splats and meshes for WebViewer")]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Args, Clone)]
+struct Common {
+    /// Progress output on stderr.
+    #[arg(long, value_enum, default_value_t = ProgressFormat::None, global = true)]
+    progress: ProgressFormat,
+    /// Replace an existing output file or directory.
+    #[arg(long, global = true)]
+    force: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum ProgressFormat {
+    None,
+    Json,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum ModeArg {
+    Bundle,
+    Streamed,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// LAS/LAZ (1.2-1.4, PDRF 0-3/6-8) to COPC 1.0 (.copc.laz).
+    Copc {
+        input: PathBuf,
+        #[arg(short, long)]
+        output: PathBuf,
+        /// In-memory point limit.
+        #[arg(long, default_value_t = optimizer_core::copc::DEFAULT_MAX_POINTS)]
+        max_points: u64,
+        /// Points kept in a node before it is split.
+        #[arg(long, default_value_t = 100_000)]
+        leaf_points: usize,
+        #[command(flatten)]
+        common: Common,
+    },
+    /// 3DGS .ply to SOG v2 (.sog) or Streamed SOG (directory with lod-meta.json).
+    Sog {
+        input: PathBuf,
+        #[arg(short, long)]
+        output: PathBuf,
+        #[arg(long, value_enum, default_value_t = ModeArg::Bundle)]
+        mode: ModeArg,
+        /// Streamed leaves hold up to 4x this many splats.
+        #[arg(long, default_value_t = 16_384)]
+        min_node_splats: usize,
+        /// Maximum splats per streamed chunk file (default 262144, about 21 MiB decoded).
+        #[arg(long, default_value_t = optimizer_core::sog::DEFAULT_MAX_FILE_SPLATS)]
+        max_file_splats: usize,
+        /// Maximum spherical harmonics palette entries (<= 65535).
+        #[arg(long, default_value_t = optimizer_core::sog::MAX_PALETTE)]
+        sh_palette: usize,
+        #[command(flatten)]
+        common: Common,
+    },
+    /// GLB to 3D Tiles 1.1 (directory with tileset.json).
+    Tiles {
+        input: PathBuf,
+        #[arg(short, long)]
+        output: PathBuf,
+        /// Maximum triangles per leaf tile.
+        #[arg(long, default_value_t = 32_768)]
+        max_triangles: usize,
+        /// Vertex clustering cells along the longest edge of a parent tile.
+        #[arg(long, default_value_t = 48)]
+        simplify_grid: u32,
+        /// Split the tree into external sub_*.json tilesets.
+        #[arg(long)]
+        nested: bool,
+        /// Tree levels per external tileset (>= 4).
+        #[arg(long, default_value_t = 4)]
+        nested_levels: usize,
+        #[command(flatten)]
+        common: Common,
+    },
+    /// Summarize and validate an input or output (LAS/LAZ/COPC, PLY, .sog, GLB, tileset, Streamed SOG).
+    Inspect { path: PathBuf },
+    /// Pick the pipeline from the input extension (.las/.laz, .ply, .glb).
+    Auto {
+        input: PathBuf,
+        #[arg(short, long)]
+        output: PathBuf,
+        #[command(flatten)]
+        common: Common,
+    },
+}
+
+impl Command {
+    /// Progress format of the command (`inspect` has none).
+    fn progress(&self) -> ProgressFormat {
+        match self {
+            Command::Copc { common, .. }
+            | Command::Sog { common, .. }
+            | Command::Tiles { common, .. }
+            | Command::Auto { common, .. } => common.progress,
+            Command::Inspect { .. } => ProgressFormat::None,
+        }
+    }
+}
+
+fn context(pipeline: Pipeline, common: &Common, cancel: CancelToken) -> OptimizeContext {
+    let progress = match common.progress {
+        ProgressFormat::None => ProgressReporter::silent(pipeline),
+        ProgressFormat::Json => ProgressReporter::new(
+            pipeline,
+            Arc::new(|event: &OptimizeProgress| {
+                if let Ok(line) = serde_json::to_string(event) {
+                    let mut err = std::io::stderr().lock();
+                    let _ = writeln!(err, "{line}");
+                }
+            }),
+        ),
+    };
+    OptimizeContext { cancel, progress, force: common.force }
+}
+
+fn extension(path: &Path) -> String {
+    path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase()
+}
+
+fn run(command: Command, cancel: CancelToken) -> Result<Value> {
+    let report: OptimizeReport = match command {
+        Command::Copc { input, output, max_points, leaf_points, common } => {
+            let options = CopcOptions { max_points, leaf_capacity: leaf_points };
+            optimizer_core::copc::convert(&input, &output, &options, &context(Pipeline::Copc, &common, cancel))?
+        }
+        Command::Sog { input, output, mode, min_node_splats, max_file_splats, sh_palette, common } => {
+            let mode = if mode == ModeArg::Bundle { SogMode::Bundle } else { SogMode::Streamed };
+            let options = SogOptions { mode, min_node_splats, max_file_splats, sh_palette };
+            optimizer_core::sog::convert(&input, &output, &options, &context(Pipeline::Sog, &common, cancel))?
+        }
+        Command::Tiles { input, output, max_triangles, simplify_grid, nested, nested_levels, common } => {
+            let options = TilesOptions { max_triangles, simplify_grid, nested, nested_levels };
+            optimizer_core::tiles::convert(&input, &output, &options, &context(Pipeline::Tiles, &common, cancel))?
+        }
+        Command::Auto { input, output, common } => match extension(&input).as_str() {
+            "las" | "laz" => optimizer_core::copc::convert(
+                &input,
+                &output,
+                &CopcOptions::default(),
+                &context(Pipeline::Copc, &common, cancel),
+            )?,
+            "ply" => {
+                let bytes = std::fs::read(&input).map_err(|e| OptimizerError::io(&input, e))?;
+                let (splats, _) = optimizer_core::sog::read_ply_cancellable(&bytes, &cancel)?;
+                let mode = if splats.len() > optimizer_core::sog::MAX_BUNDLE_SPLATS || extension(&output) != "sog" {
+                    SogMode::Streamed
+                } else {
+                    SogMode::Bundle
+                };
+                drop(splats);
+                let options = SogOptions { mode, ..SogOptions::default() };
+                optimizer_core::sog::convert(&input, &output, &options, &context(Pipeline::Sog, &common, cancel))?
+            }
+            "glb" => optimizer_core::tiles::convert(
+                &input,
+                &output,
+                &TilesOptions::default(),
+                &context(Pipeline::Tiles, &common, cancel),
+            )?,
+            other => {
+                return Err(OptimizerError::UnsupportedInput(format!(
+                    "cannot pick a pipeline for .{other} (expected .las, .laz, .ply or .glb)"
+                )));
+            }
+        },
+        Command::Inspect { path } => return inspect(&path),
+    };
+    serde_json::to_value(report).map_err(|e| OptimizerError::Encode(e.to_string()))
+}
+
+fn read(path: &Path) -> Result<Vec<u8>> {
+    std::fs::read(path).map_err(|e| OptimizerError::io(path, e))
+}
+
+fn inspect(path: &Path) -> Result<Value> {
+    let summary = |kind: &str, body: Value| json!({ "type": "inspect", "schemaVersion": SCHEMA_VERSION, "kind": kind, "path": path, "summary": body });
+    if path.is_dir() {
+        if path.join("lod-meta.json").exists() {
+            let meta: Value = serde_json::from_slice(&read(&path.join("lod-meta.json"))?)
+                .map_err(|e| OptimizerError::InvalidInput(e.to_string()))?;
+            let mut nodes = 0usize;
+            let mut splats = 0u64;
+            let mut stack = vec![&meta["tree"]];
+            while let Some(node) = stack.pop() {
+                nodes += 1;
+                for lod in node["lods"].as_object().into_iter().flat_map(|m| m.values()) {
+                    splats += lod["count"].as_u64().unwrap_or(0);
+                }
+                stack.extend(node["children"].as_array().into_iter().flatten());
+            }
+            return Ok(summary(
+                "streamed-sog",
+                json!({
+                    "lodLevels": meta["lodLevels"], "hierarchical": meta["hierarchical"], "files": meta["filenames"],
+                    "nodes": nodes, "lodSplats": splats,
+                }),
+            ));
+        }
+        return inspect(&path.join("tileset.json"));
+    }
+    let bytes = read(path)?;
+    if bytes.starts_with(b"LASF") {
+        if bytes.len() > 393 && &bytes[377..381] == b"copc" {
+            let (info, nodes) = optimizer_core::copc::decode_copc(&bytes)?;
+            let decoded: u64 = nodes.iter().map(|(entry, _)| entry.point_count as u64).sum();
+            let max_depth = info.entries.iter().map(|e| e.key.d).max().unwrap_or(0);
+            let mut body = serde_json::to_value(&info).map_err(|e| OptimizerError::Encode(e.to_string()))?;
+            body["entries"] = json!(info.entries.len());
+            body["maxDepth"] = json!(max_depth);
+            body["decodedPoints"] = json!(decoded);
+            body["countsMatch"] = json!(decoded == info.point_count);
+            return Ok(summary("copc", body));
+        }
+        let cloud = optimizer_core::copc::read_point_cloud(&bytes, u64::MAX)?;
+        return Ok(summary(
+            "las",
+            json!({
+                "version": format!("{}.{}", cloud.source_version.0, cloud.source_version.1),
+                "pointFormat": cloud.source_format, "points": cloud.count, "extraBytes": cloud.extra_bytes,
+                "hasWkt": cloud.wkt.is_some(), "warnings": cloud.warnings,
+            }),
+        ));
+    }
+    if bytes.starts_with(b"ply") {
+        let (splats, dropped) = optimizer_core::sog::read_ply(&bytes)?;
+        return Ok(summary("ply", json!({ "splats": splats.len(), "droppedNonFinite": dropped, "shBands": splats.bands() })));
+    }
+    if bytes.starts_with(b"PK") {
+        let files = optimizer_core::zip_store::read_store_zip(&bytes)?;
+        let meta = files
+            .iter()
+            .find(|(name, _)| name == "meta.json")
+            .and_then(|(_, data)| serde_json::from_slice::<Value>(data).ok())
+            .unwrap_or(Value::Null);
+        return Ok(summary(
+            "sog",
+            json!({
+                "files": files.iter().map(|(n, d)| json!({ "name": n, "bytes": d.len() })).collect::<Vec<_>>(),
+                "version": meta["version"], "count": meta["count"], "shBands": meta["shN"]["bands"],
+            }),
+        ));
+    }
+    if bytes.starts_with(b"glTF") {
+        let (doc, bin) = optimizer_core::tiles::parse_glb(&bytes)?;
+        return Ok(summary(
+            "glb",
+            json!({
+                "meshes": doc["meshes"].as_array().map_or(0, Vec::len), "materials": doc["materials"].as_array().map_or(0, Vec::len),
+                "extensionsUsed": doc["extensionsUsed"], "binBytes": bin.len(), "rootTranslation": doc["nodes"][0]["translation"],
+            }),
+        ));
+    }
+    if let Ok(doc) = serde_json::from_slice::<Value>(&bytes)
+        && doc["root"].is_object()
+    {
+        let mut tiles = 0usize;
+        let mut depth = 0usize;
+        let mut externals = Vec::new();
+        let mut stack = vec![(&doc["root"], 0usize)];
+        while let Some((tile, d)) = stack.pop() {
+            tiles += 1;
+            depth = depth.max(d);
+            if let Some(uri) = tile["content"]["uri"].as_str().filter(|u| u.ends_with(".json")) {
+                externals.push(uri.to_string());
+            }
+            stack.extend(tile["children"].as_array().into_iter().flatten().map(|c| (c, d + 1)));
+        }
+        return Ok(summary(
+            "tileset",
+            json!({
+                "version": doc["asset"]["version"], "geometricError": doc["geometricError"], "tiles": tiles,
+                "maxDepth": depth, "externalTilesets": externals, "rootBox": doc["root"]["boundingVolume"]["box"],
+            }),
+        ));
+    }
+    Err(OptimizerError::UnsupportedInput(format!("cannot inspect {}", path.display())))
+}
+
+/// Test hook (debug builds only): simulate Ctrl-C after `WEBVIEWER_OPT_CANCEL_AFTER_MS` milliseconds.
+#[cfg(debug_assertions)]
+fn install_test_cancel_hook(cancel: &CancelToken) {
+    if let Some(ms) = std::env::var("WEBVIEWER_OPT_CANCEL_AFTER_MS").ok().and_then(|v| v.parse::<u64>().ok()) {
+        let token = cancel.clone();
+        if ms == 0 {
+            token.cancel();
+        }
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+            token.cancel();
+        });
+    }
+}
+
+#[cfg(not(debug_assertions))]
+fn install_test_cancel_hook(_: &CancelToken) {}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let cancel = CancelToken::new();
+    interrupt::install(cancel.clone());
+    install_test_cancel_hook(&cancel);
+    let progress = cli.command.progress();
+    match run(cli.command, cancel) {
+        Ok(value) => {
+            println!("{value}");
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            let document = json!({
+                "type": "error", "schemaVersion": SCHEMA_VERSION, "code": error.code(), "message": error.to_string(),
+            });
+            println!("{document}");
+            if progress == ProgressFormat::Json {
+                // Keep stderr machine-readable: one final structured event instead of free text.
+                let kind = if matches!(error, OptimizerError::Cancelled) { "cancelled" } else { "error" };
+                let event = json!({
+                    "type": kind, "schemaVersion": SCHEMA_VERSION, "code": error.code(), "message": error.to_string(),
+                });
+                let _ = writeln!(std::io::stderr().lock(), "{event}");
+            } else {
+                eprintln!("webviewer-opt: {error}");
+            }
+            ExitCode::from(error.exit_code() as u8)
+        }
+    }
+}
