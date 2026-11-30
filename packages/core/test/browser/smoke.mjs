@@ -10,7 +10,7 @@ import { createServer } from 'vite';
 const coreRoot = fileURLToPath(new URL('../../', import.meta.url));
 const repositoryRoot = fileURLToPath(new URL('../../../../', import.meta.url));
 const phase0cBaselines = ['point-octree-1m', 'city-hlod-50k', 'integrated-balanced', 'integrated-quality-4k'];
-const modes = process.env.CORE_SMOKE_MODES?.split(',') ?? ['worker', 'main', 'fallback', 'phase0b', 'phase0c', 'phase1a', 'phase1b', 'phase1c'];
+const modes = process.env.CORE_SMOKE_MODES?.split(',') ?? ['worker', 'main', 'fallback', 'phase0b', 'phase0c', 'phase1a', 'phase1b', 'phase1c', 'phase2a'];
 
 async function chromePath() {
   const { CHROME_PATH, LOCALAPPDATA, PATH, ProgramFiles } = process.env;
@@ -672,6 +672,8 @@ async function main() {
         JSON.parse(await readFile(new URL('../../../../reports/phase-0c/bench-' + name + '.json', import.meta.url), 'utf8')))) : null;
       const phase1bBaselines = mode === 'phase1c' ? JSON.parse(await readFile(
         new URL('../../../../reports/phase-1b/regression-bench.json', import.meta.url), 'utf8')).regressionVsPhase0c : null;
+      const phase1cVram = mode === 'phase2a' ? JSON.parse(await readFile(
+        new URL('../../../../reports/phase-1c/capture-summary.json', import.meta.url), 'utf8')).integrated.vram : null;
       const evaluation = await cdp.send('Runtime.evaluate', {
         expression: mode === 'phase0c' ? "import('/test/browser/phase0c.mjs').then((module) => module.runPhase0c(" +
           JSON.stringify(Math.max(10, Number(process.env.CORE_SMOKE_ORBIT_SECONDS) || 13)) + '))'
@@ -679,6 +681,8 @@ async function main() {
             JSON.stringify(benchmarkBaselines) + '))'
           : mode === 'phase1c' ? "import('/test/browser/phase1c.mjs').then((module) => module.runPhase1c(" +
             [benchmarkBaselines, measuredPhase1b].map((value) => JSON.stringify(value)).join(',') + '))'
+          : mode === 'phase2a' ? "import('/test/browser/phase2a.mjs').then((module) => module.runPhase2a(" +
+            JSON.stringify(phase1cVram) + '))'
           : benchmarkBaselines ? "import('/test/browser/phase1a.mjs').then((module) => module.benchmarkPhase1a(" +
             JSON.stringify(benchmarkBaselines) + '))'
           : mode === 'phase1a' ? "import('/test/browser/phase1a.mjs').then((module) => module.runPhase1a())"

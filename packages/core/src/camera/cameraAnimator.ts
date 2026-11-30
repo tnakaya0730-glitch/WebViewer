@@ -4,11 +4,11 @@ import { Camera64, MinDistance } from './camera64';
 
 export function orbitPosition(camera: CameraStateSnapshot): Vec3 {
   const { target, yawRad, pitchRad, distance } = camera;
-  const horizontal = distance * Math.cos(pitchRad);
+  const horizontal = Math.cos(pitchRad);
   return [
-    target[0] + horizontal * Math.sin(yawRad),
+    target[0] + distance * (Math.sin(yawRad) * horizontal),
     target[1] + distance * Math.sin(pitchRad),
-    target[2] + horizontal * Math.cos(yawRad),
+    target[2] + distance * (Math.cos(yawRad) * horizontal),
   ];
 }
 

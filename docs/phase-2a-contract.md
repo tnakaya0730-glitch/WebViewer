@@ -81,7 +81,7 @@
 
 ### 3.3 キーボード張り付き完全防止（C4）
 - `input / textarea / select / contentEditable` フォーカス中・`Ctrl / Meta` 押下中の無視フィルタは **`keydown` のみに適用**。**`keyup` はターゲットや修飾キーに関わらず必ず解放**する。
-- `Meta` / `Control` の `keydown`、`window.blur`、`document.visibilitychange (hidden)`、`window.pagehide`、`lostpointercapture` 時は全移動キーを即クリアして `{ forward: 0, right: 0, up: 0 }` を送信する。
+- `Meta` / `Control` の `keydown`、`window.blur`、`document.visibilitychange (hidden)`、`window.pagehide`、および**異常な `lostpointercapture`（アクティブ追跡中の `pointerId` が `pointerup`/`pointercancel` を経由せず失われた場合のみ）**時は全移動キーを即クリアして `{ forward: 0, right: 0, up: 0 }` を送信する（正常な `pointerup` 直後に仕様上発火する `lostpointercapture` では移動キーを消さない）。
 - `event.code`（`KeyW/A/S/D/Q/E/R`, `ShiftLeft/Right`, `AltLeft/Right`）を使用し日本語 IME / キー配列非依存。`event.repeat` は無視し、状態が変化したときだけ `setCameraMoveInput`（`commandId` なし）を送信する。
 
 ### 3.4 コマンド型 & 配線（C6）

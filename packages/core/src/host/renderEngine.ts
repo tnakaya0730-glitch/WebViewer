@@ -10,6 +10,7 @@ import type {
   AssetFormat, AssetLoadEvent, CapabilityReport, FrameTelemetry, SchedulerState, ViewerCommand, ViewerSettings,
 } from '../api/types';
 import { Camera64 } from '../camera/camera64';
+import { cameraMoveSpeed, MoveClock } from '../camera/navigationState';
 import { emptyCapabilities, errorMessage, requestDevice, type DeviceOptions } from '../gpu/device';
 import { actualShDegree } from '../gpu/arenaAllocator';
 import { emptyPasses, Renderer, type GpuCanvasSurface, type RenderedFrame } from '../gpu/renderer';
@@ -60,6 +61,8 @@ export class RenderEngine implements RenderHost {
   private readonly overlays = new OverlayFrame();
   private viewer: ViewerState;
   private readonly animator: CameraAnimator;
+  private readonly move = { active: false, forward: 0, right: 0, up: 0, speedMultiplier: 1 };
+  private readonly moveClock = new MoveClock();
   private readonly picks: PickQueue;
   private readonly additionalLoads = new Map<string, AbortController>();
   private splatLoad: AbortController | undefined;
@@ -167,7 +170,7 @@ export class RenderEngine implements RenderHost {
     const priorSort = this.layers.sortRevision;
     const reduced = reduceViewerCommand(previous, command);
     const animates = command.type === 'focusLayer' || command.type === 'focusAnnotation' ||
-      command.type === 'cameraFlyTo' || command.type === 'goToBookmark';
+      command.type === 'cameraFlyTo' || command.type === 'cameraFocusPoint' || command.type === 'goToBookmark';
     const animationId = animates
       ? ('requestId' in command && command.requestId) || command.commandId || crypto.randomUUID()
       : null;
@@ -215,7 +218,10 @@ export class RenderEngine implements RenderHost {
         break;
       case 'pointerOrbit':
         this.animator.cancel();
-        this.camera.orbit(command.dx, command.dy);
+        if (command.pivot && this.camera.isValidPivot(command.pivot)) {
+          if (command.rebase) this.camera.rebaseDistance(this.camera.forwardDepth(command.pivot));
+          this.camera.orbitAround(command.pivot, command.dx, command.dy);
+        } else this.camera.orbit(command.dx, command.dy);
         this.scheduler.invalidate('camera', now);
         break;
       case 'pointerPan':
@@ -225,8 +231,16 @@ export class RenderEngine implements RenderHost {
         break;
       case 'pointerZoom':
         this.animator.cancel();
-        this.camera.zoom(command.delta);
+        this.camera.zoomWithOptions(command.delta, { pivot: command.pivot, screen: command.screen, aspect: this.width / this.height });
         this.scheduler.invalidate('camera', now);
+        break;
+      case 'cameraLook':
+        this.animator.cancel();
+        this.camera.look(command.dx, command.dy, command.viewportHeightCss ?? this.height / this.dpr);
+        this.scheduler.invalidate('camera', now);
+        break;
+      case 'setCameraMoveInput':
+        if (!this.benchmark) this.setMoveInput(command, now);
         break;
       case 'cameraReset':
         this.resetCamera(this.settings);
@@ -243,6 +257,7 @@ export class RenderEngine implements RenderHost {
         break;
       case 'startBenchmark':
         this.animator.cancel();
+        this.clearMove();
         if (!this.renderer) break;
         this.drainingBenchmark = null;
         this.benchmark = new OrbitBenchmark(
@@ -337,6 +352,9 @@ export class RenderEngine implements RenderHost {
       case 'cameraFlyTo':
         this.animate(orbitFromPosition(command.position, command.target), command.durationMs, animationId!, now);
         break;
+      case 'cameraFocusPoint':
+        this.animate(this.camera.focusPointSnapshot(command.point, command.distance), command.durationMs, animationId!, now);
+        break;
       case 'saveBookmark':
         this.events.snapshotPatch({ bookmark: this.viewer.snapshot.bookmarks.at(-1)! });
         break;
@@ -356,7 +374,40 @@ export class RenderEngine implements RenderHost {
   }
 
   private animate(target: ReturnType<Camera64['snapshot']> | null, duration: number | undefined, id: string, now: number) {
+    if (target && !this.benchmark) this.clearMove();
     if (this.animator.start(target, duration ?? 350, now, id, this.benchmark !== null)) this.scheduler.invalidate('camera', now);
+  }
+
+  private setMoveInput(command: Extract<ViewerCommand, { type: 'setCameraMoveInput' }>, now: number): void {
+    const { move } = this;
+    if (command.forward === 0 && command.right === 0 && command.up === 0) {
+      this.clearMove();
+      return;
+    }
+    this.animator.cancel();
+    if (!move.active) this.moveClock.start(now);
+    move.active = true;
+    move.forward = command.forward;
+    move.right = command.right;
+    move.up = command.up;
+    move.speedMultiplier = command.speedMultiplier ?? 1;
+  }
+
+  private clearMove(): void {
+    this.move.active = false;
+    this.move.forward = this.move.right = this.move.up = 0;
+    this.move.speedMultiplier = 1;
+  }
+
+  private tickMove(now: number): void {
+    const { move } = this;
+    if (!move.active || this.animator.active) return;
+    const dt = this.moveClock.advance(now);
+    if (dt === 0) return;
+    const step = cameraMoveSpeed(this.camera.orbitDistance) * dt * move.speedMultiplier;
+    this.camera.moveLocal(move.forward * step, move.right * step, move.up * step);
+    this.publishCamera();
+    this.scheduler.invalidate('camera', now);
   }
 
   private focusBounds(bounds: Bounds, duration: number | undefined, id: string, now: number) {
@@ -553,6 +604,7 @@ export class RenderEngine implements RenderHost {
 
   private resetCamera(settings: ViewerSettings): void {
     this.animator.cancel();
+    this.clearMove();
     resetSyntheticCamera(this.camera, settings);
     if (this.loaded && isSplatScene(settings.scene)) {
       this.camera.focusAabb(this.loaded.bounds.min, this.loaded.bounds.max, this.width / this.height);
@@ -664,6 +716,7 @@ export class RenderEngine implements RenderHost {
 
   dispose(): void {
     this.disposed = true;
+    this.clearMove();
     this.picks.failAll('disposed');
     this.animator.cancel();
     for (const controller of this.additionalLoads.values()) controller.abort();
@@ -796,7 +849,7 @@ export class RenderEngine implements RenderHost {
     this.wake = null;
     const { frame, wakeAt } = this.scheduler.plan();
     const now = performance.now();
-    if (this.animator.active && now >= this.blockedUntil) {
+    if ((this.animator.active || this.move.active) && now >= this.blockedUntil) {
       this.requestFrame();
       return;
     }
@@ -828,6 +881,7 @@ export class RenderEngine implements RenderHost {
     const canvas = this.canvas;
     const renderer = this.renderer;
     if (this.disposed || !canvas || !renderer) return;
+    this.tickMove(now);
     if (this.animator.tick(now)) {
       this.publishCamera();
       this.scheduler.invalidate('camera', now);
@@ -913,7 +967,10 @@ export class RenderEngine implements RenderHost {
         this.publish();
       }
     } finally {
-      if (state === 'settling') this.scheduler.endFrame();
+      if (state === 'settling') {
+        this.scheduler.endFrame();
+        if (this.reportedState === 'settling' && this.scheduler.state === 'idle') this.publish();
+      }
       this.busy = false;
       this.schedule();
     }

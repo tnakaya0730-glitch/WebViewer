@@ -1,0 +1,118 @@
+{
+  "capturedAt": "2026-11-30T13:00:16.865Z",
+  "helpBtnRect": {
+    "x": 606.8359375,
+    "y": 754,
+    "width": 66.328125,
+    "height": 30,
+    "text": "? Controls"
+  },
+  "beforeCam": {
+    "target": [
+      0,
+      0,
+      0
+    ],
+    "yawRad": 0.35,
+    "pitchRad": 0.32,
+    "distance": 15,
+    "fovYDeg": 60
+  },
+  "camAfterLookRelease": {
+    "target": [
+      -1.9069972192829958,
+      -1.2660147937893953,
+      -1.9956751255727134
+    ],
+    "yawRad": 0.4285398163397448,
+    "pitchRad": 0.34617993877991493,
+    "distance": 15,
+    "fovYDeg": 60
+  },
+  "camContinuedFlight": {
+    "target": [
+      -3.1394834055889014,
+      -2.3358543908488985,
+      -4.693438018666478
+    ],
+    "yawRad": 0.4285398163397448,
+    "pitchRad": 0.34617993877991493,
+    "distance": 15,
+    "fovYDeg": 60
+  },
+  "continuedFlightAfterLookReleaseM": 3.1530149999999924,
+  "afterWasdTelemetry": {
+    "camera": {
+      "target": [
+        -3.1394834055889014,
+        -2.3358543908488985,
+        -4.693438018666478
+      ],
+      "yawRad": 0.4285398163397448,
+      "pitchRad": 0.34617993877991493,
+      "distance": 15,
+      "fovYDeg": 60
+    },
+    "schedulerState": "idle",
+    "submitsPerSec": 0,
+    "errors": 0
+  },
+  "preFocusCam": {
+    "target": [
+      -3.1394834055889014,
+      -2.3358543908488985,
+      -4.693438018666478
+    ],
+    "yawRad": 0.4285398163397448,
+    "pitchRad": 0.34617993877991493,
+    "distance": 15,
+    "fovYDeg": 60
+  },
+  "postFocusInfo": {
+    "camera": {
+      "target": [
+        0.5061017959069742,
+        0.8184960809569501,
+        3.2731339171140252
+      ],
+      "yawRad": 0.4285398163397448,
+      "pitchRad": 0.34617993877991493,
+      "distance": 1.9909318397947786,
+      "fovYDeg": 60
+    },
+    "schedulerState": "idle",
+    "vram": {
+      "totalBytes": 278947600,
+      "byCategory": {
+        "pick": 66860,
+        "overlay": 245760,
+        "uniform": 192,
+        "chunk-table": 1048672,
+        "metrics": 512,
+        "scene-points": 100663296,
+        "scene-mesh": 105747916,
+        "scene-texture": 4,
+        "splat-work": 25331956,
+        "splat-arena": 33554432,
+        "render-target": 12288000
+      }
+    },
+    "errors": 0
+  },
+  "vram": {
+    "totalBytes": 278947600,
+    "byCategory": {
+      "pick": 66860,
+      "overlay": 245760,
+      "uniform": 192,
+      "chunk-table": 1048672,
+      "metrics": 512,
+      "scene-points": 100663296,
+      "scene-mesh": 105747916,
+      "scene-texture": 4,
+      "splat-work": 25331956,
+      "splat-arena": 33554432,
+      "render-target": 12288000
+    }
+  }
+}

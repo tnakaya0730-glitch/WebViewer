@@ -416,9 +416,12 @@ export type AddLayerSource =
 export type ViewerCommand = (
   | { type: 'setSettings'; patch: Partial<ViewerSettings> }
   | { type: 'resize'; width: number; height: number; dpr: number }
-  | { type: 'pointerOrbit'; dx: number; dy: number }
+  | { type: 'pointerOrbit'; dx: number; dy: number; pivot?: [number, number, number]; rebase?: boolean }
   | { type: 'pointerPan'; dx: number; dy: number }
-  | { type: 'pointerZoom'; delta: number }
+  | { type: 'pointerZoom'; delta: number; pivot?: [number, number, number]; screen?: { u: number; v: number } }
+  | { type: 'cameraLook'; dx: number; dy: number; viewportHeightCss?: number }
+  | { type: 'setCameraMoveInput'; forward: number; right: number; up: number; speedMultiplier?: number }
+  | { type: 'cameraFocusPoint'; commandId?: string; requestId?: string; point: [number, number, number]; distance?: number; durationMs?: number }
   | { type: 'cameraReset' }
   | { type: 'cameraFocusAabb'; min: [number, number, number]; max: [number, number, number] }
   | { type: 'destroyDeviceForTest' }

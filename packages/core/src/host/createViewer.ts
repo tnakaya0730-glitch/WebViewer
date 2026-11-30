@@ -184,7 +184,7 @@ export async function createViewer(options: ViewerInitOptions): Promise<ViewerCo
           hit: false, reason: (error ? 'out_of_bounds' : 'device_lost') as PickResult['reason'] };
         for (const listener of state.picks) listener(result);
       }
-      if (command.type === 'goToBookmark' || command.type === 'cameraFlyTo' ||
+      if (command.type === 'goToBookmark' || command.type === 'cameraFlyTo' || command.type === 'cameraFocusPoint' ||
           command.type === 'focusLayer' || command.type === 'focusAnnotation') {
         const requestId = ('requestId' in command ? command.requestId : command.commandId) ?? crypto.randomUUID();
         for (const listener of state.animations) listener({ requestId, reason: 'rejected' });
@@ -260,6 +260,7 @@ function withIds(command: ViewerCommand): ViewerCommand {
     case 'saveBookmark': return { ...command, id: command.id === undefined ? crypto.randomUUID() : command.id };
     case 'addAnnotation': return command.pin ? { ...command, pin: { ...command.pin, id: command.pin.id === undefined ? crypto.randomUUID() : command.pin.id } } : command;
     case 'goToBookmark':
+    case 'cameraFocusPoint':
     case 'cameraFlyTo': return { ...command, requestId: command.requestId === undefined ? crypto.randomUUID() : command.requestId };
     default: return command;
   }
