@@ -1,18 +1,19 @@
 import { describe, expect, it, vi } from 'vitest';
 import { FeatureIds } from '../src/mesh/featureState';
-import { loadGlb, unwrapB3dm } from '../src/mesh/glbLoader';
+import { decodeGlb, loadGlb, unwrapB3dm } from '../src/mesh/glbLoader';
 import { MeshPipeline } from '../src/mesh/meshPipeline';
 import { geodeticToEcef, parseTileset } from '../src/mesh/tilesetLoader';
 import { createSyntheticCityHlod, generateCityChunk } from '../src/mesh/syntheticCityHlod';
 import { MESH_INDICES_PER_PAGE, MESH_VERTICES_PER_PAGE, MESH_VERTEX_BYTES, splitMesh } from '../src/mesh/meshArena';
 
-function fixtureGlb() {
+function fixtureGlb(rtc?: { center: unknown }) {
   const bin = new Uint8Array(36), v = new DataView(bin.buffer);
   const points = [[0, 0, 0], [32767, 0, 0], [0, 32767, 0], [32767, 32767, 0]];
   points.forEach((p, i) => p.forEach((value, j) => v.setInt16(i * 8 + j * 2, value, true)));
   bin.set([0, 1, 2, 3], 32);
   const model = {
     asset: { version: '2.0' }, extensionsRequired: ['KHR_mesh_quantization', 'EXT_mesh_features'],
+    ...(rtc && { extensions: { CESIUM_RTC: rtc } }),
     buffers: [{ byteLength: bin.length }],
     bufferViews: [{ buffer: 0, byteLength: 32, byteStride: 8 }, { buffer: 0, byteOffset: 32, byteLength: 4 }],
     accessors: [
@@ -23,6 +24,7 @@ function fixtureGlb() {
       extensions: { EXT_mesh_features: { featureIds: [{ attribute: 0 }] } } }] }],
     nodes: [{ translation: [0, 5, 0], children: [1] }, { mesh: 0, translation: [0, 0, 6] }], scenes: [{ nodes: [0] }],
   };
+  if (rtc) model.extensionsRequired.push('CESIUM_RTC');
   const code = JSON.stringify(model);
   const padded = new TextEncoder().encode(code.padEnd(Math.ceil(code.length / 4) * 4, ' '));
   const bytes = new Uint8Array(28 + padded.length + bin.length);
@@ -87,6 +89,42 @@ describe('GLB and explicit 3D Tiles', () => {
     if (tile?.kind !== 'tile') throw new Error('Expected ECEF tile content.');
     const mesh = loadGlb(b3dm(fixtureGlb(), false, [equator + 3, 4, 5]), tile);
     expect(mesh.bounds).toEqual({ min: [-2, 3, -11], max: [-2, 4, -10] });
+  });
+
+  it('ignores CESIUM_RTC with a warning in standalone GLBs', async () => {
+    const mesh = await decodeGlb(fixtureGlb({ center: [6_378_137, 4, 5] }));
+    expect(mesh.bounds).toEqual(loadGlb(fixtureGlb()).bounds);
+    expect(mesh.warning).toContain('Ignored CESIUM_RTC.center');
+  });
+
+  it('combines CESIUM_RTC with b3dm RTC_CENTER in Float64 before converting the axes', () => {
+    const equator = 6_378_137;
+    const root = parseTileset({ asset: { version: '1.0' }, root: {
+      boundingVolume: { sphere: [equator, 0, 0, 32] }, geometricError: 0, content: { uri: 'test.b3dm' },
+    } }, 'https://fixtures.invalid/tileset.json');
+    const tile = root.content;
+    if (tile?.kind !== 'tile') throw new Error('Expected ECEF tile content.');
+    const glb = fixtureGlb({ center: [equator + 0.00025, 4, 5] });
+    const mesh = loadGlb(b3dm(glb, false, [3, 2, 1]), tile);
+    expect(mesh.bounds.min[0]).toBe(0);
+    expect(mesh.bounds.min[1]).toBeCloseTo(3.00025, 8);
+    expect(mesh.bounds.min[2]).toBe(-12);
+  });
+
+  it.each([[{ center: [1, 2] }], [{ center: [1, '2', 3] }], [{ center: [Infinity, 2, 3] }]])(
+    'rejects malformed CESIUM_RTC.center (%o)', async (rtc) => {
+      await expect(decodeGlb(fixtureGlb(rtc))).rejects.toMatchObject({ code: 'bad_header' });
+    },
+  );
+
+  it('skips glTF up-axis conversion for a Z-up tileset', () => {
+    const root = parseTileset({ asset: { version: '1.0', gltfUpAxis: 'Z' }, root: {
+      boundingVolume: { sphere: [0, 0, 0, 32] }, geometricError: 0, content: { uri: 'test.b3dm' },
+    } }, 'https://fixtures.invalid/tileset.json');
+    const tile = root.content;
+    if (tile?.kind !== 'tile') throw new Error('Expected Z-up tile content.');
+    const mesh = loadGlb(b3dm(fixtureGlb({ center: [10, 20, 30] }), false, [0, 0, 0]), tile);
+    expect(mesh.bounds).toEqual({ min: [10, 36, -26], max: [11, 36, -25] });
   });
 
   it('keeps a local GLB upright and matches the standalone mesh axes', () => {

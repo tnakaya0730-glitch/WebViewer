@@ -22,7 +22,7 @@ import { RenderScheduler } from '../scheduler/renderScheduler';
 import type { HostEvents, RenderHost } from './renderHost';
 import { boundedResponse, fetchAsset, SceneAssetError } from '../scene/assetError';
 import { formatFromName } from '../scene/assetFormat';
-import { boundingSphere } from '../scene/streamingGeometry';
+import { boundingSphere, sphereInFrustum } from '../scene/streamingGeometry';
 import type { SceneAssets } from '../scene/streamingScene';
 import type { MeshNode } from '../mesh/tilesetLoader';
 import { FeatureIds } from '../mesh/featureState';
@@ -34,6 +34,17 @@ const rateWindowMs = 250;
 const reportIntervalMs = 250;
 const glbLimit = 128 * 1024 * 1024;
 const splatLimit = 500 * 1024 * 1024;
+
+function datasetWarning(dataset: LayerData): string | undefined {
+  if ('pageChunks' in dataset) return dataset.warning;
+  if ('content' in dataset && dataset.content?.kind === 'decoded') return dataset.content.mesh.warning;
+}
+
+function datasetDatum(dataset: LayerData): LayerLoadPatch['verticalDatum'] {
+  if (!('root' in dataset)) return;
+  const match = dataset.copcHeader?.wkt?.match(/\b(?:VERT_DATUM|VDATUM|VERTICALDATUM)\s*\[\s*"((?:""|[^"])*)"/i);
+  return match?.[1] ? { datum: match[1].replaceAll('""', '"') } : undefined;
+}
 
 function assetMetadata(dataset: LayerData | undefined, format?: AssetFormat): Partial<AssetLoadEvent> {
   if (!dataset || !format) return { format };
@@ -48,6 +59,30 @@ function assetMetadata(dataset: LayerData | undefined, format?: AssetFormat): Pa
   return { format, formatVersion: dataset.formatVersion };
 }
 
+type ReplaceCommand = Extract<ViewerCommand, { type: 'replaceLayerSource' }>;
+type LayerLoadCommand = Extract<ViewerCommand, { type: 'addLayer' | 'replaceLayerSource' }>;
+interface Replacement {
+  command: ReplaceCommand;
+  version: number;
+  dataset: LayerData;
+  format?: AssetFormat;
+  name: string;
+  started: number;
+}
+interface ReplacementStage {
+  asset: Replacement;
+  renderer: Renderer;
+  controller: AbortController;
+  settings: ViewerSettings;
+  activeSeconds: number;
+  lastRenderedAt: number | null;
+  preparing: boolean;
+  combinedRevision: number | null;
+  failed: boolean;
+  truncated: boolean;
+  warnings: Set<string>;
+}
+
 export class RenderEngine implements RenderHost {
   private capabilityReport: CapabilityReport;
   private canvas: GpuCanvasSurface | null = null;
@@ -57,7 +92,7 @@ export class RenderEngine implements RenderHost {
   private height = 1;
   private dpr = 1;
   private readonly camera = new Camera64();
-  private readonly layers = new LayerManager();
+  private layers = new LayerManager();
   private readonly overlays = new OverlayFrame();
   private viewer: ViewerState;
   private readonly animator: CameraAnimator;
@@ -65,6 +100,10 @@ export class RenderEngine implements RenderHost {
   private readonly moveClock = new MoveClock();
   private readonly picks: PickQueue;
   private readonly additionalLoads = new Map<string, AbortController>();
+  private readonly replacementLoads = new Map<string, { command: ReplaceCommand; controller: AbortController; version: number }>();
+  private readonly replacements = new Map<string, Replacement>();
+  private replacementStage: ReplacementStage | null = null;
+  private renderVisible = true;
   private splatLoad: AbortController | undefined;
   private readonly syntheticSplats = new Map<string, { count: number; degree: number }>();
   private readonly scheduler = new RenderScheduler();
@@ -192,6 +231,12 @@ export class RenderEngine implements RenderHost {
         this.syntheticSplats.delete(id);
       }
     }
+    for (const [id, load] of this.replacementLoads) {
+      if (this.viewer.layerVersions[id] !== load.version) this.cancelReplacement(id, 'not_found');
+    }
+    for (const [id, asset] of this.replacements) {
+      if (this.viewer.layerVersions[id] !== asset.version) this.cancelReplacement(id, 'not_found');
+    }
     if (priorSort !== this.layers.sortRevision) this.sortRevision++;
     switch (command.type) {
       case 'setSettings': {
@@ -259,6 +304,7 @@ export class RenderEngine implements RenderHost {
         this.animator.cancel();
         this.clearMove();
         if (!this.renderer) break;
+        if (this.replacementStage) this.replacementStage.lastRenderedAt = null;
         this.drainingBenchmark = null;
         this.benchmark = new OrbitBenchmark(
           normalizeBenchmark(command.config, this.settings), this.settings, this.capabilities, this.benchmarkCounters(),
@@ -310,6 +356,10 @@ export class RenderEngine implements RenderHost {
       case 'addLayer':
         void this.loadLayer(command);
         this.scheduler.invalidate('data', now);
+        break;
+      case 'replaceLayerSource':
+        this.cancelReplacement(command.id, 'busy');
+        void this.loadLayer(command);
         break;
       case 'removeLayer':
         if (previous.legacy.splats === command.id) this.loadRevision++;
@@ -369,7 +419,7 @@ export class RenderEngine implements RenderHost {
         break;
     }
     this.publishCamera();
-    if (command.commandId !== undefined) this.events.commandResult({ commandId: command.commandId, ok: true });
+    if (command.type !== 'replaceLayerSource' && command.commandId !== undefined) this.events.commandResult({ commandId: command.commandId, ok: true });
     this.schedule();
   }
 
@@ -442,11 +492,13 @@ export class RenderEngine implements RenderHost {
     this.events.snapshotPatch(patch);
   }
 
-  private setLayerData(id: string, dataset: LayerData, warning?: string, verticalDatum?: LayerLoadPatch['verticalDatum']) {
+  private setLayerData(id: string, dataset: LayerData) {
     this.layers.setDataset(id, dataset);
     const bounds = 'root' in dataset ? dataset.root.bounds : dataset.bounds;
     const kind = 'root' in dataset ? 'points' : 'pageChunks' in dataset || isStreamedSplat(dataset) ? 'splats' : 'mesh';
-    this.applyPatch({ layer: { id, status: 'ready', bounds, kind, verticalDatum, ...(warning ? { error: warning } : {}) } });
+    const warning = datasetWarning(dataset);
+    this.applyPatch({ layer: { id, status: 'ready', bounds, kind, verticalDatum: datasetDatum(dataset),
+      ...(warning ? { error: warning } : {}) } });
   }
 
   private presetMesh(settings: ViewerSettings): MeshNode {
@@ -492,7 +544,7 @@ export class RenderEngine implements RenderHost {
   private syncPresets() {
     const streaming = this.layers.splatLayers.some(isStreamedSplatLayer);
     for (const layer of this.viewer.snapshot.layers) {
-      if (layer.id !== this.viewer.presets[layer.kind] && !this.syntheticSplats.has(layer.id)) continue;
+      if (layer.source !== 'synthetic' || (layer.id !== this.viewer.presets[layer.kind] && !this.syntheticSplats.has(layer.id))) continue;
       if (layer.kind === 'splats') {
         const count = this.settings.splatCount, degree = this.settings.splatShDegree;
         const existing = this.syntheticSplats.get(layer.id);
@@ -515,24 +567,32 @@ export class RenderEngine implements RenderHost {
     }
   }
 
-  private async loadLayer(command: Extract<ViewerCommand, { type: 'addLayer' }>) {
+  private async loadLayer(command: LayerLoadCommand) {
     const id = command.id!;
-    const { kind, source } = command;
+    const { source } = command;
+    const replacement = command.type === 'replaceLayerSource';
+    const version = this.viewer.layerVersions[id]!;
+    const oldLayer = this.viewer.snapshot.layers.find((layer) => layer.id === id)!;
+    const kind = source.type === 'synthetic'
+      ? ({ point_octree: 'points', city_hlod: 'mesh', splats: 'splats' } as const)[source.preset]
+      : oldLayer.kind;
     const controller = new AbortController();
     const { signal } = controller;
-    this.additionalLoads.set(id, controller);
+    if (replacement) this.replacementLoads.set(id, { command, controller, version });
+    else this.additionalLoads.set(id, controller);
     const started = performance.now();
-    const name = source.type === 'file' ? source.name : source.type === 'url' ? source.url : source.preset;
+    const sourceName = source.type === 'file' ? source.name : source.type === 'url' ? source.url : source.preset;
+    const name = replacement ? command.name ?? oldLayer.name : sourceName;
     let format: AssetFormat | undefined;
     try {
       let dataset: LayerData;
       if (source.type === 'synthetic') {
-        if (kind === 'splats') this.syntheticSplats.set(id, { count: this.settings.splatCount, degree: this.settings.splatShDegree });
+        if (!replacement && kind === 'splats') this.syntheticSplats.set(id, { count: this.settings.splatCount, degree: this.settings.splatShDegree });
         dataset = kind === 'points' ? createSyntheticPointOctree() : kind === 'mesh' ? createSyntheticCityHlod()
           : createSyntheticSplats(this.settings.splatCount, this.settings.splatShDegree);
       } else {
         const url = source.type === 'url' ? new URL(source.url, this.assetBaseUrl) : undefined;
-        const path = url?.pathname ?? name;
+        const path = url?.pathname ?? sourceName;
         const file = source.type === 'file' ? source.file : undefined;
         format = source.formatHint ?? formatFromName(path);
         if (/\.json$/i.test(path) || format === 'streamed-sog' || format === '3dtiles' || (!format && url && kind === 'mesh')) {
@@ -556,6 +616,11 @@ export class RenderEngine implements RenderHost {
         }
       }
       if (this.disposed || signal.aborted) return;
+      if (replacement) {
+        this.replacements.set(id, { command, version, dataset, format, name, started });
+        this.wakeReplacement();
+        return;
+      }
       this.setLayerData(id, dataset);
       const bounds = this.viewer.snapshot.layers.find((entry) => entry.id === id)?.bounds;
       if (command.focus && bounds) {
@@ -568,13 +633,190 @@ export class RenderEngine implements RenderHost {
       this.schedule();
     } catch (error) {
       if (this.disposed || signal.aborted) return;
+      if (replacement) {
+        this.failReplacement(command, name, error, format);
+        return;
+      }
       const message = errorMessage(error);
       this.applyPatch({ layer: { id, status: 'error', error: message } });
       this.events.assetLoad({ ok: false, name, layerId: id, legacy: false, format,
         code: error instanceof SceneAssetError ? error.code : 'bad_header', message });
     } finally {
+      if (this.replacementLoads.get(id)?.controller === controller) this.replacementLoads.delete(id);
       if (this.additionalLoads.get(id) === controller) this.additionalLoads.delete(id);
     }
+  }
+
+  private failReplacement(command: ReplaceCommand, name: string, error: unknown, format?: AssetFormat): void {
+    const message = errorMessage(error);
+    this.events.assetLoad({ ok: false, name, layerId: command.id, legacy: false, format,
+      code: error instanceof SceneAssetError ? error.code : 'bad_header', message });
+    if (command.commandId !== undefined) {
+      this.events.commandResult({ commandId: command.commandId, ok: false, code: 'unsupported', message });
+    }
+  }
+
+  private discardReplacementStage(stage: ReplacementStage, error: unknown): void {
+    if (this.replacementStage !== stage) return;
+    const { command, name, format } = stage.asset;
+    this.clearReplacementStage();
+    this.replacements.delete(command.id);
+    this.failReplacement(command, name, error, format);
+    this.wakeReplacement();
+  }
+
+  private cancelReplacement(id: string, code: 'not_found' | 'busy'): void {
+    const load = this.replacementLoads.get(id);
+    load?.controller.abort();
+    this.replacementLoads.delete(id);
+    const command = this.replacements.get(id)?.command ?? load?.command;
+    this.replacements.delete(id);
+    if (this.replacementStage?.asset.command.id === id) this.clearReplacementStage();
+    if (command?.commandId !== undefined) {
+      this.events.commandResult({ commandId: command.commandId, ok: false, code,
+        message: code === 'busy' ? 'The replacement was superseded.' : 'The layer was removed.' });
+    }
+  }
+
+  private clearReplacementStage(): void {
+    const stage = this.replacementStage;
+    if (!stage) return;
+    this.replacementStage = null;
+    stage.controller.abort();
+    stage.renderer.discardReplacement();
+  }
+
+  private replacementPatch(asset: Replacement): LayerLoadPatch {
+    const { dataset, command, version } = asset;
+    const previousDatum = this.viewer.snapshot.layers.find(({ id }) => id === command.id)?.verticalDatum;
+    let verticalDatum = datasetDatum(dataset);
+    if ('root' in dataset && dataset.copcHeader && (!verticalDatum || verticalDatum.datum === previousDatum?.datum)) {
+      verticalDatum = previousDatum ?? verticalDatum;
+    }
+    return { id: command.id, version, status: 'ready', replacement: true,
+      source: command.source.type, ...(command.name !== undefined && { name: command.name }),
+      bounds: 'root' in dataset ? dataset.root.bounds : dataset.bounds,
+      kind: 'root' in dataset ? 'points' : 'pageChunks' in dataset || isStreamedSplat(dataset) ? 'splats' : 'mesh',
+      error: datasetWarning(dataset), verticalDatum };
+  }
+
+  private wakeReplacement(): void {
+    this.scheduler.invalidate('data', performance.now());
+    this.schedule();
+  }
+
+  setRenderVisible(visible: boolean): void {
+    if (visible === this.renderVisible) return;
+    this.renderVisible = visible;
+    if (this.replacementStage) this.replacementStage.lastRenderedAt = null;
+    if (visible && this.replacements.size) this.wakeReplacement();
+  }
+
+  private advanceReplacement(renderer: Renderer, width: number, height: number, now: number):
+    { stage: ReplacementStage; patch: LayerLoadPatch } | undefined {
+    const asset = this.replacements.values().next().value;
+    if (!this.renderVisible || !asset) return;
+    const { command, dataset } = asset;
+    const patch = this.replacementPatch(asset);
+    const viewer = mergeSnapshotPatch(this.viewer, { layer: patch });
+    const state = viewer.snapshot.layers.find(({ id }) => id === command.id)!;
+    const layer = this.layers.replacementLayer(viewer, command.id, dataset);
+    const settings = this.settings;
+    const stage = this.replacementStage;
+    if (!stage || stage.settings.vramBudgetMb !== settings.vramBudgetMb ||
+        stage.settings.splatShDegree !== settings.splatShDegree || stage.settings.scene !== settings.scene ||
+        stage.settings.splatCount !== settings.splatCount) {
+      const pending: ReplacementStage = { asset, renderer, controller: new AbortController(), settings,
+        activeSeconds: stage?.activeSeconds ?? 0, lastRenderedAt: stage?.lastRenderedAt ?? null,
+        preparing: true, combinedRevision: null, failed: false, truncated: false, warnings: new Set() };
+      this.clearReplacementStage();
+      this.replacementStage = pending;
+      void renderer.prepareReplacement(layer, state, settings, pending.controller.signal, (error) => {
+        pending.failed = true;
+        queueMicrotask(() => this.discardReplacementStage(pending, error));
+      }, (warning) => pending.warnings.add(warning), (value) => { pending.truncated = value; }).then(() => {
+        if (this.replacementStage !== pending) return;
+        pending.preparing = false;
+        this.wakeReplacement();
+      }).catch((error: unknown) => this.discardReplacementStage(pending, error));
+      return;
+    }
+    if (stage.preparing || stage.failed) return;
+    const inView = state.visible && state.bounds && sphereInFrustum(boundingSphere(state.bounds), this.camera, width / height);
+    if (stage.combinedRevision === null && inView) {
+      const active = stage;
+      try {
+        if (!renderer.advanceReplacement(layer, state, this.camera, settings, width, height, now, (error) => {
+          active.failed = true;
+          queueMicrotask(() => this.discardReplacementStage(active, error));
+        }, (warning) => active.warnings.add(warning)) || stage.failed) return;
+      } catch (error) {
+        this.discardReplacementStage(stage, error);
+        return;
+      }
+    }
+    if (state.kind === 'splats' || this.viewer.snapshot.layers.find(({ id }) => id === command.id)?.kind === 'splats') {
+      const next = this.layers.withReplacement(viewer, command.id, dataset);
+      if (renderer.needsCombinedReplacement(settings, next.splatLayers)) {
+        const active = stage;
+        if (stage.combinedRevision !== this.layers.structureRevision) {
+          stage.combinedRevision = this.layers.structureRevision;
+          stage.preparing = true;
+          void renderer.prepareCombinedReplacement(settings, next.splatLayers, command.id, stage.controller.signal,
+            (truncated) => { active.truncated = truncated; }).then(() => {
+            if (this.replacementStage !== active) return;
+            active.preparing = false;
+            this.wakeReplacement();
+          }).catch((error: unknown) => this.discardReplacementStage(active, error));
+          return;
+        }
+        try {
+          if (!renderer.combinedReplacementReady(this.camera, settings, width, height, now, next.states, inView ? layer : undefined)) return;
+        } catch (error) {
+          this.discardReplacementStage(stage, error);
+          return;
+        }
+      }
+    }
+    if (stage.truncated) {
+      patch.status = 'truncated';
+      stage.warnings.add('The splat arena reached its capacity. This layer was truncated.');
+    }
+    patch.error = [patch.error, ...stage.warnings].filter(Boolean).join(' ') || undefined;
+    return { stage, patch };
+  }
+
+  private tickReplacement(renderedAt: number): void {
+    const stage = this.replacementStage;
+    if (!stage || !this.renderVisible) return;
+    if (stage.lastRenderedAt !== null) {
+      stage.activeSeconds += Math.min(0.25, Math.max(0, (renderedAt - stage.lastRenderedAt) / 1000));
+    }
+    stage.lastRenderedAt = renderedAt;
+    if (stage.activeSeconds >= 30) {
+      this.discardReplacementStage(stage, new Error('The replacement did not become drawable in time.'));
+    } else {
+      this.wakeReplacement();
+    }
+  }
+
+  private commitReplacement(stage: ReplacementStage, patch: LayerLoadPatch, layers: LayerManager): void {
+    const { command, dataset, name, format, started } = stage.asset;
+    this.additionalLoads.get(command.id)?.abort();
+    this.additionalLoads.delete(command.id);
+    this.syntheticSplats.delete(command.id);
+    if (command.source.type === 'synthetic' && 'pageChunks' in dataset) {
+      this.syntheticSplats.set(command.id, { count: dataset.count, degree: this.settings.splatShDegree });
+    }
+    this.layers = layers;
+    this.replacements.delete(command.id);
+    this.clearReplacementStage();
+    this.applyPatch({ layer: patch });
+    const bounds = this.viewer.snapshot.layers.find((layer) => layer.id === command.id)?.bounds;
+    this.events.assetLoad({ ok: true, name, layerId: command.id, legacy: false, bounds: bounds ?? undefined,
+      parseMs: performance.now() - started, ...assetMetadata(dataset, format), warning: patch.error });
+    if (command.commandId !== undefined) this.events.commandResult({ commandId: command.commandId, ok: true });
+    this.wakeReplacement();
   }
 
   private async readCopc(source: CopcSource, signal: AbortSignal) {
@@ -721,6 +963,10 @@ export class RenderEngine implements RenderHost {
     this.animator.cancel();
     for (const controller of this.additionalLoads.values()) controller.abort();
     this.additionalLoads.clear();
+    for (const { controller } of this.replacementLoads.values()) controller.abort();
+    this.replacementLoads.clear();
+    this.replacements.clear();
+    this.clearReplacementStage();
     this.splatLoad?.abort();
     this.cancelScheduledFrame();
     if (this.idleReport !== null) clearTimeout(this.idleReport);
@@ -787,7 +1033,9 @@ export class RenderEngine implements RenderHost {
       }
       this.diagnostics = diagnostics;
       this.renderer = renderer;
-      void device.lost.then((info) => this.recover(renderer, info));
+      void device.lost.then((info) => {
+        if (this.renderer?.device === device) return this.recover(this.renderer, info);
+      });
     } catch (error) {
       renderer.dispose();
       device.destroy();
@@ -801,6 +1049,7 @@ export class RenderEngine implements RenderHost {
 
   private async recover(lost: Renderer, info: GPUDeviceLostInfo): Promise<void> {
     if (this.disposed || this.renderer !== lost) return;
+    this.clearReplacementStage();
     this.picks.failAll('device_lost');
     this.lostCount++;
     this.arenaReallocationCount = lost.arenaReallocationCount;
@@ -926,12 +1175,31 @@ export class RenderEngine implements RenderHost {
           : settings.settledScale
       );
       const revision = this.sortRevision;
-      this.frame = renderer.render(
-        benchmark?.camera ?? this.camera, settings, activeScale, frameAt, state,
-        benchmark?.config.simulateInteraction === true, revision !== this.sortedRevision, assets, this.featureHighlight,
-        loaded, manager?.states, this.viewer.snapshot, this.picks, this.frameNumber + 1, dpr,
-        (packet) => this.events.overlayProjections(packet),
-      );
+      const cutover = benchmark ? undefined : this.advanceReplacement(renderer, width, height, frameAt);
+      const emitProjections = (packet: Parameters<HostEvents['overlayProjections']>[0]) => this.events.overlayProjections(packet);
+      if (cutover) {
+        const { stage, patch } = cutover;
+        const next = mergeSnapshotPatch(this.viewer, { layer: patch });
+        const layers = this.layers.withReplacement(next, stage.asset.command.id, stage.asset.dataset);
+        const nextAssets = { point: null, mesh: null, layers: layers.streamLayers, states: layers.states };
+        try {
+          this.frame = renderer.renderReplacement(settings, layers.splatLayers, nextAssets, () =>
+            renderer.render(this.camera, settings, activeScale, frameAt, state, false, true,
+              nextAssets, this.featureHighlight, layers.splatLayers, layers.states, next.snapshot, this.picks,
+              this.frameNumber + 1, dpr, emitProjections));
+        } catch (error) {
+          this.discardReplacementStage(stage, error);
+          throw error;
+        }
+        this.commitReplacement(stage, patch, layers);
+      } else {
+        this.frame = renderer.render(
+          benchmark?.camera ?? this.camera, settings, activeScale, frameAt, state,
+          benchmark?.config.simulateInteraction === true, revision !== this.sortedRevision, assets, this.featureHighlight,
+          loaded, manager?.states, this.viewer.snapshot, this.picks, this.frameNumber + 1, dpr, emitProjections,
+        );
+      }
+      if (!benchmark) this.tickReplacement(now);
       this.sortedRevision = revision;
       const submittedAt = performance.now();
       this.settleCamera(state, submittedAt);

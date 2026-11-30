@@ -8,6 +8,7 @@ import { parseUrlOptions } from './urlParams';
 import { OverlayLabels } from './components/OverlayLabels';
 import type { ToolMode } from './components/InspectPanel';
 import { dispatchCommand } from './commands';
+import { DesktopJobStore, desktopCancelOptimize, desktopPickFile, desktopReleaseMount, desktopSource, desktopStartOptimize, isDesktopRuntime, listenDesktopEvent, redactLocalUrls, sanitizeDisplayName, type DesktopAssetHandle, type DesktopJob, type DesktopOptimizeComplete, type DesktopOptimizeProgress } from './desktopBridge';
 
 export function App() {
   const options = useMemo(() => parseUrlOptions(window.location.search), []);
@@ -22,8 +23,16 @@ export function App() {
   const [mode, setMode] = useState<ToolMode>('navigate');
   const [pickResult, setPickResult] = useState<PickResult | null>(null);
   const [commandNotice, setCommandNotice] = useState('');
+  const [desktopEnabled, setDesktopEnabled] = useState(false);
+  const [desktopJobs, setDesktopJobs] = useState<DesktopJob[]>([]);
+  const [optimizableLayerIds, setOptimizableLayerIds] = useState<string[]>([]);
   const measureStart = useRef<PickResult | null>(null);
   const autoStarted = useRef(false);
+  const desktopStore = useRef(new DesktopJobStore());
+  const desktopHandles = useRef(new Map<string, DesktopAssetHandle>());
+  const handleDesktopCompleteRef = useRef<(event: DesktopOptimizeComplete) => void>(() => undefined);
+  const handledCommandIds = useRef(new Set<string>());
+  const snapshotRef = useRef<ViewerSnapshot | null>(null);
   const onComplete = useCallback((result: WebBenchmarkResult) => setBenchmarkResult(result), []);
   const clearAsset = useCallback(() => { setLoadedAssetName(null); setAssetEvent(null); }, []);
   const probe = useBenchmarkProbe(viewer, capabilities?.crossOriginIsolated ?? false, onComplete);
@@ -34,7 +43,170 @@ export function App() {
   }, []);
   const onError = useCallback((message: string) => setFailure(message), []);
 
+  const refreshDesktopJobs = useCallback(() => setDesktopJobs(desktopStore.current.all()), []);
+  const desktopNotice = useCallback((message: string) => {
+    setCommandNotice(redactLocalUrls(message));
+    window.setTimeout(() => setCommandNotice(''), 6000);
+  }, []);
+
+  const waitForCommand = useCallback((commandId: string): Promise<CommandResultEvent> => new Promise(resolve => {
+    const off = viewer?.onCommandResult(event => {
+      if (event.commandId !== commandId) return;
+      off?.();
+      resolve(event);
+    });
+  }), [viewer]);
+
+  const startDesktopJob = useCallback(async (key: string, handle: DesktopAssetHandle, replaceLayerId?: string) => {
+    try {
+      const started = await desktopStartOptimize(handle.sourceId, undefined, replaceLayerId, (progress: DesktopOptimizeProgress) => {
+        desktopStore.current.updateProgress(progress);
+        refreshDesktopJobs();
+      });
+      if (started) {
+        const buffered = desktopStore.current.bindJobId(key, started.jobId);
+        if (!desktopStore.current.getByJobId(started.jobId)) {
+          await desktopCancelOptimize(started.jobId);
+          await desktopReleaseMount(buffered?.mount?.mountId);
+        } else if (buffered) void handleDesktopCompleteRef.current(buffered);
+      }
+      refreshDesktopJobs();
+    } catch (error) {
+      desktopStore.current.discard(key);
+      refreshDesktopJobs();
+      desktopNotice(`Optimization could not start for ${sanitizeDisplayName(handle.name)}: ${String(error)}`);
+    }
+  }, [refreshDesktopJobs, desktopNotice]);
+
+  const addDesktopHandle = useCallback(async (handle: DesktopAssetHandle) => {
+    if (!viewer) return;
+    const name = sanitizeDisplayName(handle.name);
+    if (handle.needsOptimization && !handle.canPreviewDirectly) {
+      const key = `pending:${handle.sourceId}`;
+      if (desktopStore.current.begin(key, handle.sourceId, undefined, name)) {
+        desktopHandles.current.set(key, handle);
+        refreshDesktopJobs();
+        startDesktopJob(key, handle, undefined);
+      }
+      return;
+    }
+    const source = desktopSource(handle);
+    if (!source) { await desktopReleaseMount(handle.mountId); desktopNotice(`Could not open ${name}: no local streaming URL was provided`); return; }
+    const layerId = `layer-${crypto.randomUUID()}`;
+    const commandId = crypto.randomUUID();
+    const result = waitForCommand(commandId);
+    handledCommandIds.current.add(commandId);
+    dispatchCommand(viewer, { type: 'addLayer', id: layerId, commandId, kind: handle.kind, name, source, focus: true });
+    const commandResult = await result;
+    if (!commandResult.ok) {
+      await desktopReleaseMount(handle.mountId);
+      desktopNotice(`Could not add ${name}: ${commandResult.message ?? commandResult.code ?? 'command failed'}`);
+      return;
+    }
+    desktopStore.current.registerLayerMount(layerId, handle.mountId);
+    if (handle.needsOptimization) {
+      desktopHandles.current.set(layerId, handle);
+      setOptimizableLayerIds(current => current.includes(layerId) ? current : [...current, layerId]);
+    }
+    refreshDesktopJobs();
+  }, [viewer, waitForCommand, refreshDesktopJobs, desktopNotice, startDesktopJob]);
+
+  const openDesktopFile = useCallback(async () => {
+    try {
+      const handle = await desktopPickFile();
+      if (handle) await addDesktopHandle(handle);
+    } catch (error) {
+      desktopNotice(`Could not open local file: ${String(error)}`);
+    }
+  }, [addDesktopHandle, desktopNotice]);
+
+  const optimizeDesktopLayer = useCallback((layerId: string) => {
+    const handle = desktopHandles.current.get(layerId);
+    if (!handle || !desktopStore.current.begin(layerId, handle.sourceId, layerId, sanitizeDisplayName(handle.name))) return;
+    refreshDesktopJobs();
+    void startDesktopJob(layerId, handle, layerId);
+  }, [refreshDesktopJobs, startDesktopJob]);
+
+  const cancelDesktopJob = useCallback(async (key: string) => {
+    const job = desktopStore.current.all().find(candidate => candidate.key === key);
+    if (job?.jobId) {
+      try { await desktopCancelOptimize(job.jobId); } catch (error) { desktopNotice(`Could not cancel optimization: ${String(error)}`); }
+    }
+    desktopStore.current.discard(key);
+    if (key.startsWith('pending:')) desktopHandles.current.delete(key);
+    refreshDesktopJobs();
+  }, [desktopNotice, refreshDesktopJobs]);
+
+  const handleDesktopComplete = useCallback(async (event: DesktopOptimizeComplete) => {
+    const current = snapshotRef.current;
+    const knownJob = desktopStore.current.getByJobId(event.jobId);
+    const job = desktopStore.current.acceptCompletion(event.jobId, new Set(current?.layers.map(layer => layer.id) ?? []));
+    if (!job) {
+      if (knownJob || !desktopStore.current.bufferCompletion(event)) await desktopReleaseMount(event.mount?.mountId);
+      return;
+    }
+    refreshDesktopJobs();
+    if (!event.ok || !event.mount) {
+      await desktopReleaseMount(event.mount?.mountId);
+      if (!event.cancelled) desktopNotice(`${job.name ?? 'Asset'} optimization failed: ${event.error ?? 'unknown error'}`);
+      if (job.key.startsWith('pending:')) desktopHandles.current.delete(job.key);
+      return;
+    }
+    const source = desktopSource(event.mount);
+    if (!source || !viewer) {
+      await desktopReleaseMount(event.mount.mountId);
+      if (job.key.startsWith('pending:')) desktopHandles.current.delete(job.key);
+      desktopNotice(`Optimized asset ${sanitizeDisplayName(event.mount.name)} has no local streaming URL`);
+      return;
+    }
+    if (job.replaceLayerId) {
+      if (!snapshotRef.current?.layers.some(layer => layer.id === job.replaceLayerId)) {
+        await desktopReleaseMount(event.mount.mountId);
+        return;
+      }
+      const commandId = crypto.randomUUID();
+      const result = waitForCommand(commandId);
+      handledCommandIds.current.add(commandId);
+      dispatchCommand(viewer, { type: 'replaceLayerSource', commandId, id: job.replaceLayerId, source, name: sanitizeDisplayName(event.mount.name) });
+      const commandResult = await result;
+      if (commandResult.ok) {
+        const oldMount = desktopStore.current.setLayerMount(job.replaceLayerId, event.mount.mountId);
+        await desktopReleaseMount(oldMount);
+        desktopHandles.current.delete(job.replaceLayerId);
+        setOptimizableLayerIds(currentIds => currentIds.filter(id => id !== job.replaceLayerId));
+      } else {
+        await desktopReleaseMount(event.mount.mountId);
+        if (commandResult.code !== 'not_found') desktopNotice(`Could not replace ${job.name ?? 'asset'} with its optimized version: ${commandResult.message ?? commandResult.code ?? 'command failed'}`);
+      }
+      return;
+    }
+    const layerId = `layer-${crypto.randomUUID()}`;
+    const commandId = crypto.randomUUID();
+    const result = waitForCommand(commandId);
+    handledCommandIds.current.add(commandId);
+    dispatchCommand(viewer, { type: 'addLayer', id: layerId, commandId, kind: event.mount.kind, name: sanitizeDisplayName(event.mount.name), source, focus: true });
+    const commandResult = await result;
+    if (commandResult.ok) desktopStore.current.registerLayerMount(layerId, event.mount.mountId);
+    else {
+      await desktopReleaseMount(event.mount.mountId);
+      desktopNotice(`Could not add optimized ${sanitizeDisplayName(event.mount.name)}: ${commandResult.message ?? commandResult.code ?? 'command failed'}`);
+    }
+    if (job.key.startsWith('pending:')) desktopHandles.current.delete(job.key);
+    refreshDesktopJobs();
+  }, [viewer, waitForCommand, refreshDesktopJobs, desktopNotice]);
+  handleDesktopCompleteRef.current = handleDesktopComplete;
+  const onCancelDesktopJob = useCallback((key: string) => { void cancelDesktopJob(key); }, [cancelDesktopJob]);
+
   useEffect(() => viewer?.onCapabilities((updated) => setCapabilities({ ...updated })), [viewer]);
+  useEffect(() => {
+    let active = true;
+    void isDesktopRuntime().then(enabled => {
+      if (!active) return;
+      setDesktopEnabled(enabled);
+      if (enabled) console.info('[WebViewer Desktop]', { crossOriginIsolated: globalThis.crossOriginIsolated, gpuAvailable: Boolean(navigator.gpu) });
+    });
+    return () => { active = false; };
+  }, []);
   useEffect(() => viewer?.onAssetLoad((event) => {
     setAssetEvent(event);
     if (event.ok && event.legacy === true) setLoadedAssetName(event.name);
@@ -44,24 +216,61 @@ export function App() {
   useEffect(() => {
     if (!viewer) return;
     setSnapshot(viewer.getSnapshot());
-    return viewer.onSnapshotChange(next => setSnapshot(current => current &&
-      current.layers === next.layers && current.annotations === next.annotations &&
-      current.measurements === next.measurements && current.bookmarks === next.bookmarks ? current : next));
+    snapshotRef.current = viewer.getSnapshot();
+    return viewer.onSnapshotChange(next => {
+      snapshotRef.current = next;
+      setSnapshot(current => current && current.layers === next.layers && current.annotations === next.annotations && current.measurements === next.measurements && current.bookmarks === next.bookmarks ? current : next);
+    });
   }, [viewer]);
+  useEffect(() => {
+    if (!desktopEnabled || !viewer) return;
+    let offDrop: (() => void) | null = null;
+    let offComplete: (() => void) | null = null;
+    let active = true;
+    void listenDesktopEvent<DesktopAssetHandle>('desktop:file-dropped', handle => { void addDesktopHandle(handle); }).then(off => { if (active) offDrop = off; else off?.(); });
+    void listenDesktopEvent<DesktopOptimizeComplete>('desktop:optimize-complete', event => { void handleDesktopComplete(event); }).then(off => { if (active) offComplete = off; else off?.(); });
+    return () => { active = false; offDrop?.(); offComplete?.(); };
+  }, [desktopEnabled, viewer, addDesktopHandle, handleDesktopComplete]);
+  useEffect(() => {
+    if (!desktopEnabled || !snapshot) return;
+    const liveIds = new Set(snapshot.layers.map(layer => layer.id));
+    for (const job of desktopStore.current.all()) {
+      if (!job.replaceLayerId || liveIds.has(job.replaceLayerId)) continue;
+      const mountId = desktopStore.current.mountForLayer(job.replaceLayerId);
+      const jobId = desktopStore.current.removeLayer(job.replaceLayerId);
+      desktopHandles.current.delete(job.replaceLayerId);
+      setOptimizableLayerIds(ids => ids.filter(id => id !== job.replaceLayerId));
+      if (jobId) void desktopCancelOptimize(jobId).catch(() => undefined);
+      void desktopReleaseMount(mountId);
+      refreshDesktopJobs();
+    }
+    for (const [layerId, mountId] of desktopStore.current.layerMountEntries()) {
+      if (liveIds.has(layerId)) continue;
+      desktopStore.current.removeLayer(layerId);
+      desktopHandles.current.delete(layerId);
+      setOptimizableLayerIds(ids => ids.filter(id => id !== layerId));
+      void desktopReleaseMount(mountId);
+      refreshDesktopJobs();
+    }
+  }, [desktopEnabled, snapshot, refreshDesktopJobs]);
   useEffect(() => {
     if (!viewer) return;
     const notify = (message: string) => {
-      setCommandNotice(message);
-      window.setTimeout(() => setCommandNotice(''), 6000);
+      if (desktopEnabled) desktopNotice(message);
+      else {
+        setCommandNotice(redactLocalUrls(message));
+        window.setTimeout(() => setCommandNotice(''), 6000);
+      }
     };
     const offCommand = viewer.onCommandResult((event: CommandResultEvent) => {
+      if (handledCommandIds.current.delete(event.commandId)) return;
       if (!event.ok) notify(event.message ?? `${event.code ?? 'command'} failed`);
     });
     const offAnimation = viewer.onCameraAnimationEnd((event: CameraAnimationEndEvent) => {
       if (event.reason === 'rejected') notify('Camera animation rejected');
     });
     return () => { offCommand(); offAnimation(); };
-  }, [viewer]);
+  }, [viewer, desktopEnabled, desktopNotice]);
   useEffect(() => {
     if (!viewer) return;
     if (import.meta.env.DEV || new URLSearchParams(window.location.search).get('dev') === '1') {
@@ -106,15 +315,22 @@ export function App() {
     probe.startBenchmark(config);
   }, [options, probe.startBenchmark, viewer]);
 
+  const displayAssetEvent = assetEvent ? {
+    ...assetEvent,
+    name: sanitizeDisplayName(assetEvent.name),
+    message: assetEvent.message ? redactLocalUrls(assetEvent.message) : undefined,
+    warning: assetEvent.warning ? redactLocalUrls(assetEvent.warning) : undefined,
+  } : null;
+
   return <main className="app-shell">
     <Viewport options={options} onReady={onReady} onError={onError} mode={mode} onPick={onCanvasPick}/>
     {capabilities?.isFallbackAdapter && <div className="notice fallback">{'\u30bd\u30d5\u30c8\u30a6\u30a7\u30a2\u30a2\u30c0\u30d7\u30bf\u691c\u51fa\uff08\u6027\u80fd\u4f4e\u4e0b\u8b66\u544a\uff09'}</div>}
-    {assetEvent && <div className={`notice asset-notice ${assetEvent.ok ? 'success' : 'failure'}`} role="status"><strong>{assetEvent.ok ? 'Asset loaded' : 'Asset load failed'}</strong>{assetEvent.ok ? <span>{assetEvent.name}{assetEvent.splatCount === undefined ? '' : ` | ${assetEvent.splatCount.toLocaleString()} splats`}{assetEvent.actualShDegree === undefined && assetEvent.shDegree === undefined ? '' : ` | SH${assetEvent.actualShDegree ?? assetEvent.shDegree}`}{assetEvent.parseMs === undefined ? '' : ` | parse ${assetEvent.parseMs.toFixed(1)} ms`}{formatAssetDetails(assetEvent)}{assetEvent.warning ? ` | ${assetEvent.warning}` : ''}</span> : <span>{assetEvent.name} | {assetEvent.code === 'decoder_unavailable' ? 'decoder unavailable' : assetEvent.code ?? 'unknown'} | {assetEvent.message ?? (assetEvent.code === 'decoder_unavailable' ? 'A required asset decoder could not be initialized.' : 'Load failed')}{formatAssetDetails(assetEvent)}</span>}</div>}
+    {displayAssetEvent && <div className={`notice asset-notice ${displayAssetEvent.ok ? 'success' : 'failure'}`} role="status"><strong>{displayAssetEvent.ok ? 'Asset loaded' : 'Asset load failed'}</strong>{displayAssetEvent.ok ? <span>{displayAssetEvent.name}{displayAssetEvent.splatCount === undefined ? '' : ` | ${displayAssetEvent.splatCount.toLocaleString()} splats`}{displayAssetEvent.actualShDegree === undefined && displayAssetEvent.shDegree === undefined ? '' : ` | SH${displayAssetEvent.actualShDegree ?? displayAssetEvent.shDegree}`}{displayAssetEvent.parseMs === undefined ? '' : ` | parse ${displayAssetEvent.parseMs.toFixed(1)} ms`}{formatAssetDetails(displayAssetEvent)}{displayAssetEvent.warning ? ` | ${displayAssetEvent.warning}` : ''}</span> : <span>{displayAssetEvent.name} | {displayAssetEvent.code === 'decoder_unavailable' ? 'decoder unavailable' : displayAssetEvent.code ?? 'unknown'} | {displayAssetEvent.message ?? (displayAssetEvent.code === 'decoder_unavailable' ? 'A required asset decoder could not be initialized.' : 'Load failed')}{formatAssetDetails(displayAssetEvent)}</span>}</div>}
     {commandNotice && <div className="command-notice" role="status">{commandNotice}</div>}
     {viewer && snapshot && <OverlayLabels viewer={viewer} annotations={snapshot.annotations} measurements={snapshot.measurements}/>}
-    {viewer && snapshot && capabilities && <><ControlPanel viewer={viewer} layers={snapshot.layers} annotations={snapshot.annotations} measurements={snapshot.measurements} bookmarks={snapshot.bookmarks} options={options} benchmarkResult={benchmarkResult} running={probe.running} onStartBenchmark={probe.startBenchmark} onCancelBenchmark={probe.cancelBenchmark} assetEvent={assetEvent} loadedAssetName={loadedAssetName} onClearAsset={clearAsset} mode={mode} onModeChange={setMode} pickResult={pickResult}/><TelemetryHud viewer={viewer} capabilities={capabilities} jsHeapBytes={probe.jsHeapBytes}/></>}
+    {viewer && snapshot && capabilities && <><ControlPanel viewer={viewer} layers={snapshot.layers} annotations={snapshot.annotations} measurements={snapshot.measurements} bookmarks={snapshot.bookmarks} options={options} benchmarkResult={benchmarkResult} running={probe.running} onStartBenchmark={probe.startBenchmark} onCancelBenchmark={probe.cancelBenchmark} assetEvent={assetEvent} loadedAssetName={loadedAssetName} onClearAsset={clearAsset} mode={mode} onModeChange={setMode} pickResult={pickResult} desktopEnabled={desktopEnabled} desktopJobs={desktopJobs} optimizableLayerIds={optimizableLayerIds} onOpenDesktopFile={openDesktopFile} onOptimizeDesktopLayer={optimizeDesktopLayer} onCancelDesktopJob={onCancelDesktopJob}/><TelemetryHud viewer={viewer} capabilities={capabilities} jsHeapBytes={probe.jsHeapBytes}/></>}
     {!viewer && !failure && <div className="loading-status">Starting WebGPU viewer...</div>}
-    {fatalReason && <div className="fatal-overlay" role="alert"><div><strong>{'\u63cf\u753b\u304c\u505c\u6b62\u3057\u307e\u3057\u305f'}</strong><p>{fatalReason}</p><button onClick={() => window.location.reload()}>{'\u518d\u8aad\u307f\u8fbc\u307f'}</button></div></div>}
+    {fatalReason && <div className="fatal-overlay" role="alert"><div><strong>{'\u63cf\u753b\u304c\u505c\u6b62\u3057\u307e\u3057\u305f'}</strong><p>{redactLocalUrls(fatalReason)}</p><button onClick={() => window.location.reload()}>{'\u518d\u8aad\u307f\u8fbc\u307f'}</button></div></div>}
   </main>;
 }
 

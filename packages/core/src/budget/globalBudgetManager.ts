@@ -115,6 +115,17 @@ export class GlobalBudgetManager<T, D, R> {
 
   constructor(private readonly backend: StreamBackend<T, D, R>) {}
 
+  adoptResidents(staged: GlobalBudgetManager<T, D, R>, activate: (value: R) => void): void {
+    for (const [node, entry] of staged.entries) {
+      if (entry.phase !== 'resident') continue;
+      staged.entries.delete(node);
+      entry.lastVisibleFrame = this.frame;
+      activate(entry.resident!.value);
+      this.entries.set(node, entry);
+    }
+    staged.setRoots([]);
+  }
+
   setRoots(roots: readonly Root<T>[], retained: readonly LodNode<T>[] = []): void {
     if (retained.length === this.retained.length && retained.every((node, i) => node === this.retained[i]) && roots.length === this.roots.length &&
         roots.every(({ node, kind }, i) => node === this.roots[i]?.node && kind === this.roots[i]?.kind)) return;
@@ -141,6 +152,14 @@ export class GlobalBudgetManager<T, D, R> {
     let count = 0;
     for (const entry of this.entries.values()) if (entry.kind === kind && entry.phase === 'resident') count++;
     return count;
+  }
+
+  hasCoverage(node: LodNode<T>, camera: Camera64, aspect: number): boolean {
+    if (!sphereInFrustum((this.backend.geometry?.(node) ?? node).sphere, camera, aspect)) return true;
+    if (node.externalState && node.externalState !== 'expanded') return false;
+    if (this.entries.get(node)?.phase === 'resident') return true;
+    if (!node.children.length) return node.content === null;
+    return node.children.every((child) => this.hasCoverage(child, camera, aspect));
   }
 
   evictionRate(now: number): number {

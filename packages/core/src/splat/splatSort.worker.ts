@@ -11,6 +11,14 @@ function attach(port: MessagePort): void {
       sort = new CpuSplatSort(data.data);
       return;
     }
+    if (data.type === 'clear') {
+      if (data.generation >= generation) {
+        generation = data.generation;
+        sort = null;
+        sharedOutput = undefined;
+      }
+      return;
+    }
     if (data.generation !== generation || !sort) return;
     const start = performance.now();
     const sorted = sort.sort(data.view);

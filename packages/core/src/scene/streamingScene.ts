@@ -1,13 +1,13 @@
 import type { BudgetTelemetry, LayerState, ViewerSettings } from '../api/types';
-import { GlobalBudgetManager, type Upload } from '../budget/globalBudgetManager';
+import { GlobalBudgetManager, HIGH_WATERMARK, type StreamBackend, type Upload } from '../budget/globalBudgetManager';
 import type { Camera64 } from '../camera/camera64';
 import { CHUNK_TABLE_CAPACITY, ChunkTableManager } from '../gpu/chunkTableManager';
 import type { GpuResourceTracker } from '../gpu/resourceTracker';
-import { FeatureIds, FeatureState } from '../mesh/featureState';
+import { FeatureIds, FeatureState, type FeatureReservation } from '../mesh/featureState';
 import { MeshArena, splitMesh, type MeshBatch, type MeshPage } from '../mesh/meshArena';
 import { chunkAt, closeMeshBitmaps, meshImages, prepareMeshBitmaps, type DecodedMesh, type MeshImage } from '../mesh/meshGeometry';
 import { MeshPipeline } from '../mesh/meshPipeline';
-import { MeshTextures } from '../mesh/meshTextures';
+import { MeshTextures, type TextureKind } from '../mesh/meshTextures';
 import { createSyntheticCityHlod } from '../mesh/syntheticCityHlod';
 import { MAX_TILE_NODES, type MeshChunk, type MeshNode } from '../mesh/tilesetLoader';
 import { copcBounds, decodeCopcChunk, type LazChunkDecoder } from '../pointcloud/copcLoader';
@@ -30,7 +30,7 @@ export interface SceneAssets {
 type Content = PointChunk | MeshChunk;
 type Decoded = Uint32Array<ArrayBuffer> | DecodedMesh;
 type Resident = { kind: 'point'; slot: number; batch: PointBatch } |
-  { kind: 'mesh'; slot: number; batches: MeshBatch[]; parts: number; generation: number; rgba: boolean; compressed: boolean };
+  { kind: 'mesh'; slot: number; batches: MeshBatch[]; parts: number; activate(): void; rgba: boolean; compressed: boolean };
 
 export function usesStreaming(settings: ViewerSettings, assets: SceneAssets): boolean {
   if (assets.layers) return assets.layers.length > 0;
@@ -51,6 +51,10 @@ interface TilesetMetrics { nodes: number; expanded: number; maxDepth: number; fa
 
 export class StreamingScene {
   private readonly manager: GlobalBudgetManager<Content, Decoded, Resident>;
+  private readonly staging: GlobalBudgetManager<Content, Decoded, Resident>;
+  private stage: { layer: StreamLayer; state: LayerState; root: LodNode<Content>; drawable: boolean;
+    error: (error: unknown) => void; warning: (message: string) => void; textureKinds: readonly TextureKind[];
+    featureCount: number; featureReservation: FeatureReservation | null; reservingFeatures: boolean } | null = null;
   private pointTree: PointOctree | null = null;
   private cityTree: MeshNode | null = null;
   private pointTotal = 0;
@@ -58,10 +62,12 @@ export class StreamingScene {
   private layerStates: ReadonlyMap<number, LayerState> | undefined;
   private readonly owners = new WeakMap<LodNode<Content>, StreamLayer>();
   private readonly copies = new Map<StreamLayer, LodNode<Content>>();
+  private cutoverRoots: readonly LodNode<Content>[] = [];
   private readonly geometry = new WeakMap<LodNode<Content>, { transform: LayerState['transform']; sphere: LodNode<Content>['sphere']; error: number }>();
   private visibleMeshes = new Set<MeshBatch>();
   private visiblePoints: Extract<Resident, { kind: 'point' }>[] = [];
   private readonly preparedMeshes = new WeakMap<DecodedMesh, MeshPage[]>();
+  private readonly textureHolds = new WeakMap<DecodedMesh, () => void>();
   private readonly externalMetrics = new WeakMap<LodNode<Content>, TilesetMetrics>();
 
   private constructor(
@@ -76,10 +82,10 @@ export class StreamingScene {
     private readonly services: StreamServices,
     readonly budgetMb: number,
   ) {
-    this.manager = new GlobalBudgetManager({
+    const backend: StreamBackend<Content, Decoded, Resident> = {
       geometry: (node) => {
         const owner = this.owners.get(node);
-        const transform = owner && this.layerStates?.get(owner.layerSlot)?.transform;
+        const transform = owner && (this.stage?.layer === owner ? this.stage.state : this.layerStates?.get(owner.layerSlot))?.transform;
         if (!transform) return node;
         const old = this.geometry.get(node);
         if (old?.transform === transform) return old;
@@ -90,7 +96,11 @@ export class StreamingScene {
       },
       load: (node, signal) => this.decode(node, signal),
       expand: (node, signal) => this.expand(node, signal),
-      discard: (data) => { if (!(data instanceof Uint32Array)) closeMeshBitmaps(data); },
+      discard: (data) => {
+        if (data instanceof Uint32Array) return;
+        this.releaseTextureHold(data);
+        closeMeshBitmaps(data);
+      },
       reserve: (node, data) => this.reserve(node, data),
       canLoad: ({ content }) => content?.kind !== 'copc' || services.decoder.capabilities.laz.status !== 'error',
       pointCount: ({ content }) => content?.kind === 'copc' ? content.entry.pointCount :
@@ -107,6 +117,15 @@ export class StreamingScene {
         if (node.externalState === 'failed') services.error(node.externalUri!, error, this.owners.get(node));
         else if (node.content) services.error(node.content, error, this.owners.get(node));
       },
+    };
+    this.manager = new GlobalBudgetManager(backend);
+    this.staging = new GlobalBudgetManager({
+      ...backend,
+      // Use free slots in the existing arenas. The staging manager cannot evict live content.
+      reserve: (node, data) => backend.occupancy(data instanceof Uint32Array ? 'point' : 'mesh') < HIGH_WATERMARK
+        ? this.reserve(node, data) : null,
+      occupancy: () => 0,
+      error: (_node, error) => this.stage?.error(error),
     });
   }
 
@@ -208,24 +227,42 @@ export class StreamingScene {
         }) };
       }
     }
+    const owner = this.owners.get(node);
+    const stage = this.stage?.layer === owner ? this.stage : null;
     try {
       signal.throwIfAborted();
       const featureId = this.services.ids.forTile(content.tileUri);
-      for (const primitive of data.primitives) for (const local of primitive.features) featureId(local);
-      await this.features.ensure(this.services.ids.count);
+      let featureCount = 0;
+      for (const primitive of data.primitives) {
+        for (const local of primitive.features) featureCount = Math.max(featureCount, featureId(local) + 1);
+      }
+      if (stage) stage.featureCount = Math.max(stage.featureCount, featureCount);
+      else await this.features.ensure(featureCount);
       const images = meshImages(data);
       if (images.size) {
         await prepareMeshBitmaps(data, signal);
-        for (const kind of new Set([...images].map((image) => image.kind))) await this.textures.prepare(kind);
+        const kinds = [...new Set([...images].map((image) => image.kind))];
+        const release = this.textures.hold(kinds);
+        this.textureHolds.set(data, () => {
+          release();
+          if (stage && this.stage !== stage) this.textures.releaseUnused(stage.textureKinds);
+        });
+        for (const kind of kinds) await this.textures.prepare(kind);
         await this.mesh.prepareTextures();
       }
       signal.throwIfAborted();
-      if (data.warning && content.kind !== 'decoded') this.services.warning?.(content, data.warning, this.owners.get(node));
+      if (data.warning && content.kind !== 'decoded') this.warn(content, data.warning, this.owners.get(node));
       return data;
     } catch (error) {
+      this.releaseTextureHold(data);
       closeMeshBitmaps(data);
       throw error;
     }
+  }
+
+  private releaseTextureHold(data: DecodedMesh): void {
+    this.textureHolds.get(data)?.();
+    this.textureHolds.delete(data);
   }
 
   private reserve(node: LodNode<Content>, data: Decoded): Upload<Resident> | null {
@@ -267,11 +304,14 @@ export class StreamingScene {
       const upload = this.arena.reserve(pages, slot);
       if (!upload) return null;
       this.preparedMeshes.delete(data);
+      this.releaseTextureHold(data);
       reserved = true;
       const { release, bytes, write, batches } = upload;
       const material = texture;
-      if (material.warning) this.services.warning?.(content, material.warning, owner);
-      const value: Resident = { kind: 'mesh', slot, batches, parts: data.parts, generation: -1,
+      if (material.warning) this.warn(content, material.warning, owner);
+      let active = false;
+      const activate = () => { active = true; material.activate(); this.mesh.add(batches); };
+      const value: Resident = { kind: 'mesh', slot, batches, parts: data.parts, activate,
         rgba: material.rgba, compressed: material.compressed };
       return {
         bytes: bytes + material.bytes, value,
@@ -280,9 +320,9 @@ export class StreamingScene {
           if (geometry) write(offset, geometry);
           return geometry + material.upload(size - geometry);
         },
-        commit: (generation) => { value.generation = generation; material.activate(); this.mesh.add(batches); },
-        release: (generation) => {
-          if (value.generation >= 0 && value.generation <= generation) this.mesh.remove(batches);
+        commit: () => { if (!this.stage || this.stage.layer !== owner) activate(); },
+        release: () => {
+          if (active) this.mesh.remove(batches);
           release();
           material.release();
           this.chunks.release(slot);
@@ -296,20 +336,106 @@ export class StreamingScene {
     }
   }
 
-  private setLayerRoots(layers: readonly StreamLayer[], states: ReadonlyMap<number, LayerState> | undefined) {
-    this.layerStates = states;
-    const copy = (node: LodNode<Content>, owner: StreamLayer): LodNode<Content> => {
-      const cloned = { ...node, children: node.children.map((child) => copy(child, owner)) };
-      this.owners.set(cloned, owner);
+  private warn(content: MeshChunk, message: string, owner?: StreamLayer): void {
+    if (owner && this.stage?.layer === owner) this.stage.warning(message);
+    else this.services.warning?.(content, message, owner);
+  }
+
+  private copyRoot(entry: StreamLayer): LodNode<Content> {
+    const copy = (node: LodNode<Content>): LodNode<Content> => {
+      const cloned = { ...node, children: node.children.map(copy) };
+      this.owners.set(cloned, entry);
       return cloned;
     };
+    const root = copy('root' in entry.dataset ? entry.dataset.root : entry.dataset);
+    this.initTileset(root);
+    return root;
+  }
+
+  prepareStage(layer: StreamLayer, state: LayerState, error: (error: unknown) => void, warning: (message: string) => void): void {
+    if (this.stage?.layer.dataset === layer.dataset && this.stage.layer.id === layer.id) {
+      this.stage.state = state;
+      return;
+    }
+    this.discardStage();
+    const root = this.copyRoot(layer);
+    const kinds = ['rgba', 'compressed'] as const;
+    this.stage = { layer, state, root, drawable: false, error, warning,
+      textureKinds: kinds.filter((kind) => !this.textures.capacity(kind)),
+      featureCount: 0, featureReservation: null, reservingFeatures: false };
+    this.staging.setRoots([{ node: root, kind: 'root' in layer.dataset ? 'point' : 'mesh' }]);
+  }
+
+  advanceStage(camera: Camera64, settings: ViewerSettings, width: number, height: number, now: number, budget: number): number {
+    const stage = this.stage;
+    if (!stage?.state.visible) return 0;
+    const selected = this.staging.update({ camera, width, height, now, pointThreshold: settings.pointSsePx,
+      tileThreshold: settings.tileSsePx }, settings.pointBudget, budget);
+    stage.drawable = selected.length > 0 && this.staging.hasCoverage(stage.root, camera, width / height);
+    if (stage.drawable && !this.stageDrawable && !stage.reservingFeatures) {
+      stage.reservingFeatures = true;
+      void this.features.reserve(stage.featureCount).then((reserved) => {
+        if (this.stage !== stage) { this.features.discard(reserved); return; }
+        this.features.discard(stage.featureReservation);
+        stage.featureReservation = reserved;
+        stage.reservingFeatures = false;
+        this.services.ready();
+      }).catch((error: unknown) => { if (this.stage === stage) stage.error(error); });
+    }
+    return this.staging.uploadBytesThisFrame;
+  }
+
+  get stageDrawable(): boolean {
+    const stage = this.stage;
+    return !!stage?.drawable && (this.features.covers(stage.featureCount) ||
+      (stage.featureReservation?.capacity ?? 0) >= stage.featureCount);
+  }
+
+  beginCutover(assets: SceneAssets): (committed: boolean) => void {
+    const previous = [...this.copies];
+    const sources = this.sources ?? [];
+    const states = this.layerStates;
+    this.cutoverRoots = previous.map(([, root]) => root);
+    const stage = this.stage;
+    const finishFeatures = this.features.activate(stage?.featureReservation ?? null);
+    if (stage) {
+      this.manager.adoptResidents(this.staging, (value) => { if (value.kind === 'mesh') value.activate(); });
+      this.copies.set(stage.layer, stage.root);
+      this.stage = null;
+    }
+    if (assets.layers) this.setLayerRoots(assets.layers, assets.states);
+    return (committed) => {
+      this.cutoverRoots = [];
+      finishFeatures?.(committed);
+      if (committed) {
+        if (assets.layers) this.setLayerRoots(assets.layers, assets.states);
+      } else {
+        this.copies.clear();
+        for (const [layer, root] of previous) this.copies.set(layer, root);
+        this.sources = undefined;
+        this.setLayerRoots(sources, states);
+        this.textures.releaseUnused(stage?.textureKinds ?? []);
+      }
+    };
+  }
+
+  discardStage(): void {
+    const stage = this.stage;
+    if (!stage) return;
+    this.staging.setRoots([]);
+    this.stage = null;
+    this.features.discard(stage.featureReservation);
+    this.textures.releaseUnused(stage.textureKinds);
+  }
+
+  private setLayerRoots(layers: readonly StreamLayer[], states: ReadonlyMap<number, LayerState> | undefined) {
+    this.layerStates = states;
     if (this.sources !== layers) {
       // A structural change may replace the list while leaving an existing root and its residency intact.
       const next = new Map<StreamLayer, LodNode<Content>>();
       for (const entry of layers) {
         const existing = [...this.copies].find(([old]) => old.id === entry.id && old.dataset === entry.dataset && old.layerSlot === entry.layerSlot)?.[1];
-        const root = existing ?? copy('root' in entry.dataset ? entry.dataset.root : entry.dataset, entry);
-        this.initTileset(root);
+        const root = existing ?? this.copyRoot(entry);
         next.set(entry, root);
       }
       this.copies.clear();
@@ -317,7 +443,7 @@ export class StreamingScene {
       this.sources = layers;
     }
     const roots: { kind: 'point' | 'mesh'; node: LodNode<Content> }[] = [];
-    const hidden: LodNode<Content>[] = [];
+    const hidden = [...this.cutoverRoots];
     this.pointTotal = 0;
     for (const [entry, node] of this.copies) {
       if (states?.get(entry.layerSlot)?.visible === false) {
@@ -338,6 +464,7 @@ export class StreamingScene {
 
   get hasPickGeometry(): boolean { return this.visibleMeshes.size > 0 || this.visiblePoints.length > 0; }
   get hasPendingUploads(): boolean { return this.manager.hasPendingUploads; }
+  afterSubmit(): void { this.textures.afterSubmit(); }
 
   draw(pass: GPURenderPassEncoder, camera: Camera64, settings: ViewerSettings, assets: SceneAssets, highlight: number | null,
     width: number, height: number, now: number, arenaReallocationCount: number, uploadBudget?: number) {
@@ -363,6 +490,7 @@ export class StreamingScene {
     const points: Extract<Resident, { kind: 'point' }>[] = [];
     let renderedPoints = 0, renderedMeshParts = 0, meshVertices = 0, occlusionBoxes = 0;
     for (const { value, node } of selected) {
+      const owner = this.owners.get(node);
       if (value.kind === 'point') {
         points.push(value);
         renderedPoints += value.batch.count;
@@ -370,7 +498,7 @@ export class StreamingScene {
         renderedMeshParts += value.parts;
         if (node.id === 'synthetic:occlusion-boxes') occlusionBoxes += value.parts;
         for (const batch of value.batches) {
-          const owner = this.owners.get(node);
+
           this.mesh.setDither(batch, (owner ? this.layerStates?.get(owner.layerSlot)?.opacity ?? 1 : 1) < 1);
           visible.add(batch);
           meshVertices += batch.indexCount;
@@ -413,6 +541,7 @@ export class StreamingScene {
   }
 
   clear(): void {
+    if (this.cutoverRoots.length) return;
     this.manager.setRoots([]);
     this.visibleMeshes.clear();
     this.visiblePoints = [];
@@ -421,6 +550,8 @@ export class StreamingScene {
   }
 
   dispose(): void {
+    this.discardStage();
+    this.cutoverRoots = [];
     this.clear();
     this.features.dispose();
     this.textures.dispose();

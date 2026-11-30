@@ -108,7 +108,12 @@ enum Command {
         common: Common,
     },
     /// Summarize and validate an input or output (LAS/LAZ/COPC, PLY, .sog, GLB, tileset, Streamed SOG).
-    Inspect { path: PathBuf },
+    Inspect {
+        path: PathBuf,
+        /// Read only the bounded format header and file size.
+        #[arg(long)]
+        header_only: bool,
+    },
     /// Pick the pipeline from the input extension (.las/.laz, .ply, .glb).
     Auto {
         input: PathBuf,
@@ -198,7 +203,21 @@ fn run(command: Command, cancel: CancelToken) -> Result<Value> {
                 )));
             }
         },
-        Command::Inspect { path } => return inspect(&path),
+        Command::Inspect { path, header_only: true } => {
+            let file = if path.is_dir() {
+                ["lod-meta.json", "tileset.json", "meta.json"]
+                    .into_iter()
+                    .map(|name| path.join(name))
+                    .find(|file| file.is_file())
+                    .ok_or_else(|| OptimizerError::UnsupportedInput("directory has no supported asset manifest".into()))?
+            } else {
+                path.clone()
+            };
+            let header = optimizer_core::inspect_header(&file)?;
+            return Ok(json!({ "type": "inspect", "schemaVersion": SCHEMA_VERSION, "kind": header.format,
+                "path": path, "summary": header }));
+        }
+        Command::Inspect { path, header_only: false } => return inspect(&path),
     };
     serde_json::to_value(report).map_err(|e| OptimizerError::Encode(e.to_string()))
 }

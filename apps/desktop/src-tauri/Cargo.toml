@@ -1,0 +1,28 @@
+[package]
+name = "webviewer-desktop"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.96"
+license = "MIT"
+publish = false
+
+[workspace]
+resolver = "3"
+members = [".", "crates/desktop-runtime"]
+
+[dependencies]
+desktop-runtime = { path = "crates/desktop-runtime" }
+tauri = "2"
+tauri-plugin-dialog = "2"
+
+[build-dependencies]
+tauri-build = "2"
+
+[features]
+custom-protocol = ["tauri/custom-protocol"]
+
+[profile.dev]
+opt-level = 2
+
+[profile.dev.build-override]
+opt-level = 0

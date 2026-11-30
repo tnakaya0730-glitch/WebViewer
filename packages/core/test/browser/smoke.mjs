@@ -10,7 +10,7 @@ import { createServer } from 'vite';
 const coreRoot = fileURLToPath(new URL('../../', import.meta.url));
 const repositoryRoot = fileURLToPath(new URL('../../../../', import.meta.url));
 const phase0cBaselines = ['point-octree-1m', 'city-hlod-50k', 'integrated-balanced', 'integrated-quality-4k'];
-const modes = process.env.CORE_SMOKE_MODES?.split(',') ?? ['worker', 'main', 'fallback', 'phase0b', 'phase0c', 'phase1a', 'phase1b', 'phase1c', 'phase2a', 'phase2b'];
+const modes = process.env.CORE_SMOKE_MODES?.split(',') ?? ['worker', 'main', 'fallback', 'phase0b', 'phase0c', 'phase1a', 'phase1b', 'phase1c', 'phase2a', 'phase2b', 'phase2c'];
 
 async function chromePath() {
   const { CHROME_PATH, LOCALAPPDATA, PATH, ProgramFiles } = process.env;
@@ -514,6 +514,20 @@ function smokeServer(root, cacheDir) {
     plugins: [{
       name: 'core-smoke-page',
       configureServer(vite) {
+        vite.middlewares.use((request, response, next) => {
+          if (!request.url?.startsWith('/__phase2c_tiles__/')) return next();
+          if (request.url === '/__phase2c_tiles__/broken.json') {
+            return readFile(join(root, 'test/fixtures/phase2b/tiles/tileset.json'), 'utf8').then((source) => {
+              const manifest = JSON.parse(source);
+              manifest.root.content = { uri: 'missing.glb' };
+              response.setHeader('Content-Type', 'application/json');
+              response.end(JSON.stringify(manifest));
+            }).catch(next);
+          }
+          request.url = request.url.replace('/__phase2c_tiles__/', '/test/fixtures/phase2b/tiles/');
+          if (request.url.endsWith('.glb')) setTimeout(next, 450);
+          else next();
+        });
         vite.middlewares.use('/__core_smoke__', (_request, response) => {
           response.setHeader('Content-Type', 'text/html');
           response.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
@@ -684,6 +698,7 @@ async function main() {
           : mode === 'phase2a' ? "import('/test/browser/phase2a.mjs').then((module) => module.runPhase2a(" +
             JSON.stringify(phase1cVram) + '))'
           : mode === 'phase2b' ? "import('/test/browser/phase2b.mjs').then((module) => module.runPhase2b())"
+          : mode === 'phase2c' ? "import('/test/browser/phase2c.mjs').then((module) => module.runPhase2c())"
           : benchmarkBaselines ? "import('/test/browser/phase1a.mjs').then((module) => module.benchmarkPhase1a(" +
             JSON.stringify(benchmarkBaselines) + '))'
           : mode === 'phase1a' ? "import('/test/browser/phase1a.mjs').then((module) => module.runPhase1a())"

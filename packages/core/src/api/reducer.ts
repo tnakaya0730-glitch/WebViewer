@@ -1,5 +1,5 @@
 import type {
-  AnnotationPin, CameraBookmark, CameraStateSnapshot, CommandErrorCode, DistanceMeasurement, LayerState, ViewerCommand, ViewerSettings, ViewerSnapshot,
+  AddLayerSource, AnnotationPin, CameraBookmark, CameraStateSnapshot, CommandErrorCode, DistanceMeasurement, LayerState, ViewerCommand, ViewerSettings, ViewerSnapshot,
 } from './types';
 import { mergeSettings } from './settings';
 import { Camera64 } from '../camera/camera64';
@@ -98,6 +98,12 @@ const screenValid = (value: unknown): boolean =>
   record(value) && onlyKeys(value, ['u', 'v']) && normalized(value.u) && normalized(value.v);
 const fileValid = (value: unknown): value is Blob => typeof Blob !== 'undefined' && value instanceof Blob;
 const urlValid = (value: unknown): boolean => typeof value === 'string' && value.trim().length > 0;
+function sourceValid(source: AddLayerSource, kind?: LayerState['kind']): boolean {
+  if (!record(source)) return false;
+  if (source.type === 'synthetic') return Object.hasOwn(syntheticKinds, source.preset) && (!kind || syntheticKinds[source.preset] === kind);
+  if (source.type === 'url') return urlValid(source.url);
+  return source.type === 'file' && textValid(source.name, 4096) && fileValid(source.file);
+}
 const removeAt = <T extends { id: string }>(items: T[], id: string) => items.filter((item) => item.id !== id);
 const replaceAt = <T extends { id: string }>(items: T[], next: T) => items.map((item) => item.id === next.id ? next : item);
 
@@ -161,19 +167,20 @@ function detachLayer(state: ViewerState, id: string): ViewerState {
 
 export type LayerLoadPatch = Pick<LayerState, 'id' | 'status'> & {
   version?: number; bounds?: Bounds; error?: string; verticalDatum?: LayerState['verticalDatum']; kind?: LayerState['kind'];
+  source?: LayerState['source']; name?: string; replacement?: true;
 };
 export type SnapshotPatch = { layer?: LayerLoadPatch; camera?: CameraStateSnapshot; cameraSettled?: true; bookmark?: CameraBookmark };
 
 export function mergeSnapshotPatch(state: ViewerState, patch: SnapshotPatch): ViewerState {
   if (patch.layer) {
-    const { id, bounds, version, ...properties } = patch.layer;
+    const { id, bounds, version, replacement, ...properties } = patch.layer;
     const previous = state.snapshot.layers.find((entry) => entry.id === id);
     if (previous && (version === undefined || version === state.layerVersions[id])) {
       const transform = bounds && !previous.bounds ? { ...previous.transform,
         pivot: bounds.min.map((value, i) => value / 2 + bounds.max[i]! / 2) as Vec3 } : previous.transform;
       const changed = { ...previous, ...properties, transform,
         bounds: bounds ? transformBounds(transform, bounds) : previous.bounds };
-      state = { ...state, baseBounds: bounds ? { ...state.baseBounds, [id]: bounds } : state.baseBounds, snapshot: attached(state, changed, !!bounds && previous.bounds === null) };
+      state = { ...state, baseBounds: bounds ? { ...state.baseBounds, [id]: bounds } : state.baseBounds, snapshot: attached(state, changed, !replacement && !!bounds && previous.bounds === null) };
     }
   }
   if (patch.bookmark && state.snapshot.bookmarks.some((bookmark) => bookmark.id === patch.bookmark!.id)) {
@@ -209,15 +216,16 @@ export function reduceViewerCommand(state: ViewerState, command: ViewerCommand):
     }
     case 'addLayer': {
       const { id, kind, name, source, focus } = command;
-      if (!idValid(id) || !Object.hasOwn(presetNames, kind) || !optional(name, textValid) || !optional(focus, boolValid) || !record(source)) return invalid();
-      if (source.type === 'synthetic' ? syntheticKinds[source.preset] !== kind
-        : source.type === 'url' ? !urlValid(source.url)
-        : source.type === 'file' ? !(textValid(source.name, 4096) && fileValid(source.file)) : true) return invalid();
+      if (!idValid(id) || !Object.hasOwn(presetNames, kind) || !optional(name, textValid) ||
+          !optional(focus, boolValid) || !sourceValid(source, kind)) return invalid();
       if (getLayer(id)) return invalid();
       if (snapshot.layers.length >= limits.layers) return limit();
       return { state: withLayer(state, layer(id, name ?? (source.type === 'file' ? source.name.slice(0, 128) : presetNames[kind]), kind, source.type)),
         effects: ['structure'] };
     }
+    case 'replaceLayerSource':
+      if (!idValid(command.id) || !optional(command.name, textValid) || !sourceValid(command.source)) return invalid();
+      return getLayer(command.id) ? unchanged() : missing();
     case 'updateLayer': {
       const { id, patch } = command;
       const t = patch?.transform;

@@ -87,6 +87,7 @@ export interface CpuSortView {
 
 export type CpuSortRequest =
   | { type: 'dataset'; generation: number; data: CpuSortData }
+  | { type: 'clear'; generation: number }
   | { type: 'sort'; generation: number; frame: number; view: CpuSortView };
 
 export interface CpuSortResult {

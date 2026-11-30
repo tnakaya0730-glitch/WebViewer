@@ -61,8 +61,8 @@ export class SplatStreaming {
   private readonly retrying = new Set<Branch>();
   private readonly canceledBatches = new Set<NodeBatch>();
   private readonly newBatches = new Map<string, Branch[]>();
-  private readonly datasetTotal: number;
-  private readonly headroom: number;
+  private datasetTotal = 0;
+  private headroom = 0;
   private frame = 0;
   private activeCount = 0;
   private activeElements = 0;
@@ -82,29 +82,39 @@ export class SplatStreaming {
     private readonly staticEntries: number, private readonly staticElements: number, private readonly decoder: DecodePool,
     private readonly wake: () => void, private readonly error: (layer: StreamedSplatLayer, error: unknown) => void) {
     this.allocator = new SubPageAllocator(capacity, staticSubPages, staticEntries);
-    this.datasetTotal = layers.reduce((sum, { dataset }) => sum + dataset.count, 0);
-    const available = capacity - staticSubPages;
+    for (const layer of layers) for (const node of layer.dataset.roots) this.roots.push(this.build(node, layer));
+    this.updateBudget();
+  }
+
+  private build(node: SogNode, layer: StreamedSplatLayer, parent?: Branch): Branch {
+    const branch: Branch = { node, layer, parent, children: [], childrenCut: [], selected: false,
+      selfCut: [], sphere: node.sphere, activeBelow: 0, used: 0, failed: false, failures: 0,
+      lastRefineFrame: -Infinity, budgetBlocked: false, pages: [] };
+    branch.selfCut.push(branch);
+    for (const child of node.children) {
+      const entry = this.build(child, layer, branch);
+      branch.children.push(entry);
+      if (child.level < 0 && !child.pages) branch.childrenCut.push(...entry.childrenCut);
+      else branch.childrenCut.push(entry);
+    }
+    return branch;
+  }
+
+  private updateBudget(): void {
+    const available = this.allocator.capacity - this.staticSubPages;
     let maxChildren = 0;
-    const build = (node: SogNode, layer: StreamedSplatLayer, parent?: Branch): Branch => {
-      const branch: Branch = { node, layer, parent, children: [], childrenCut: [], selected: false,
-        selfCut: [], sphere: node.sphere, activeBelow: 0, used: 0, failed: false, failures: 0,
-        lastRefineFrame: -Infinity, budgetBlocked: false, pages: [] };
-      branch.selfCut.push(branch);
-      for (const child of node.children) {
-        const entry = build(child, layer, branch);
-        branch.children.push(entry);
-        if (child.level < 0 && !child.pages) branch.childrenCut.push(...entry.childrenCut);
-        else branch.childrenCut.push(entry);
-      }
-      const pages = branch.childrenCut.reduce((sum, entry) => sum + entry.node.pages, 0);
+    const branches = [...this.roots];
+    for (const { node, children, childrenCut } of branches) {
+      for (const child of children) branches.push(child);
+      const pages = childrenCut.reduce((sum, entry) => sum + entry.node.pages, 0);
       // Child groups must fit both the steady-state budget and the transfer headroom.
       if (node.level >= 0 && pages <= Math.floor(available / 2) && node.pages + pages <= available) {
         maxChildren = Math.max(maxChildren, pages);
       }
-      return branch;
-    };
-    for (const layer of layers) for (const node of layer.dataset.roots) this.roots.push(build(node, layer));
-    this.headroom = Math.max(Math.ceil(capacity * 0.125), maxChildren);
+    }
+    const layers = new Set(this.roots.map((root) => root.layer));
+    this.datasetTotal = [...layers].reduce((sum, { dataset }) => sum + dataset.count, 0);
+    this.headroom = Math.max(Math.ceil(this.allocator.capacity * 0.125), maxChildren);
   }
 
   plan(camera: Camera64, height: number, aspect: number, layers: ReadonlyMap<number, LayerState> | undefined): void {
@@ -422,6 +432,104 @@ export class SplatStreaming {
     return changed || this.releasePending;
   }
 
+  copyResidentsFrom(source: SplatStreaming, active: boolean, copy: (from: SubPage, to: SubPage) => void,
+    select: (page: SubPage, active: boolean) => void): boolean {
+    const matches = new Map<string, Map<SogNode, Branch>>();
+    const roots = [...this.roots];
+    for (const branch of roots) {
+      let nodes = matches.get(branch.layer.id);
+      if (!nodes) matches.set(branch.layer.id, nodes = new Map());
+      nodes.set(branch.node, branch);
+      for (const child of branch.children) roots.push(child);
+    }
+    let changed = false;
+    for (const prior of active ? source.active : source.resident) {
+      if (prior.selected !== active || prior.pages.length !== prior.node.pages) continue;
+      const branch = matches.get(prior.layer.id)?.get(prior.node);
+      if (!branch || branch.layer.dataset !== prior.layer.dataset || branch.pages.length) continue;
+      if (prior.pages.length > this.allocator.free || (active &&
+          (this.staticEntries + this.activeCount + prior.pages.length > MAX_ACTIVE_PAGES ||
+          this.staticElements + this.activeElements + prior.node.range!.count > MAX_SCAN_ELEMENTS))) {
+        if (active) throw new Error('The replacement splats and visible layers exceed the shared arena capacity.');
+        continue;
+      }
+      branch.transform = prior.transform;
+      branch.sphere = prior.sphere;
+      for (const from of prior.pages) {
+        const to = this.allocator.allocate()!;
+        branch.pages.push(to);
+        copy(from, to);
+      }
+      this.resident.add(branch);
+      if (active) {
+        this.setSelected(branch, true, select);
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
+  canReplaceLayer(layer: StreamedSplatLayer, source: SplatStreaming): boolean {
+    if (this.restreaming || source.restreaming) return false;
+    let stalePages = 0, staleSplats = 0, nextPages = 0, nextSplats = 0;
+    for (const branch of this.active) {
+      if (branch.layer.id !== layer.id) continue;
+      stalePages += branch.pages.length;
+      staleSplats += branch.node.range!.count;
+    }
+    for (const branch of source.active) {
+      nextPages += branch.pages.length;
+      nextSplats += branch.node.range!.count;
+    }
+    return nextPages <= Math.min(this.allocator.free, this.allocator.logicalFreeCount) &&
+      this.staticEntries + this.activeCount - stalePages + nextPages <= MAX_ACTIVE_PAGES &&
+      this.staticElements + this.activeElements - staleSplats + nextSplats <= MAX_SCAN_ELEMENTS;
+  }
+
+  beginLayerReplacement(layer: StreamedSplatLayer, source: SplatStreaming, copy: (from: SubPage, to: SubPage) => void,
+    select: (page: SubPage, active: boolean) => void): (committed: boolean) => void {
+    const oldRoots = this.roots.filter((root) => root.layer.id === layer.id);
+    const oldLayer = oldRoots[0]?.layer;
+    const oldActive = [...this.active].filter((branch) => branch.layer === oldLayer);
+    for (const branch of oldActive) this.setSelected(branch, false, select);
+    const transition = (remove: StreamedSplatLayer | undefined, add: readonly Branch[]) => {
+      for (let index = this.roots.length - 1; index >= 0; index--) {
+        if (this.roots[index]!.layer === remove) this.roots.splice(index, 1);
+      }
+      for (const root of add) this.roots.push(root);
+      this.admitted.length = this.proposals.length = this.incoming.length = 0;
+      this.updateBudget();
+    };
+    transition(oldLayer, layer.dataset.roots.map((node) => this.build(node, layer)));
+    const finish = (committed: boolean) => {
+      if (!committed) {
+        for (const branch of this.active) if (branch.layer === layer) this.setSelected(branch, false, select);
+        transition(layer, oldRoots);
+        for (const branch of oldActive) this.setSelected(branch, true, select);
+      }
+      const obsolete = committed ? oldLayer : layer;
+      for (const branch of this.previousDemand) {
+        if (branch.layer !== obsolete) continue;
+        this.cancelDemand(branch);
+        this.previousDemand.delete(branch);
+      }
+      this.abortCanceledBatches();
+      for (const branch of this.retrying) {
+        if (branch.layer !== obsolete) continue;
+        clearTimeout(branch.retryTimer);
+        this.retrying.delete(branch);
+      }
+      for (const branch of this.resident) if (branch.layer === obsolete) this.release(branch);
+    };
+    try {
+      this.copyResidentsFrom(source, true, copy, select);
+    } catch (error) {
+      finish(false);
+      throw error;
+    }
+    return finish;
+  }
+
   private setSelected(branch: Branch, active: boolean, select: (page: SubPage, active: boolean) => void): void {
     if (active) {
       if (branch.activeBelow) throw new Error('REPLACE cutover would overlap an active descendant.');
@@ -455,6 +563,18 @@ export class SplatStreaming {
   completeSort(epoch: number): void {
     this.allocator.completeSort(epoch);
     if (!this.disposed) this.wake();
+  }
+
+  hasLayerContent(id: string, view?: { camera: Camera64; aspect: number }): boolean {
+    const covered = (branch: Branch): boolean => {
+      if (view && !branch.node.alwaysVisible && !sphereInFrustum(branch.sphere, view.camera, view.aspect)) return true;
+      return branch.selected || (branch.children.length > 0 && branch.children.every(covered));
+    };
+    for (const branch of this.active) {
+      if (branch.layer.id !== id) continue;
+      return !view || this.roots.every((root) => root.layer.id !== id || covered(root));
+    }
+    return false;
   }
 
   get elements(): number { return this.staticElements + this.activeElements; }

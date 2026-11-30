@@ -100,6 +100,7 @@ interface Gltf {
   nodes?: Node[];
   scenes?: { nodes?: number[] }[];
   scene?: number;
+  extensions?: Extensions;
   extensionsRequired?: string[];
   extensionsUsed?: string[];
 }
@@ -126,7 +127,7 @@ function gltfChunks(bytes: Uint8Array): { model: Gltf; binary: Uint8Array } {
   if (!model || model.asset?.version !== '2.0') return invalid('Missing glTF 2.0 JSON.');
   const required = model.extensionsRequired?.find((name) => !['KHR_mesh_quantization', 'EXT_mesh_features', 'EXT_structural_metadata',
     'KHR_materials_unlit', 'KHR_draco_mesh_compression', 'EXT_meshopt_compression', 'KHR_meshopt_compression',
-    'KHR_texture_transform', 'EXT_texture_webp', 'KHR_texture_basisu'].includes(name));
+    'KHR_texture_transform', 'EXT_texture_webp', 'KHR_texture_basisu', 'CESIUM_RTC'].includes(name));
   if (required) return unsupported(required + ' is unsupported.');
   if (model.accessors?.some((a) => a.sparse)) return unsupported('Sparse glTF accessors are unsupported.');
   const embedded = model.buffers?.[0];
@@ -328,13 +329,28 @@ function makePrimitive(model: Gltf, binary: Uint8Array, primitive: Primitive, in
     indices: n ? triangles : Uint32Array.from({ length: count }, (_, i) => i) };
 }
 
-type TileTransform = { transform: Float64Array<ArrayBuffer>; origin?: Vec3 };
+type TileTransform = { transform: Float64Array<ArrayBuffer>; origin?: Vec3; gltfUpAxis?: 'Y' | 'Z' };
 
 function geometry(bytes: Uint8Array, tile?: TileTransform) {
   const b3dm = bytes.length >= 4 && binaryView(bytes).getUint32(0, true) === B3DM ? unwrapB3dm(bytes) : null;
-  const rtc = translation(b3dm?.rtc ?? [0, 0, 0]);
-  const world = tile ? multiply(multiply(tile.transform, rtc), yUpToZUp) : rtc;
-  return { ...gltfChunks(b3dm?.glb ?? bytes), world };
+  const chunks = gltfChunks(b3dm?.glb ?? bytes);
+  const extension = chunks.model.extensions?.CESIUM_RTC;
+  let rtcCenter: Vec3 | undefined;
+  if (extension !== undefined || chunks.model.extensionsRequired?.includes('CESIUM_RTC')) {
+    const center = (extension as { center?: unknown } | null)?.center;
+    if (!Array.isArray(center) || center.length !== 3 || !center.every(Number.isFinite)) {
+      return invalid('Invalid CESIUM_RTC.center.');
+    }
+    rtcCenter = center as Vec3;
+  }
+  let world = translation(b3dm?.rtc ?? [0, 0, 0]);
+  if (tile) {
+    world = multiply(tile.transform, world);
+    if (rtcCenter) world = multiply(world, translation(rtcCenter));
+    if (tile.gltfUpAxis !== 'Z') world = multiply(world, yUpToZUp);
+  }
+  const rtcWarning = !tile && rtcCenter ? 'Ignored CESIUM_RTC.center in standalone glTF.' : undefined;
+  return { ...chunks, world, rtcWarning };
 }
 
 function assemble(model: Gltf, binary: Uint8Array, world: Float64Array<ArrayBuffer>, originStart: Vec3 | undefined, inputs: MeshInputs): DecodedMesh {
@@ -377,11 +393,11 @@ function assemble(model: Gltf, binary: Uint8Array, world: Float64Array<ArrayBuff
 }
 
 export function loadGlb(bytes: Uint8Array, tile?: TileTransform): DecodedMesh {
-  const { model, binary, world } = geometry(bytes, tile);
+  const { model, binary, world, rtcWarning } = geometry(bytes, tile);
   if (model.bufferViews?.some(getMeshopt) || model.meshes?.some((mesh) => mesh.primitives.some((p) => p.extensions?.KHR_draco_mesh_compression))) {
     return unsupported('Compressed glTF requires the asynchronous decoder.');
   }
-  return assemble(model, binary, world, tile?.origin, {});
+  return assemble(model, binary, world, tile?.origin, { warning: rtcWarning });
 }
 
 const maxBytes = 128 * 1024 * 1024;
@@ -406,7 +422,7 @@ export function prepareMeshopt(report?: (status: DecoderCapabilityEntry) => void
 }
 
 export async function decodeGlb(bytes: Uint8Array, options: GlbDecodeOptions = {}): Promise<DecodedMesh> {
-  const { model, binary, world } = geometry(bytes, options.tile);
+  const { model, binary, world, rtcWarning } = geometry(bytes, options.tile);
   const { signal } = options;
   const views = new Map<number, Uint8Array>();
   const draco = new Map<Primitive, DracoPrimitive>();
@@ -521,5 +537,6 @@ export async function decodeGlb(bytes: Uint8Array, options: GlbDecodeOptions = {
     textureImages.set(index, fallback);
   }
   signal?.throwIfAborted();
-  return assemble(model, binary, world, options.tile?.origin, { views, draco, images, textureImages, compression, warning });
+  return assemble(model, binary, world, options.tile?.origin, { views, draco, images, textureImages, compression,
+    warning: [rtcWarning, warning].filter(Boolean).join(' ') || undefined });
 }
