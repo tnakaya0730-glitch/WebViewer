@@ -90,6 +90,12 @@ const record = (value: unknown): value is Record<string, unknown> => value !== n
 const onlyKeys = (value: unknown, keys: string[]): boolean => record(value) && Object.keys(value).every((key) => keys.includes(key));
 const inRange = (min: number, max: number) => (value: unknown) => finite(value) && value >= min && value <= max;
 const durationValid = inRange(0, 5000);
+const positive = (value: unknown): boolean => finite(value) && value > 0;
+const normalized = inRange(0, 1);
+const moveAxis = inRange(-1, 1);
+const moveSpeedMultiplier = (value: unknown): boolean => finite(value) && value > 0 && value <= 20;
+const screenValid = (value: unknown): boolean =>
+  record(value) && onlyKeys(value, ['u', 'v']) && normalized(value.u) && normalized(value.v);
 const fileValid = (value: unknown): value is Blob => typeof Blob !== 'undefined' && value instanceof Blob;
 const urlValid = (value: unknown): boolean => typeof value === 'string' && value.trim().length > 0;
 const removeAt = <T extends { id: string }>(items: T[], id: string) => items.filter((item) => item.id !== id);
@@ -330,6 +336,9 @@ export function reduceViewerCommand(state: ViewerState, command: ViewerCommand):
     case 'cameraFlyTo':
       return onlyKeys(command, ['type', 'commandId', 'requestId', 'position', 'target', 'durationMs']) &&
         vecValid(command.position) && vecValid(command.target) && orbitFromPosition(command.position, command.target) ? unchanged('camera') : invalid();
+    case 'cameraFocusPoint':
+      return onlyKeys(command, ['type', 'commandId', 'requestId', 'point', 'distance', 'durationMs']) &&
+        vecValid(command.point) && optional(command.distance, positive) ? unchanged('camera') : invalid();
     case 'loadSplatFile':
     case 'loadGlbFile':
     case 'loadCopcUrl':
@@ -359,10 +368,17 @@ export function reduceViewerCommand(state: ViewerState, command: ViewerCommand):
       return { state, effects: state.snapshot === snapshot ? [] : ['structure'] };
     }
     case 'pointerOrbit':
+      return finite(command.dx) && finite(command.dy) && optional(command.pivot, vecValid) &&
+        optional(command.rebase, boolValid) ? unchanged('camera') : invalid();
     case 'pointerPan':
       return finite(command.dx) && finite(command.dy) ? unchanged('camera') : invalid();
     case 'pointerZoom':
-      return finite(command.delta) ? unchanged('camera') : invalid();
+      return finite(command.delta) && optional(command.pivot, vecValid) && optional(command.screen, screenValid) ? unchanged('camera') : invalid();
+    case 'cameraLook':
+      return finite(command.dx) && finite(command.dy) && optional(command.viewportHeightCss, finite) ? unchanged('camera') : invalid();
+    case 'setCameraMoveInput':
+      return moveAxis(command.forward) && moveAxis(command.right) && moveAxis(command.up) &&
+        optional(command.speedMultiplier, moveSpeedMultiplier) ? unchanged('camera') : invalid();
     case 'cameraFocusAabb':
       return vecValid(command.min) && vecValid(command.max) && command.min.every((n, i) => n <= command.max[i]!) ? unchanged('camera') : invalid();
     case 'resize':

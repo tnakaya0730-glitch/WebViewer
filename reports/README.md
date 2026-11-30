@@ -10,4 +10,5 @@
 | **Phase 1A** | [Phase 1A 完了レポート](./phase-1a/report.md) | ベース v0.1（統一レイヤー管理・不透明＋3DGS 統合ピッキング・空間ピン・2 点間計測・ネイティブオーバーレイ・カメラブックマーク・統一 `ViewerAPI`・回帰ゲート通過） | **完了（main マージ済み）** |
 | **Phase 1B** | [Phase 1B 完了レポート](./phase-1b/report.md) | 実データローダ強化（`laz-perf` COPC 実 LAZ＋`Blob.slice`・PlayCanvas SOG v2 / Streamed SOG `lod-meta.json`・WebGL2 ビット厳密 WebP・Draco / Meshopt・入れ子 3D Tiles・遅延 `texture_2d_array`・スクショ 3 枚・回帰ベンチ JSON） | **完了（main マージ済み）** |
 | **Phase 1C** | [Phase 1C 完了レポート](./phase-1c/report.md) | 描画・ストリーミング基盤完成（1,200 万超 Streamed SOG ページ単位増分ストリーミング・`SubPageAllocator` 8×8,192・原子 LOD 切替＆エポック退職・KTX2 / Basis Universal BC7/ASTC/ETC2 191 層 4 倍 VRAM 効率・共有 4 B ダミー・スクショ 3 枚） | **完了（main マージ済み）** |
-| **Phase 2** | （予定）`./phase-2/report.md` | Rust 最適化パイプライン / Tauri デスクトップ GUI / カメラ操作感仕上げ（WASD・クリックピボット・実 PLATEAU/COPC 結合） | 次フェーズ |
+| **Phase 2A** | [Phase 2A 完了レポート](./phase-2a/report.md) | カメラ操作感・ナビゲーション完成（厳密 `f64` ピボット回転/ズーム・WASD/QE フライ移動・Unity 風一人称ルック・ダブルクリック/タップ地点フォーカス・マルチタッチ・VRAM 完全不変・スクショ 3 枚） | **完了（main マージ済み）** |
+| **Phase 2B** | （予定）`./phase-2b/report.md` | Rust 最適化パイプライン（`tools/optimizer`：LAS/LAZ→COPC・PLY→SOG/Streamed SOG・GLB→圧縮/3D Tiles） | 進行中 |

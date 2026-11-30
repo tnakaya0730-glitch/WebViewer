@@ -5,6 +5,7 @@ export * from './contracts/splat';
 export { PROJECTED_SPLAT } from './splat/splatPacking';
 export * from './contracts/coordinates';
 export { Camera64 } from './camera/camera64';
+export { GestureTracker, MoveKeyState, PivotSessionController, type CameraMoveState, type GestureAction } from './camera/navigationState';
 export { createReversedZPerspective, unprojectReversedZ } from './camera/projection';
 export { computeCameraRelativeMatrix } from './scene/chunkTransform';
 export { RollingStats } from './metrics/rollingStats';
