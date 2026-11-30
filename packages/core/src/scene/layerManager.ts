@@ -83,15 +83,24 @@ export class LayerManager {
   }
 
   withReplacement(state: ViewerState, id: string, dataset: LayerData): LayerManager {
-    const staged = new LayerManager();
-    // Keep slots stable across cutover even if earlier layers were removed.
-    for (const [key, slot] of this.slots) staged.slots.set(key, slot);
-    for (const [key, version] of this.versions) staged.versions.set(key, version);
-    for (const [key, value] of this.datasets) staged.datasets.set(key, value);
-    staged.datasets.set(id, dataset);
-    staged.sync(state);
-    staged.rebuild();
-    return staged;
+    const next = new LayerManager();
+    for (const [key, slot] of this.slots) next.slots.set(key, slot);
+    for (const [key, version] of this.versions) next.versions.set(key, version);
+    for (const [key, value] of this.datasets) next.datasets.set(key, value);
+    next.splats = this.splats;
+    next.streams = this.streams;
+    next.structureRevision = this.structureRevision;
+    next.propertyRevision = this.propertyRevision;
+    next.sortRevision = this.sortRevision;
+    next.sync(state);
+    next.setDataset(id, dataset);
+    return next;
+  }
+
+  replacementLayer(state: ViewerState, id: string, dataset: LayerData): SplatRenderLayer | StreamLayer {
+    const entry = state.snapshot.layers.find((layer) => layer.id === id)!;
+    return { id, layerSlot: this.slots.get(id)!, dataset, legacy: state.legacy[entry.kind] === id,
+      preset: state.presets[entry.kind] === id } as SplatRenderLayer | StreamLayer;
   }
 
   getDataset(id: string): LayerData | undefined { return this.datasets.get(id); }

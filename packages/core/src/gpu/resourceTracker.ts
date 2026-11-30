@@ -14,10 +14,17 @@ const largeAllocationBytes = 1024 * 1024;
 
 export class GpuResourceTracker {
   private readonly allocations = new Map<TrackedResource, Allocation>();
+  private readonly children = new Set<GpuResourceTracker>();
   private totalBytes = 0;
   private disposed = false;
 
-  constructor(private readonly device: GPUDevice) {}
+  constructor(private readonly device: GPUDevice, private readonly parent?: GpuResourceTracker) {}
+
+  fork(): GpuResourceTracker {
+    const tracker = new GpuResourceTracker(this.device, this);
+    this.children.add(tracker);
+    return tracker;
+  }
 
   createBuffer(descriptor: GPUBufferDescriptor, category: ResourceCategory): Promise<GPUBuffer> {
     return this.allocate(descriptor.label ?? 'buffer', category, descriptor.size, () => this.device.createBuffer(descriptor));
@@ -36,7 +43,9 @@ export class GpuResourceTracker {
   }
 
   get bytes(): number {
-    return this.totalBytes;
+    let bytes = this.totalBytes;
+    for (const child of this.children) bytes += child.bytes;
+    return bytes;
   }
 
   snapshot(): VramBreakdown {
@@ -44,11 +53,21 @@ export class GpuResourceTracker {
     for (const { category, bytes } of this.allocations.values()) {
       byCategory[category] = (byCategory[category] ?? 0) + bytes;
     }
-    return { totalBytes: this.totalBytes, byCategory };
+    let totalBytes = this.totalBytes;
+    for (const child of this.children) {
+      const snapshot = child.snapshot();
+      totalBytes += snapshot.totalBytes;
+      for (const [category, bytes] of Object.entries(snapshot.byCategory)) {
+        byCategory[category] = (byCategory[category] ?? 0) + bytes;
+      }
+    }
+    return { totalBytes, byCategory };
   }
 
   dispose(): void {
     this.disposed = true;
+    this.parent?.children.delete(this);
+    for (const child of this.children) child.dispose();
     for (const resource of this.allocations.keys()) this.destroy(resource);
   }
 

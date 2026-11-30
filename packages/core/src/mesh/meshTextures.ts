@@ -7,7 +7,8 @@ const tableSlots = 4096;
 const entryBytes = 32;
 export const textureLayerBytes = Math.round(MESH_TEXTURE_SIZE ** 2 * 4 * (1 - 0.25 ** mipLevels) / 0.75);
 export const compressedTextureLayerBytes = 349_552;
-type Kind = MeshImage['kind'];
+export type TextureKind = MeshImage['kind'];
+type Kind = TextureKind;
 interface Atlas {
   texture: GPUTexture;
   view: GPUTextureView;
@@ -41,10 +42,11 @@ interface Reservation {
 export class MeshTextures {
   private readonly freeMaterials = Array.from({ length: tableSlots }, (_, i) => tableSlots - i - 1);
   private readonly atlases: Partial<Record<Kind, Atlas>> = {};
+  private readonly holds = { rgba: 0, compressed: 0 };
   private allocating = Promise.resolve();
   private mipPipeline: GPURenderPipeline | undefined;
   private readonly dummyView: GPUTextureView;
-  private dummyUsers = 2;
+  private dummyDisposed = false;
   private disposed = false;
   private warned = false;
   readonly sampler: GPUSampler;
@@ -79,9 +81,28 @@ export class MeshTextures {
     return atlas ? atlas.capacity - atlas.free.length : 0;
   }
   capacity(kind: Kind): number { return this.atlases[kind]?.capacity ?? 0; }
+  hold(kinds: readonly Kind[]): () => void {
+    for (const kind of kinds) this.holds[kind]++;
+    return () => { for (const kind of kinds) this.holds[kind]--; };
+  }
+  releaseUnused(kinds: readonly Kind[] = ['rgba', 'compressed']): void {
+    for (const kind of kinds) {
+      const atlas = this.atlases[kind];
+      if (!atlas || this.used(kind) || this.holds[kind] || (atlas.active && this.dummyDisposed)) continue;
+      delete this.atlases[kind];
+      this.tracker.destroy(atlas.texture);
+      if (atlas.active) this.changed();
+    }
+  }
   view(kind: Kind): GPUTextureView {
     const atlas = this.atlases[kind];
     return atlas?.active ? atlas.view : this.dummyView;
+  }
+
+  afterSubmit(): void {
+    if (this.dummyDisposed || !this.atlases.rgba?.active || !this.atlases.compressed?.active) return;
+    this.dummyDisposed = true;
+    this.tracker.destroy(this.dummy);
   }
 
   prepare(kind: Kind): Promise<void> {
@@ -177,7 +198,6 @@ export class MeshTextures {
           if (atlas.active) continue;
           atlas.active = true;
           this.changed();
-          if (--this.dummyUsers === 0) this.tracker.destroy(this.dummy);
         }
         closeMeshBitmaps(mesh);
       },
@@ -226,7 +246,7 @@ export class MeshTextures {
   dispose(): void {
     this.disposed = true;
     for (const atlas of Object.values(this.atlases)) this.tracker.destroy(atlas.texture);
-    if (this.dummyUsers) this.tracker.destroy(this.dummy);
+    this.tracker.destroy(this.dummy);
     this.tracker.destroy(this.table);
   }
 }

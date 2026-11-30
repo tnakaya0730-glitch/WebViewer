@@ -6,6 +6,7 @@ export type HostToWorker =
   | { type: 'boot'; options: DeviceOptions; settings: ViewerSettings; sortPort: MessagePort | null; decodePorts: MessagePort[]; assetBaseUrl: string }
   | { type: 'attach'; canvas: OffscreenCanvas }
   | { type: 'command'; command: ViewerCommand }
+  | { type: 'visibility'; visible: boolean }
   | { type: 'dispose' };
 
 export type WorkerToHost =

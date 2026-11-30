@@ -5,6 +5,7 @@ import type { WebBenchmarkResult } from '../hooks/useBenchmarkProbe';
 import { LayersPanel } from './LayersPanel';
 import { InspectPanel, type ToolMode } from './InspectPanel';
 import { dispatchCommand as dispatchWithId } from '../commands';
+import type { DesktopJob } from '../desktopBridge';
 
 interface ControlPanelProps {
   viewer: ViewerController;
@@ -23,12 +24,18 @@ interface ControlPanelProps {
   annotations: AnnotationPin[];
   measurements: DistanceMeasurement[];
   bookmarks: CameraBookmark[];
+  desktopEnabled?: boolean;
+  desktopJobs?: DesktopJob[];
+  optimizableLayerIds?: string[];
+  onOpenDesktopFile?: () => void;
+  onOptimizeDesktopLayer?: (layerId: string) => void;
+  onCancelDesktopJob?: (key: string) => void;
 }
 type SettingsPatch = Partial<ViewerSettings>;
 const scenes: SceneMode[] = ['points', 'boxes', 'jitter', 'zfight', 'splats', 'splats_occluded', 'point_octree', 'city_hlod', 'integrated'];
 const scales = [0.5, 0.67, 0.75, 1];
 
-export const ControlPanel = memo(function ControlPanel({ viewer, options, benchmarkResult, running, onStartBenchmark, onCancelBenchmark, assetEvent, loadedAssetName, onClearAsset, mode, onModeChange, pickResult, layers, annotations, measurements, bookmarks }: ControlPanelProps) {
+export const ControlPanel = memo(function ControlPanel({ viewer, options, benchmarkResult, running, onStartBenchmark, onCancelBenchmark, assetEvent, loadedAssetName, onClearAsset, mode, onModeChange, pickResult, layers, annotations, measurements, bookmarks, desktopEnabled = false, desktopJobs = [], optimizableLayerIds = [], onOpenDesktopFile, onOptimizeDesktopLayer, onCancelDesktopJob }: ControlPanelProps) {
   const [open, setOpen] = useState(true);
   const [tab, setTab] = useState<'Bench' | 'Layers' | 'Inspect'>('Bench');
   const [settings, setSettings] = useState(() => viewer.getSettings());
@@ -140,7 +147,7 @@ export const ControlPanel = memo(function ControlPanel({ viewer, options, benchm
         {running && <p className="submetric">Benchmark running...</p>}
         {benchmarkResult && <><p className="result-summary">p50 {benchmarkResult.frameTimeMs.p50.toFixed(2)} ms | p95 {benchmarkResult.frameTimeMs.p95.toFixed(2)} ms | p99 {benchmarkResult.frameTimeMs.p99.toFixed(2)} ms<br/>long tasks {benchmarkResult.longTaskSupported ? benchmarkResult.longTaskCount : 'N/A'} | hidden {benchmarkResult.hiddenDuringRun ? 'yes' : 'no'} | heap {benchmarkResult.jsHeapBytes === null ? 'N/A' : `${(benchmarkResult.jsHeapBytes / 1_048_576).toFixed(1)} MB`}<br/>{benchmarkResult.totalFrames.toLocaleString()} frames</p>{benchmarkBudget && <p className="result-summary">Budget point occupancy max {(benchmarkBudget.pointOccupancyMax * 100).toFixed(1)}% | mesh draws max {benchmarkBudget.meshDrawCallsMax} | LRU evictions {benchmarkBudget.lruEvictionsTotal} | bundle reuse {(benchmarkBudget.bundleReuseRatio * 100).toFixed(1)}%</p>}{benchmarkResult.splat && <p className="result-summary">Splat {benchmarkResult.splat.sortBackend.toUpperCase()} order p50 {benchmarkResult.splat.orderMsP50 === null ? 'N/A' : `${benchmarkResult.splat.orderMsP50.toFixed(2)} ms`} | sort p50 {benchmarkResult.splat.sortMsP50 === null ? 'N/A' : `${benchmarkResult.splat.sortMsP50.toFixed(2)} ms`} | overdraw p50 {benchmarkResult.splat.overdrawRatioP50.toFixed(2)}x | sorts/sec {benchmarkResult.splat.sortsPerSec.toFixed(1)}</p>}<button className="download-result" onClick={downloadResult}>Download benchmark JSON</button></>}
       </div>
-    </div>}{tab === 'Layers' && <LayersPanel layers={layers} viewer={viewer} />}{tab === 'Inspect' && <InspectPanel viewer={viewer} annotations={annotations} measurements={measurements} bookmarks={bookmarks} mode={mode} onModeChange={onModeChange} pickResult={pickResult}/>}</>}
+    </div>}{tab === 'Layers' && <LayersPanel layers={layers} viewer={viewer} desktopEnabled={desktopEnabled} desktopJobs={desktopJobs} optimizableLayerIds={optimizableLayerIds} onOpenDesktopFile={onOpenDesktopFile} onOptimizeDesktopLayer={onOptimizeDesktopLayer} onCancelDesktopJob={onCancelDesktopJob}/>}{tab === 'Inspect' && <InspectPanel viewer={viewer} annotations={annotations} measurements={measurements} bookmarks={bookmarks} mode={mode} onModeChange={onModeChange} pickResult={pickResult}/>}</>}
   </aside>;
 });
 function Slider({ label, value, min, max, step, format, onChange, onCommit, disabled = false }: { label: string; value: number; min: number; max: number; step: number; format: (value: number) => string; onChange: (value: number) => void; onCommit?: (value?: number) => void; disabled?: boolean }) {

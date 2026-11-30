@@ -43,6 +43,9 @@ async function receive(message: HostToWorker): Promise<void> {
         engine?.reportCommandError(error);
       }
       break;
+    case 'visibility':
+      engine?.setRenderVisible(message.visible);
+      break;
     case 'dispose':
       try {
         engine?.dispose();

@@ -47,37 +47,51 @@ struct Source {
     path: PathBuf,
     name: String,
     format: AssetFormat,
+    session: u64,
 }
 
 #[derive(Default)]
 pub struct SourceRegistry(Mutex<HashMap<String, Source>>);
 
 impl SourceRegistry {
-    pub fn register(&self, path: &Path, mounts: &Mounts) -> JobResult<DesktopAssetHandle> {
+    fn register(
+        &self,
+        path: &Path,
+        mounts: &Mounts,
+        session: u64,
+    ) -> JobResult<DesktopAssetHandle> {
         let name = path
             .file_name()
             .and_then(|name| name.to_str())
             .ok_or("Invalid asset filename")?;
         let header = inspect_header(path).map_err(|error| error_label(&error))?;
+        if header.format == AssetFormat::Ply && header.splat_count.is_none() {
+            return Err("PLY files must contain Gaussian splats".into());
+        }
         let canonical =
             fs::canonicalize(path).map_err(|_| "Could not resolve the selected asset")?;
         let source_id = random_id().map_err(|_| "Could not allocate an asset handle")?;
+        let mut sources = self.0.lock().unwrap();
+        if mounts.session() != session {
+            return Err("The asset session has ended".into());
+        }
         let (can_preview_directly, needs_optimization) = preview(&header);
         let mount = if can_preview_directly {
             Some(
                 mounts
-                    .mount(path)
+                    .mount_in_session(path, session)
                     .map_err(|_| "Could not mount the selected asset")?,
             )
         } else {
             None
         };
-        self.0.lock().unwrap().insert(
+        sources.insert(
             source_id.clone(),
             Source {
                 path: canonical,
                 name: name.into(),
                 format: header.format,
+                session,
             },
         );
         Ok(asset_handle(
@@ -220,8 +234,6 @@ impl Jobs {
         let cache = cache.join("optimized");
         fs::create_dir_all(&cache)?;
         let cache = fs::canonicalize(cache)?;
-        sweep_partials(&cache);
-        trim_cache(&cache, &mounts, CACHE_CAP);
         let cores = std::thread::available_parallelism().map_or(1, usize::from);
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(cores.saturating_sub(2).max(1))
@@ -245,7 +257,32 @@ impl Jobs {
     }
 
     pub fn register(&self, path: &Path) -> JobResult<DesktopAssetHandle> {
-        self.sources.register(path, &self.mounts)
+        self.register_for_session(path, self.session())
+    }
+
+    pub fn session(&self) -> u64 {
+        self.mounts.session()
+    }
+
+    pub fn register_for_session(&self, path: &Path, session: u64) -> JobResult<DesktopAssetHandle> {
+        self.sources.register(path, &self.mounts, session)
+    }
+
+    pub fn release_session(&self) {
+        let mut sources = self.sources.0.lock().unwrap();
+        self.mounts.release_session();
+        sources.clear();
+        let (queue, wake) = &*self.queue;
+        let mut queue = queue.lock().unwrap();
+        if let Some((_, token, _)) = &queue.active {
+            token.cancel();
+        }
+        for job in queue.waiting.drain(..) {
+            job.cancel.cancel();
+            finish(job, Err(OptimizerError::Cancelled), &self.mounts);
+        }
+        queue.trim = true;
+        wake.notify_one();
     }
 
     pub fn enqueue(
@@ -275,6 +312,9 @@ impl Jobs {
         let mut queue = mutex.lock().unwrap();
         if queue.stopping {
             return Err("The optimization queue is shutting down".into());
+        }
+        if source.session != self.mounts.session() {
+            return Err("The asset session has ended".into());
         }
         if let Some(layer) = &replace_layer_id
             && (queue
@@ -352,6 +392,12 @@ impl Drop for Jobs {
 
 fn work(cache: &Path, mounts: &Mounts, state: &(Mutex<Queue>, Condvar), pool: &rayon::ThreadPool) {
     let (mutex, wake) = state;
+    if !mutex.lock().unwrap().stopping {
+        sweep_partials(cache);
+    }
+    if !mutex.lock().unwrap().stopping {
+        trim_cache(cache, mounts, CACHE_CAP);
+    }
     loop {
         let job = {
             let queue = mutex.lock().unwrap();
@@ -385,13 +431,15 @@ fn work(cache: &Path, mounts: &Mounts, state: &(Mutex<Queue>, Condvar), pool: &r
             finish(job, result, mounts);
             queue.active = None;
         }
-        trim_cache(cache, mounts, CACHE_CAP);
+        if !mutex.lock().unwrap().stopping {
+            trim_cache(cache, mounts, CACHE_CAP);
+        }
     }
 }
 
 fn finish(
     job: Job,
-    result: optimizer_core::Result<(DesktopAssetHandle, OptimizeReport)>,
+    result: optimizer_core::Result<(DesktopAssetHandle, OptimizeReport, &'static str)>,
     mounts: &Mounts,
 ) {
     let mut event = DesktopOptimizeComplete {
@@ -404,12 +452,15 @@ fn finish(
         report: None,
     };
     match result {
-        Ok((mount, report)) if !event.cancelled => {
+        Ok((mount, mut report, relative)) if !event.cancelled => {
+            // These names come from the file picker and the optimizer's fixed output entries.
+            report.input.clone_from(&job.source.name);
+            report.output = relative.into();
             event.ok = true;
             event.mount = Some(mount);
             event.report = Some(report);
         }
-        Ok((mount, _)) => {
+        Ok((mount, _, _)) => {
             if let Some(id) = mount.mount_id {
                 mounts.release(&id);
             }
@@ -453,7 +504,7 @@ fn optimize(
     job: &Job,
     cache: &Path,
     mounts: &Mounts,
-) -> optimizer_core::Result<(DesktopAssetHandle, OptimizeReport)> {
+) -> optimizer_core::Result<(DesktopAssetHandle, OptimizeReport, &'static str)> {
     static SEQUENCE: AtomicU64 = AtomicU64::new(0);
     job.cancel.check()?;
     let path = &job.source.path;
@@ -497,7 +548,7 @@ fn optimize(
             }),
         ),
     };
-    let (mut report, relative) = match job.pipeline {
+    let (report, relative) = match job.pipeline {
         Pipeline::Copc => {
             let name = "optimized.copc.laz";
             (
@@ -549,11 +600,8 @@ fn optimize(
     let version = staging.commit()?;
     let entry = version.join(relative);
     let mount = mounts
-        .mount_cached(&entry, &version)
+        .mount_cached(&entry, &version, job.source.session)
         .map_err(|error| OptimizerError::io(&entry, error))?;
-    // Keep the optimizer report schema and metrics while exposing display names only.
-    report.input.clone_from(&job.source.name);
-    report.output = relative.into();
     let handle = asset_handle(
         source_id,
         job.source.name.clone(),
@@ -562,7 +610,7 @@ fn optimize(
         true,
         false,
     );
-    Ok((handle, report))
+    Ok((handle, report, relative))
 }
 
 fn directories(path: &Path) -> impl Iterator<Item = fs::DirEntry> + use<> {
@@ -637,6 +685,19 @@ mod tests {
     use crate::server::Server;
 
     #[test]
+    fn rejects_ply_files_without_gaussian_properties() {
+        let scratch = tempfile::tempdir().unwrap();
+        let path = scratch.path().join("points.ply");
+        fs::write(&path, b"ply\nformat binary_little_endian 1.0\nelement vertex 1\nproperty float x\nend_header\n\0\0\0\0").unwrap();
+        let server = Server::start().unwrap();
+        let mounts = server.mounts();
+        let error = SourceRegistry::default()
+            .register(&path, &mounts, mounts.session())
+            .unwrap_err();
+        assert_eq!(error, "PLY files must contain Gaussian splats");
+    }
+
+    #[test]
     fn preview_thresholds_match_the_viewer() {
         let mut header = AssetHeader {
             format: AssetFormat::Glb,
@@ -700,7 +761,7 @@ mod tests {
         let server = Server::start().unwrap();
         let mounts = server.mounts();
         let pinned = mounts
-            .mount_cached(&oldest.join("file.glb"), &oldest)
+            .mount_cached(&oldest.join("file.glb"), &oldest, mounts.session())
             .unwrap();
         trim_cache(&cache, &mounts, 16);
         assert!(oldest.exists());

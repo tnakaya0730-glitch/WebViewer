@@ -76,4 +76,12 @@ describe('replaceLayerSource', () => {
       engine.dispose();
     }
   });
+
+  it('initializes the pivot when the replaced source never provided bounds', () => {
+    const state = reduceViewerCommand(createViewerState(initial()), add).state;
+    const failed = mergeSnapshotPatch(state, { layer: { id: 'model', status: 'error', error: 'Missing source' } });
+    const recovered = mergeSnapshotPatch(failed, { layer: { id: 'model', status: 'ready', replacement: true,
+      bounds: { min: [10, 20, 30], max: [12, 24, 36] }, error: undefined } });
+    expect(recovered.snapshot.layers.find((entry) => entry.id === 'model')?.transform.pivot).toEqual([11, 22, 33]);
+  });
 });

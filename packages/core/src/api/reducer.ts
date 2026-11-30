@@ -176,7 +176,7 @@ export function mergeSnapshotPatch(state: ViewerState, patch: SnapshotPatch): Vi
     const { id, bounds, version, replacement, ...properties } = patch.layer;
     const previous = state.snapshot.layers.find((entry) => entry.id === id);
     if (previous && (version === undefined || version === state.layerVersions[id])) {
-      const transform = !replacement && bounds && !previous.bounds ? { ...previous.transform,
+      const transform = bounds && !previous.bounds ? { ...previous.transform,
         pivot: bounds.min.map((value, i) => value / 2 + bounds.max[i]! / 2) as Vec3 } : previous.transform;
       const changed = { ...previous, ...properties, transform,
         bounds: bounds ? transformBounds(transform, bounds) : previous.bounds };

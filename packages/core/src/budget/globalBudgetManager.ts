@@ -115,6 +115,17 @@ export class GlobalBudgetManager<T, D, R> {
 
   constructor(private readonly backend: StreamBackend<T, D, R>) {}
 
+  adoptResidents(staged: GlobalBudgetManager<T, D, R>, activate: (value: R) => void): void {
+    for (const [node, entry] of staged.entries) {
+      if (entry.phase !== 'resident') continue;
+      staged.entries.delete(node);
+      entry.lastVisibleFrame = this.frame;
+      activate(entry.resident!.value);
+      this.entries.set(node, entry);
+    }
+    staged.setRoots([]);
+  }
+
   setRoots(roots: readonly Root<T>[], retained: readonly LodNode<T>[] = []): void {
     if (retained.length === this.retained.length && retained.every((node, i) => node === this.retained[i]) && roots.length === this.roots.length &&
         roots.every(({ node, kind }, i) => node === this.roots[i]?.node && kind === this.roots[i]?.kind)) return;

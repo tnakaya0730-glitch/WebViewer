@@ -107,6 +107,8 @@ fn validates_host_origin_range_mount_scope_and_windows_paths() {
     let scratch = tempfile::tempdir().unwrap();
     fs::write(scratch.path().join("tileset.json"), "{}").unwrap();
     fs::write(scratch.path().join("tile.glb"), "abcd").unwrap();
+    fs::write(scratch.path().join(".hidden.glb"), "hidden").unwrap();
+    fs::write(scratch.path().join("secrets.txt"), "hidden").unwrap();
     let server = Server::start().unwrap();
     let mounts = server.mounts();
     let handle = mounts.mount(&scratch.path().join("tileset.json")).unwrap();
@@ -119,11 +121,11 @@ fn validates_host_origin_range_mount_scope_and_windows_paths() {
         "OPTIONS",
         &url,
         host,
-        "Origin: http://localhost:5173\r\n",
+        "Origin: tauri://localhost\r\n",
     );
     assert!(response.starts_with("HTTP/1.1 204") && body.is_empty());
     for required in [
-        "Access-Control-Allow-Origin: http://localhost:5173",
+        "Access-Control-Allow-Origin: tauri://localhost",
         "Vary: Origin",
         "Access-Control-Allow-Headers: Range",
         "Access-Control-Allow-Private-Network: true",
@@ -134,14 +136,25 @@ fn validates_host_origin_range_mount_scope_and_windows_paths() {
     ] {
         assert!(response.contains(required), "{response}");
     }
-    let (headers, body) = request(&mut conn, "HEAD", &url, host, "Range: bytes=-2\r\n");
+    let (headers, body) = request(&mut conn, "GET", &url, host, "Range: bytes=-2\r\n");
     assert!(headers.starts_with("HTTP/1.1 206") && headers.contains("Content-Range: bytes 2-3/4"));
     assert!(
         headers.contains("Content-Length: 2")
             && headers.contains("Content-Type: model/gltf-binary")
+            && body == b"cd"
+    );
+    let (headers, body) = request(&mut conn, "HEAD", &url, host, "Range: bytes=-2\r\n");
+    assert!(
+        headers.starts_with("HTTP/1.1 200")
+            && headers.contains("Content-Length: 4")
             && body.is_empty()
     );
-    for invalid in ["bytes=4-", "bytes=0-0,2-2", "bytes=3-2", "bytes=-0"] {
+    for invalid in [
+        "bytes=4-",
+        "bytes=-0",
+        "bytes=9999999999999999999999999-",
+        "bytes=4-, 9-",
+    ] {
         let (headers, _) = request(
             &mut conn,
             "GET",
@@ -151,6 +164,25 @@ fn validates_host_origin_range_mount_scope_and_windows_paths() {
         );
         assert!(
             headers.starts_with("HTTP/1.1 416") && headers.contains("Content-Range: bytes */4")
+        );
+    }
+    for ignored in [
+        "other=0-1",
+        "bytes=abc-",
+        "bytes=0-0,2-2",
+        "bytes=3-2",
+        "bytes=-",
+    ] {
+        let (headers, body) = request(
+            &mut conn,
+            "GET",
+            &url,
+            host,
+            &format!("Range: {ignored}\r\n"),
+        );
+        assert!(
+            headers.starts_with("HTTP/1.1 200") && body == b"abcd",
+            "{headers}"
         );
     }
     for forbidden in [
@@ -166,6 +198,8 @@ fn validates_host_origin_range_mount_scope_and_windows_paths() {
         "CoM1",
         "LPT%C2%B2.json",
         "bad%xx",
+        "%2ehidden.glb",
+        "secrets.txt",
     ] {
         let (headers, _) = request(&mut conn, "GET", &format!("{root}/{forbidden}"), host, "");
         assert!(
@@ -202,4 +236,37 @@ fn validates_host_origin_range_mount_scope_and_windows_paths() {
     let (headers, _) = request(&mut conn, "GET", tile, host, "Connection: close\r\n");
     assert!(headers.starts_with("HTTP/1.1 404"));
     assert_eq!(conn.read(&mut [0]).unwrap(), 0);
+    mounts.release_session();
+    assert!(
+        request(&mut client(host), "GET", &url, host, "")
+            .0
+            .starts_with("HTTP/1.1 404")
+    );
+}
+
+#[test]
+fn excess_connections_receive_service_unavailable() {
+    let scratch = tempfile::tempdir().unwrap();
+    let path = scratch.path().join("tile.glb");
+    fs::write(&path, "tile").unwrap();
+    let server = Server::start().unwrap();
+    let handle = server.mounts().mount(&path).unwrap();
+    let (host, target) = endpoint(&handle);
+    let mut active = Vec::new();
+    for _ in 0..32 {
+        let mut conn = client(host);
+        assert!(
+            request(&mut conn, "HEAD", target, host, "")
+                .0
+                .starts_with("HTTP/1.1 200")
+        );
+        active.push(conn);
+    }
+    let mut rejected = client(host);
+    let mut response = String::new();
+    rejected.read_to_string(&mut response).unwrap();
+    assert!(
+        response.starts_with("HTTP/1.1 503") && response.contains("Connection: close\r\n"),
+        "{response}"
+    );
 }

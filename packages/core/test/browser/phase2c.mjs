@@ -26,6 +26,10 @@ export async function runPhase2c() {
   const send = (type, fields = {}) => viewer.dispatch({ type, ...fields });
   const state = () => viewer.getSnapshot();
   const layer = () => state().layers.find((entry) => entry.id === id);
+  const telemetry = () => viewer.getLatestTelemetry();
+  const allocationBytes = () => telemetry()?.vram.totalBytes;
+  const freshAllocationBytes = async (previous, description) =>
+    until(() => telemetry()?.timestamp > previous && allocationBytes(), description);
   const sampleCanvas = new OffscreenCanvas(128, 96);
   const ctx = sampleCanvas.getContext('2d', { willReadFrequently: true });
   const sample = () => {
@@ -53,9 +57,12 @@ export async function runPhase2c() {
     viewer.onCommandResult((event) => replies.set(event.commandId, event));
     viewer.onAssetLoad((event) => loaded.push(event));
     for (const { id: preset } of state().layers) send('removeLayer', { id: preset });
-    send('setSettings', { patch: { continuous: true, vramBudgetMb: 256 } });
+    send('setSettings', { patch: { continuous: true, vramBudgetMb: 256, splatSortBackend: 'cpu' } });
     send('addLayer', { id, kind: 'mesh', name: 'Preview', source: {
       type: 'url', url: '/test/fixtures/phase2b/sources/city.glb',
+    } });
+    send('addLayer', { id: 'context', kind: 'mesh', name: 'Context', source: {
+      type: 'url', url: '/test/fixtures/phase2b/tiles/tileset.json',
     } });
     await until(() => layer()?.status === 'ready', 'the original GLB');
     send('updateLayer', { id, patch: { opacity: 0.72, pickable: false,
@@ -63,12 +70,17 @@ export async function runPhase2c() {
     send('cameraFlyTo', { position: [0.08, 2.3, 3.9], target: [0.08, 0.53, 0.03], durationMs: 0 });
     send('addAnnotation', { pin: { id: 'pin', label: 'Pinned', position: [-1.8, 1, 0], layerId: id } });
     send('addMeasurement', { id: 'length', start: [-1.8, 0, 0], end: [-1.8, 1, 0], startLayerId: id, endLayerId: id });
+    // The unrelated layer keeps the shared texture atlas resident across cutover.
+    await until(() => telemetry()?.budget?.textureLayersUsed > 0, 'the shared texture atlas');
+    send('updateLayer', { id: 'context', patch: { visible: false } });
+    await until(() => state().layers.find((entry) => entry.id === 'context')?.visible === false, 'hidden context');
     const originalPixels = await until(() => {
       const count = sample();
       return count > 100 && count;
     }, 'the rendered GLB pixels');
     const before = state();
     const previous = layer();
+    const baselineAllocationBytes = await until(allocationBytes, 'baseline GPU allocation');
     check(before.annotations[0]?.layerId === id && before.measurements[0]?.startLayerId === id, 'Missing overlay attachments.');
 
     captureFrame();
@@ -80,7 +92,9 @@ export async function runPhase2c() {
     const result = await until(() => replies.get('replace'), 'atomic swap');
     check(result.ok, JSON.stringify(result));
     await until(() => sample() > 100 && layer().name === 'Optimized', 'the visible optimized tiles');
-    await wait(200);
+    const postCutoverAllocationBytes = await freshAllocationBytes(telemetry().timestamp, 'post-cutover GPU allocation');
+    check(Math.abs(postCutoverAllocationBytes - baselineAllocationBytes) <= 1024 * 1024,
+      'Replacement leaked GPU allocation: ' + JSON.stringify({ baselineAllocationBytes, postCutoverAllocationBytes }));
     const after = state();
     check(same(layer().transform, previous.transform), 'Replacement changed the layer transform or pivot.');
     check(layer().id === id && layer().visible === previous.visible && layer().pickable === previous.pickable &&
@@ -100,12 +114,19 @@ export async function runPhase2c() {
     check(!missingTile.ok && loaded.some((event) => !event.ok && event.layerId === id && event.name === 'Missing tile'),
       'A streaming child load failure did not roll back the replacement.');
     check(same(state().layers, after.layers), 'Streaming rollback changed the published layer.');
+    const postRollbackAllocationBytes = await freshAllocationBytes(telemetry().timestamp, 'post-rollback GPU allocation');
+    check(postRollbackAllocationBytes === postCutoverAllocationBytes,
+      'Rollback leaked GPU allocation: ' + JSON.stringify({ postCutoverAllocationBytes, postRollbackAllocationBytes }));
     check(frames.length >= 10 && frames.every((count) => count > 100),
       'The displayed layer flickered: ' + JSON.stringify({ originalPixels, frames }));
     cancelAnimationFrame(capture);
     capture = undefined;
     send('removeLayer', { id });
+    send('removeLayer', { id: 'context' });
     send('addLayer', { id: 'splats', kind: 'splats', name: 'PLY', source: {
+      type: 'url', url: '/test/fixtures/phase2b/sources/splats.ply',
+    } });
+    send('addLayer', { id: 'other-splats', kind: 'splats', name: 'Other splats', source: {
       type: 'url', url: '/test/fixtures/phase2b/sources/splats.ply',
     } });
     send('cameraFlyTo', { position: [0, 1, 3.5], target: [0, 0, 0], durationMs: 0 });
@@ -120,9 +141,32 @@ export async function runPhase2c() {
       const splat = viewer.getLatestTelemetry()?.splat;
       return splat?.datasetTotalSplats === sog.splatCount && splat.visibleSplats > 0;
     }, 'the rendered SOG');
+    send('replaceLayerSource', { id: 'other-splats', commandId: 'bundle-sog', name: 'Bundled SOG',
+      source: { type: 'url', url: '/test/fixtures/phase2b/splats.sog' } });
+    const bundle = await until(() => replies.get('bundle-sog'), 'the bundled SOG cutover');
+    check(bundle.ok, JSON.stringify(bundle));
+    await until(() => telemetry()?.splat?.datasetTotalSplats === sog.splatCount && telemetry().splat.visibleSplats > 0,
+      'the retained streamed layers');
+    const beforeInPlace = await freshAllocationBytes(telemetry().timestamp, 'shared splat allocation');
+    let maxInPlaceAllocation = beforeInPlace;
+    const stopSamplingAllocation = viewer.onTelemetry(() => { maxInPlaceAllocation = Math.max(maxInPlaceAllocation, allocationBytes()); });
+    canvas.style.transform = 'translateX(-200vw)';
+    await wait(100);
+    send('replaceLayerSource', { id: 'splats', commandId: 'streamed-sog-again', name: 'Replacement SOG',
+      source: { type: 'url', url: '/test/fixtures/phase2b/streamed-sog/lod-meta.json?replacement=1' } });
+    await wait(350);
+    check(!replies.has('streamed-sog-again'), 'The replacement advanced while the canvas was outside the viewport.');
+    canvas.style.transform = '';
+    const inPlace = await until(() => replies.get('streamed-sog-again'), 'the shared arena cutover');
+    check(inPlace.ok, JSON.stringify(inPlace));
+    const afterInPlace = await freshAllocationBytes(telemetry().timestamp, 'post-cutover shared splat allocation');
+    stopSamplingAllocation();
+    check(afterInPlace === beforeInPlace && maxInPlaceAllocation <= beforeInPlace + 32 * 1024 * 1024,
+      'The streamed replacement duplicated the shared splat arena: ' + JSON.stringify({ beforeInPlace, maxInPlaceAllocation, afterInPlace }));
     const uncapturedErrors = viewer.getLatestTelemetry()?.uncapturedErrorCount;
     check(uncapturedErrors === 0, 'Unexpected WebGPU errors: ' + uncapturedErrors);
-    return { sampledFrames: frames.length, minGeometryPixels: Math.min(...frames), streamedSog: true, uncapturedErrors };
+    return { sampledFrames: frames.length, minGeometryPixels: Math.min(...frames), streamedSog: true, uncapturedErrors,
+      baselineAllocationBytes, postCutoverAllocationBytes, postRollbackAllocationBytes, beforeInPlace, afterInPlace };
   } finally {
     if (capture !== undefined) cancelAnimationFrame(capture);
     viewer.dispose();

@@ -305,10 +305,12 @@ async function startHost(options: ViewerInitOptions, settings: ViewerSettings, e
   const sort = createSortWorker();
   const decode = createDecodeWorkers();
   const host = new RenderEngine(deviceOptions, settings, events, sort?.port ?? null, decode.ports, document.baseURI, options.lazDecoder);
+  const stopVisibility = observeRenderVisibility(options.canvas, (visible) => host.setRenderVisible(visible));
   try {
     host.attach(options.canvas);
     await host.initialize();
   } catch (error) {
+    stopVisibility();
     sort?.dispose();
     decode.dispose();
     throw error;
@@ -317,10 +319,28 @@ async function startHost(options: ViewerInitOptions, settings: ViewerSettings, e
     get capabilities() { return host.capabilities; },
     dispatch: (command) => host.dispatch(command),
     dispose() {
+      stopVisibility();
       host.dispose();
       sort?.dispose();
       decode.dispose();
     },
+  };
+}
+
+function observeRenderVisibility(canvas: HTMLCanvasElement, update: (visible: boolean) => void): () => void {
+  const document = canvas.ownerDocument;
+  let intersects = true;
+  const notify = () => update(intersects && document.visibilityState !== 'hidden');
+  const observer = typeof IntersectionObserver === 'undefined' ? null : new IntersectionObserver(([entry]) => {
+    intersects = entry?.isIntersecting === true;
+    notify();
+  });
+  observer?.observe(canvas);
+  document.addEventListener('visibilitychange', notify);
+  notify();
+  return () => {
+    observer?.disconnect();
+    document.removeEventListener('visibilitychange', notify);
   };
 }
 
@@ -411,8 +431,10 @@ async function startWorker(
     }
     let attached = false;
     let disposed = false;
+    let stopVisibility: (() => void) | undefined;
     const fail = (reason: string) => {
       if (disposed || !capabilities.supported) return;
+      stopVisibility?.();
       capabilities = { ...capabilities, supported: false, reason };
       thread.terminate();
       sort?.dispose();
@@ -444,6 +466,7 @@ async function startWorker(
       send({ type: 'attach', canvas: offscreen }, [offscreen]);
     });
     attached = true;
+    stopVisibility = observeRenderVisibility(canvas, (visible) => send({ type: 'visibility', visible }));
     thread.addEventListener('error', (event) => {
       event.preventDefault();
       fail(event.message || 'The rendering worker stopped unexpectedly.');
@@ -455,6 +478,7 @@ async function startWorker(
       },
       dispose() {
         disposed = true;
+        stopVisibility?.();
         sort?.dispose();
         decode?.dispose();
         if (!capabilities.supported) return;

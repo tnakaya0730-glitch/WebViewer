@@ -15,9 +15,10 @@ export interface TileMeshChunk {
   kind: 'tile';
   tileUri: string;
   urls: string[];
-  /** Parent transform in viewer space, before RTC_CENTER and the glTF axis conversion. */
+  /** Parent transform in viewer space, before RTC translations and the glTF axis conversion. */
   transform: Float64Array<ArrayBuffer>;
   origin: Vec3;
+  gltfUpAxis?: 'Y' | 'Z';
 }
 export interface FileMeshChunk {
   kind: 'file';
@@ -45,7 +46,7 @@ interface TilesetTile {
   implicitTiling?: unknown;
   extensions?: Record<string, unknown>;
 }
-interface Tileset { asset?: { version?: string }; root?: TilesetTile; extensionsRequired?: string[] }
+interface Tileset { asset?: { version?: string; gltfUpAxis?: string }; root?: TilesetTile; extensionsRequired?: string[] }
 
 const equatorialRadius = 6_378_137;
 const eccentricitySquared = 0.0066943799901413165;
@@ -132,6 +133,7 @@ export function parseTileset(data: unknown, url: string, context?: ExternalTiles
   }
   const unsupported = model.extensionsRequired?.find((name) => name !== '3DTILES_content_gltf');
   if (unsupported) throw new SceneAssetError('unsupported_format', 'Unsupported required 3D Tiles extension: ' + unsupported);
+  const gltfUpAxis = model.asset.gltfUpAxis === 'Z' ? 'Z' : 'Y';
   const root = model.root;
   if (!root?.boundingVolume) throw new SceneAssetError('bad_header', 'Missing 3D Tiles root or its volume.');
   const ancestors = context?.ancestorUrls ?? [];
@@ -180,7 +182,7 @@ export function parseTileset(data: unknown, url: string, context?: ExternalTiles
     if (refine !== 'replace' && refine !== 'add') throw new SceneAssetError('bad_header', 'Invalid 3D Tiles refinement mode.');
     const node: MeshNode = { id, lodLevel, bounds, sphere, error: tile.geometricError * maxScale(world), refine,
       content: meshUrls.length ? { kind: 'tile', urls: meshUrls, tileUri: meshUrls.length === 1 ? meshUrls[0]! : url + '#' + id,
-        transform: multiply(viewerFromWorld, world), origin: sphere.center } : null,
+        transform: multiply(viewerFromWorld, world), origin: sphere.center, gltfUpAxis } : null,
       children: (tile.children ?? []).map((child, i) => visit(child, world, id + '/' + i, lodLevel + 1, refine, tileDepth + 1)) };
     if (externalUri) {
       const externalDepth = depth + 1;

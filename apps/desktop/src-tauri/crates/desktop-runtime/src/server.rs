@@ -14,10 +14,17 @@ const MAX_CONNECTIONS: usize = 32;
 const TIMEOUT: Duration = Duration::from_secs(10);
 const HEADER_LIMIT: u64 = 16 * 1024;
 pub(crate) const CACHE_ACCESS_MARKER: &str = ".last-access";
-const ORIGINS: [&str; 3] = [
+const ORIGINS: &[&str] = &[
     "http://tauri.localhost",
+    "tauri://localhost",
+    #[cfg(debug_assertions)]
     "http://localhost:5173",
+    #[cfg(debug_assertions)]
     "http://127.0.0.1:5173",
+    #[cfg(debug_assertions)]
+    "http://localhost:5180",
+    #[cfg(debug_assertions)]
+    "http://127.0.0.1:5180",
 ];
 
 #[derive(Clone, Debug, Serialize)]
@@ -44,6 +51,7 @@ fn now_ms() -> u64 {
 
 #[derive(Default)]
 struct MountTable {
+    session: u64,
     active: HashMap<String, (Arc<Mount>, usize)>,
     retired: Vec<Weak<Mount>>,
 }
@@ -57,14 +65,32 @@ pub struct Mounts {
 
 impl Mounts {
     pub fn mount(&self, path: &Path) -> io::Result<MountHandle> {
-        self.mount_with_access(path, None)
+        self.mount_in_session(path, self.session())
     }
 
-    pub(crate) fn mount_cached(&self, path: &Path, version: &Path) -> io::Result<MountHandle> {
-        self.mount_with_access(path, Some(version.join(CACHE_ACCESS_MARKER)))
+    pub(crate) fn session(&self) -> u64 {
+        self.table.lock().unwrap().session
     }
 
-    fn mount_with_access(&self, path: &Path, marker: Option<PathBuf>) -> io::Result<MountHandle> {
+    pub(crate) fn mount_in_session(&self, path: &Path, session: u64) -> io::Result<MountHandle> {
+        self.mount_with_access(path, None, session)
+    }
+
+    pub(crate) fn mount_cached(
+        &self,
+        path: &Path,
+        version: &Path,
+        session: u64,
+    ) -> io::Result<MountHandle> {
+        self.mount_with_access(path, Some(version.join(CACHE_ACCESS_MARKER)), session)
+    }
+
+    fn mount_with_access(
+        &self,
+        path: &Path,
+        marker: Option<PathBuf>,
+        session: u64,
+    ) -> io::Result<MountHandle> {
         let name = path
             .file_name()
             .and_then(|name| name.to_str())
@@ -87,6 +113,9 @@ impl Mounts {
             ));
         }
         let mut table = self.table.lock().unwrap();
+        if table.session != session {
+            return Err(io::Error::other("The asset session has ended"));
+        }
         if !entry.is_file() {
             return Err(io::Error::other("The selected asset is not a file"));
         }
@@ -132,21 +161,37 @@ impl Mounts {
         *count -= 1;
         if *count == 0 {
             let (mount, _) = table.active.remove(id).unwrap();
-            if let Some((marker, last_used)) = &mount.cache_access
-                && let Ok(file) = File::create(marker)
-            {
-                let _ = file.set_modified(
-                    UNIX_EPOCH + Duration::from_millis(last_used.load(Ordering::Relaxed)),
-                );
-            }
             table.retired.retain(|mount| mount.strong_count() != 0);
-            table.retired.push(Arc::downgrade(&mount));
+            Self::retire(&mut table, &mount);
         }
     }
 
-    // Hold the table lock through eviction so a new request cannot retain the version
-    // while it is being removed. Requests keep their lease through the response body.
+    pub fn release_session(&self) {
+        let mut table = self.table.lock().unwrap();
+        table.session += 1;
+        table.retired.retain(|mount| mount.strong_count() != 0);
+        for (mount, _) in std::mem::take(&mut table.active).into_values() {
+            Self::retire(&mut table, &mount);
+        }
+    }
+
+    fn retire(table: &mut MountTable, mount: &Arc<Mount>) {
+        if let Some((marker, last_used)) = &mount.cache_access
+            && let Ok(file) = File::create(marker)
+        {
+            let _ = file.set_modified(
+                UNIX_EPOCH + Duration::from_millis(last_used.load(Ordering::Relaxed)),
+            );
+        }
+        if Arc::strong_count(mount) > 1 {
+            table.retired.push(Arc::downgrade(mount));
+        }
+    }
+
+    // Rename under the lock so a new request cannot lease the evicted version.
+    // Requests keep their lease through the response body.
     pub(crate) fn evict_if_unmounted(&self, path: &Path) -> io::Result<bool> {
+        let tombstone = path.with_file_name(format!(".partial-evicted-{}", random_id()?));
         let mut table = self.table.lock().unwrap();
         table.retired.retain(|mount| mount.strong_count() != 0);
         if table
@@ -161,7 +206,9 @@ impl Mounts {
         {
             return Ok(false);
         }
-        fs::remove_dir_all(path)?;
+        fs::rename(path, &tombstone)?;
+        drop(table);
+        fs::remove_dir_all(tombstone)?;
         Ok(true)
     }
 
@@ -190,8 +237,16 @@ impl Mounts {
             .map(|(mount, _)| Arc::clone(mount))
             .ok_or(404u16)?;
         let candidate = if mount.folder {
-            path.iter()
-                .fold(mount.root.clone(), |path, part| path.join(part))
+            if path.iter().any(|segment| segment.starts_with('.')) {
+                return Err(403);
+            }
+            let candidate = path
+                .iter()
+                .fold(mount.root.clone(), |path, part| path.join(part));
+            if asset_mime(&candidate).is_none() {
+                return Err(403);
+            }
+            candidate
         } else if path.len() == 1 && path[0] == mount.name {
             mount.entry.clone()
         } else {
@@ -199,6 +254,16 @@ impl Mounts {
         };
         let canonical = fs::canonicalize(candidate).map_err(|_| 404u16)?;
         if !canonical.starts_with(&mount.root) || (!mount.folder && canonical != mount.entry) {
+            return Err(403);
+        }
+        if mount.folder
+            && (asset_mime(&canonical).is_none()
+                || canonical
+                    .strip_prefix(&mount.root)
+                    .unwrap()
+                    .components()
+                    .any(|segment| segment.as_os_str().to_string_lossy().starts_with('.')))
+        {
             return Err(403);
         }
         if !canonical.is_file() {
@@ -354,7 +419,10 @@ fn listen(listener: TcpListener, mounts: Mounts, stopping: Arc<AtomicBool>) {
         if stopping.load(Ordering::Acquire) {
             break;
         }
-        let Ok(stream) = stream else { break };
+        let Ok(stream) = stream else {
+            thread::sleep(Duration::from_millis(10));
+            continue;
+        };
         let mut index = 0;
         while index < workers.len() {
             if workers[index].1.is_finished() {
@@ -365,6 +433,9 @@ fn listen(listener: TcpListener, mounts: Mounts, stopping: Arc<AtomicBool>) {
             }
         }
         if workers.len() >= MAX_CONNECTIONS {
+            let _ = stream.set_write_timeout(Some(Duration::from_millis(10)));
+            let _ = respond(&mut &stream, 503, None, true, &[]);
+            let _ = stream.shutdown(Shutdown::Write);
             continue;
         }
         if stream.set_read_timeout(Some(TIMEOUT)).is_err()
@@ -460,6 +531,7 @@ impl<'a> Request<'a> {
             range: None,
             close: version == "HTTP/1.0",
         };
+        let mut repeated_range = false;
         for line in lines {
             let (name, value) = line.split_once(':')?;
             if name.is_empty()
@@ -475,7 +547,8 @@ impl<'a> Request<'a> {
             } else if name.eq_ignore_ascii_case("origin") {
                 &mut request.origin
             } else if name.eq_ignore_ascii_case("range") {
-                &mut request.range
+                repeated_range |= request.range.replace(value).is_some();
+                continue;
             } else {
                 if name.eq_ignore_ascii_case("connection")
                     && value
@@ -495,6 +568,9 @@ impl<'a> Request<'a> {
             if field.replace(value).is_some() {
                 return None;
             }
+        }
+        if repeated_range {
+            request.range = None;
         }
         Some(request)
     }
@@ -543,14 +619,19 @@ fn handle(stream: &mut &TcpStream, mounts: &Mounts, request: Request<'_>) -> io:
     let size = file.metadata()?.len();
     let mut headers = vec![("Accept-Ranges", "bytes"), ("Content-Type", mime(&path))];
     let content_range;
-    let (status, start, length) = match range {
-        Some(value) => match parse_range(value, size) {
-            Some((start, end)) => {
+    let selected_range = if method == "GET" {
+        range.and_then(|value| parse_range(value, size))
+    } else {
+        None
+    };
+    let (status, start, length) = match selected_range {
+        Some(range) => match range {
+            Ok((start, end)) => {
                 content_range = format!("bytes {start}-{end}/{size}");
                 headers.push(("Content-Range", &content_range));
                 (206, start, end - start + 1)
             }
-            None => {
+            Err(()) => {
                 content_range = format!("bytes */{size}");
                 headers.push(("Content-Range", &content_range));
                 return respond(stream, 416, origin, close, &headers);
@@ -573,28 +654,62 @@ fn handle(stream: &mut &TcpStream, mounts: &Mounts, request: Request<'_>) -> io:
     Ok(())
 }
 
-fn parse_range(value: &str, size: u64) -> Option<(u64, u64)> {
+// None means unsupported or malformed, Err means valid but unsatisfiable.
+fn parse_range(value: &str, size: u64) -> Option<Result<(u64, u64), ()>> {
     let (unit, value) = value.split_once('=')?;
-    if !unit.eq_ignore_ascii_case("bytes") || value.contains(',') || size == 0 {
+    if !unit.eq_ignore_ascii_case("bytes") {
         return None;
     }
+    let mut ranges = value
+        .split(',')
+        .map(str::trim)
+        .filter(|range| !range.is_empty());
+    let first = parse_byte_range(ranges.next()?, size)?;
+    let mut satisfiable = first.is_ok();
+    let mut multiple = false;
+    for range in ranges {
+        multiple = true;
+        satisfiable |= parse_byte_range(range, size)?.is_ok();
+    }
+    if multiple && satisfiable {
+        return None;
+    }
+    Some(if satisfiable { first } else { Err(()) })
+}
+
+fn parse_byte_range(value: &str, size: u64) -> Option<Result<(u64, u64), ()>> {
     let (start, end) = value.split_once('-')?;
     let number = |s: &str| {
         (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
-            .then(|| s.parse::<u64>().ok())
-            .flatten()
+            .then(|| s.parse::<u64>().unwrap_or(u64::MAX))
     };
     if start.is_empty() {
         let suffix = number(end)?;
-        return (suffix > 0).then(|| (size.saturating_sub(suffix), size - 1));
+        return Some(if suffix > 0 && size > 0 {
+            Ok((size.saturating_sub(suffix), size - 1))
+        } else {
+            Err(())
+        });
     }
-    let start = number(start)?;
-    let end = if end.is_empty() {
-        size - 1
+    let first = number(start)?;
+    let last = if end.is_empty() {
+        u64::MAX
     } else {
-        number(end)?.min(size - 1)
+        number(end)?
     };
-    (start <= end).then_some((start, end))
+    // Compare digit strings as well so two overflowing offsets retain their order.
+    let significant = |value: &str| value.trim_start_matches('0').len();
+    if !end.is_empty()
+        && (significant(start), start.trim_start_matches('0'))
+            > (significant(end), end.trim_start_matches('0'))
+    {
+        return None;
+    }
+    Some(if first < size {
+        Ok((first, last.min(size - 1)))
+    } else {
+        Err(())
+    })
 }
 
 fn respond(
@@ -614,6 +729,7 @@ fn respond(
         404 => "Not Found",
         405 => "Method Not Allowed",
         416 => "Range Not Satisfiable",
+        503 => "Service Unavailable",
         _ => unreachable!(),
     };
     let mut response = format!(
@@ -636,20 +752,27 @@ fn respond(
 }
 
 fn mime(path: &Path) -> &'static str {
-    match path
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .unwrap_or_default()
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "json" => "application/json",
-        "glb" => "model/gltf-binary",
-        "webp" => "image/webp",
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "ktx2" => "image/ktx2",
-        "ply" | "sog" | "laz" | "las" => "application/octet-stream",
-        _ => "application/octet-stream",
-    }
+    asset_mime(path).unwrap_or("application/octet-stream")
+}
+
+fn asset_mime(path: &Path) -> Option<&'static str> {
+    Some(
+        match path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "json" => "application/json",
+            "glb" => "model/gltf-binary",
+            "gltf" => "model/gltf+json",
+            "webp" => "image/webp",
+            "png" => "image/png",
+            "jpg" | "jpeg" => "image/jpeg",
+            "ktx2" => "image/ktx2",
+            "ply" | "sog" | "laz" | "las" | "spz" | "bin" | "b3dm" => "application/octet-stream",
+            _ => return None,
+        },
+    )
 }

@@ -6,6 +6,8 @@ import { TimestampRing } from '../metrics/timestampRing';
 import { FrameContext, passBit, passNames } from './frameContext';
 import { SplatPipeline } from '../splat/splatPipeline';
 import { createSortWorker } from '../splat/sortWorkerClient';
+import { fixedSplatCount, SUB_PAGE_ELEMENTS } from '../splat/subPageAllocator';
+import { PAGE_ELEMENTS } from './arenaAllocator';
 import { isSplatScene, type SplatDataset } from '../splat/syntheticSplats';
 import {
   ChunkCount, InstanceBytes, JitterGridQuadCount, OcclusionBoxes, SceneIds, writeBoxInstances, writePointInstances, writeSceneChunks,
@@ -13,7 +15,7 @@ import {
 import { OVERLAY_CAPACITY, OVERLAY_STRIDE, OverlayFrame } from '../annotations/overlayMath';
 import { Picker, type PickQueue } from '../picking/picker';
 import { pickBindGroupLayout } from '../picking/pickLayout';
-import { isStreamedSplatLayer, type SplatRenderLayer } from '../scene/layerManager';
+import { isStreamedSplatLayer, type SplatRenderLayer, type StreamLayer } from '../scene/layerManager';
 import { GpuResourceTracker } from './resourceTracker';
 import { StreamingScene, usesStreaming, type SceneAssets, type StreamServices } from '../scene/streamingScene';
 import { UPLOAD_BYTES_PER_FRAME } from '../budget/globalBudgetManager';
@@ -34,6 +36,25 @@ const uniformSize = 192;
 const depthSize = 4;
 const colorSize = 4;
 const noSceneAssets: SceneAssets = { point: null, mesh: null };
+
+function replacementSplatCapacity(layers: readonly SplatRenderLayer[], budget: number | null, streaming: boolean): number | undefined {
+  if (budget === null) return;
+  let staticCount = 0, streamedPages = 0;
+  for (const layer of layers) {
+    if (!isStreamedSplatLayer(layer)) { staticCount += layer.dataset.count; continue; }
+    const nodes = [...layer.dataset.roots];
+    for (const node of nodes) {
+      streamedPages += node.pages;
+      for (const child of node.children) nodes.push(child);
+    }
+  }
+  const maximum = fixedSplatCount(budget);
+  if (!streaming) return Math.min(maximum, staticCount);
+  const pages = Math.ceil(staticCount / PAGE_ELEMENTS);
+  const count = Math.max(Math.ceil(pages * 4 / 3) * PAGE_ELEMENTS,
+    pages * PAGE_ELEMENTS + Math.ceil(streamedPages * 8 / 7 + 1) * SUB_PAGE_ELEMENTS);
+  return Math.min(maximum, count);
+}
 
 interface Pipeline {
   pipeline: GPURenderPipeline;
@@ -69,6 +90,12 @@ export interface RenderedFrame {
 }
 
 export const emptyPasses = (): PassTimingMs[] => passNames.map((name) => ({ name, gpuMs: null }));
+
+interface StagedSplat {
+  pipeline?: SplatPipeline;
+  tracker: GpuResourceTracker;
+  sort: ReturnType<typeof createSortWorker>;
+}
 
 async function compile(device: GPUDevice, label: string, code: string, diagnostics: string[]): Promise<GPUShaderModule> {
   const module = device.createShaderModule({ label, code });
@@ -111,8 +138,13 @@ export class Renderer {
   private splats: SplatPipeline | null = null;
   private occluders: Pipeline | null = null;
   private streaming: StreamingScene | null = null;
-  private inheritedStreamServices: StreamServices | undefined;
-  private disposeOwnedSort: (() => void) | undefined;
+  private stagedSplat: StagedSplat | null = null;
+  private combinedSplat: StagedSplat | null = null;
+  private ownedSplat: StagedSplat | null = null;
+  private stagingOnlyStreaming: StreamingScene | null = null;
+  private readonly pendingStreaming = new Map<number, { active: boolean; ready: Promise<StreamingScene> }>();
+  private stageStreamingBudget: number | null = null;
+  private stagingUploadBytes = 0;
 
   constructor(
     readonly device: GPUDevice,
@@ -231,30 +263,173 @@ export class Renderer {
     this.context = context;
   }
 
-  createStagingRenderer(intercept: (...args: Parameters<StreamServices['error']>) => boolean): Renderer {
-    const normal = this.inheritedStreamServices ?? this.streamServices;
-    const services = normal && { ...normal, error: (...args: Parameters<StreamServices['error']>) => {
-      if (!intercept(...args)) normal.error(...args);
-    } };
-    // The sorter stores one dataset per port. The preview and the staged scene
-    // can both need CPU sorting before the visible scene is switched.
-    const sort = this.sortPort ? createSortWorker() : null;
-    const next = new Renderer(this.device, this.format, sort?.port ?? null, this.shareSortBuffers,
-      this.onCpuSortReady, services, this.arenaReallocationCount, this.overlays);
-    next.inheritedStreamServices = normal;
-    next.disposeOwnedSort = sort?.dispose;
-    return next;
+  async prepareReplacement(layer: SplatRenderLayer | StreamLayer, state: LayerState, settings: ViewerSettings, signal: AbortSignal,
+    error: (error: unknown) => void, warning: (message: string) => void, truncated: (value: boolean) => void): Promise<void> {
+    if ('root' in layer.dataset || 'children' in layer.dataset) {
+      const budget = settings.vramBudgetMb;
+      this.stageStreamingBudget = budget;
+      const streaming = await this.prepareStreaming(budget);
+      if (signal.aborted) {
+        if (this.stageStreamingBudget !== budget && this.streaming !== streaming) streaming.dispose();
+        return;
+      }
+      if (this.streaming !== streaming) this.stagingOnlyStreaming = streaming;
+      streaming.prepareStage(layer as StreamLayer, state, error, warning);
+      return;
+    }
+    const source = [layer as SplatRenderLayer];
+    const budget = this.splatArenaBudget(settings, source);
+    const replacement = source[0]!;
+    const streaming = isStreamedSplatLayer(replacement);
+    const tracker = this.tracker.fork();
+    const sort = this.sortPort && !streaming ? createSortWorker() : null;
+    const staged: StagedSplat = { tracker, sort };
+    this.stagedSplat = staged;
+    const pipeline = await SplatPipeline.create(this.device, tracker, colorFormat, depth.format, [],
+      sort?.port ?? null, this.shareSortBuffers, this.onCpuSortReady, budget, streaming, this.streamServices?.decoder,
+      (owner, cause) => {
+        if (this.stagedSplat === staged) error(cause);
+        else this.streamServices?.error(owner.dataset.name, cause, owner);
+      }, undefined, replacementSplatCapacity(source, budget, streaming));
+    if (signal.aborted) {
+      pipeline.dispose();
+      return;
+    }
+    staged.pipeline = pipeline;
+    await pipeline.prepareStatic(settings, source, (_id, value) => truncated(value));
   }
 
-  transferCanvasTo(next: Renderer): void {
-    next.context?.unconfigure();
-    next.context = this.context;
-    this.context = null;
+  advanceReplacement(layer: SplatRenderLayer | StreamLayer, state: LayerState, camera: Camera64,
+    settings: ViewerSettings, width: number, height: number, now: number,
+    error: (error: unknown) => void, warning: (message: string) => void): boolean {
+    if (state.kind !== 'splats') {
+      const streaming = this.stagingOnlyStreaming ?? this.streaming!;
+      streaming.prepareStage(layer as StreamLayer, state, error, warning);
+      this.stagingUploadBytes = streaming.advanceStage(camera, settings, width, height, now, UPLOAD_BYTES_PER_FRAME / 4);
+      return streaming.stageDrawable;
+    }
+    const pipeline = this.stagedSplat?.pipeline;
+    if (!pipeline) return false;
+    const states = new Map([[layer.layerSlot, state]]);
+    this.stagingUploadBytes = pipeline.uploadStreamingPages(camera, width, height, UPLOAD_BYTES_PER_FRAME / 4, states);
+    this.warmSplats(pipeline, camera, settings, width, height, now, states);
+    return pipeline.hasLayerContent(layer.id, layer.layerSlot, { camera, aspect: width / height });
   }
 
-  hasLayerContent(layer: LayerState, slot: number, view?: { camera: Camera64; aspect: number }): boolean {
-    return layer.kind === 'splats' ? this.splats?.hasLayerContent(layer.id, slot, view) === true
-      : this.streaming?.hasLayerContent(layer.id, view) === true;
+  private warmSplats(pipeline: SplatPipeline, camera: Camera64, settings: ViewerSettings,
+    width: number, height: number, now: number, states: ReadonlyMap<number, LayerState>): void {
+    const targets = this.targets!;
+    const encoder = this.device.createCommandEncoder({ label: 'Stage replacement splats' });
+    const frame = new FrameContext(now, 'idle', false, false, null, targets.colorViews);
+    pipeline.encode(encoder, camera, settings, frame, targets.depthView, width, height, states, width / height, true);
+    this.device.queue.submit([encoder.finish()]);
+    pipeline.afterSubmit();
+  }
+
+  needsCombinedReplacement(settings: ViewerSettings, loaded: readonly SplatRenderLayer[]): boolean {
+    const staged = this.stagedSplat?.pipeline;
+    return loaded.length > 0 && !this.splats?.isPrepared(settings, loaded) &&
+      !staged?.isPrepared(settings, loaded) && !(staged && this.splats?.streamedReplacement(loaded, staged));
+  }
+
+  async prepareCombinedReplacement(settings: ViewerSettings, loaded: readonly SplatRenderLayer[], replacementId: string,
+    signal: AbortSignal, setTruncated: (value: boolean) => void): Promise<void> {
+    // A format or layout change can require a different shared sort arena. Copy the
+    // current resident pages and the staged target directly on the GPU at cutover.
+    this.disposeStagedSplat(this.combinedSplat);
+    const streaming = this.usesStreamedSplats(loaded);
+    const tracker = this.tracker.fork();
+    const sort = this.sortPort && !streaming ? createSortWorker() : null;
+    const combined: StagedSplat = { tracker, sort };
+    this.combinedSplat = combined;
+    const donors = [this.stagedSplat?.pipeline, this.splats].filter((pipeline): pipeline is SplatPipeline => !!pipeline);
+    const budget = this.splatArenaBudget(settings, loaded);
+    const pipeline = await SplatPipeline.create(this.device, tracker, colorFormat, depth.format, [],
+      sort?.port ?? null, this.shareSortBuffers, this.onCpuSortReady, budget, streaming,
+      this.streamServices?.decoder, (owner, error) => this.streamServices?.error(owner.dataset.name, error, owner),
+      undefined, replacementSplatCapacity(loaded, budget, streaming));
+    if (signal.aborted) {
+      pipeline.dispose();
+      return;
+    }
+    combined.pipeline = pipeline;
+    await pipeline.prepareStatic(settings, loaded, (id, truncated) => {
+      if (id === replacementId) setTruncated(truncated);
+    }, donors, replacementId);
+  }
+
+  combinedReplacementReady(camera: Camera64, settings: ViewerSettings, width: number, height: number,
+    now: number, states: ReadonlyMap<number, LayerState>, target?: SplatRenderLayer | StreamLayer): boolean {
+    const pipeline = this.combinedSplat?.pipeline;
+    if (!pipeline) return false;
+    this.warmSplats(pipeline, camera, settings, width, height, now, states);
+    if (pipeline.hasSortOrder && target && 'pageChunks' in target.dataset && !pipeline.hasLayerContent(target.id, target.layerSlot)) {
+      throw new Error('The replacement has no drawable splats in the shared arena.');
+    }
+    return pipeline.hasSortOrder;
+  }
+
+  renderReplacement(settings: ViewerSettings, loaded: readonly SplatRenderLayer[], assets: SceneAssets,
+    draw: () => RenderedFrame): RenderedFrame {
+    const nextSplats = this.combinedSplat?.pipeline?.isPrepared(settings, loaded) ? this.combinedSplat :
+      this.stagedSplat?.pipeline?.isPrepared(settings, loaded) ? this.stagedSplat : null;
+    const priorSplats = this.splats;
+    const priorStreaming = this.streaming;
+    if (nextSplats || !loaded.length) this.splats = nextSplats?.pipeline ?? null;
+    this.streaming = this.stagingOnlyStreaming ?? this.streaming;
+    const finishStreaming = this.streaming?.beginCutover(assets);
+    const donor = this.stagedSplat?.pipeline;
+    let finishSplats: ((committed: boolean) => void) | undefined;
+    let rendered: RenderedFrame;
+    try {
+      const replacement = !nextSplats && donor && priorSplats?.streamedReplacement(loaded, donor);
+      if (replacement) finishSplats = priorSplats!.beginStreamedReplacement(loaded, donor, replacement);
+      rendered = draw();
+    } catch (error) {
+      this.splats = priorSplats;
+      this.streaming = priorStreaming;
+      finishSplats?.(false);
+      finishStreaming?.(false);
+      throw error;
+    }
+    finishSplats?.(true);
+    finishStreaming?.(true);
+    if (this.splats !== priorSplats) {
+      priorSplats?.dispose();
+      this.disposeStagedSplat(this.ownedSplat, false);
+      this.ownedSplat = nextSplats;
+      if (this.stagedSplat === nextSplats) this.stagedSplat = null;
+      if (this.combinedSplat === nextSplats) this.combinedSplat = null;
+    }
+    if (this.streaming !== priorStreaming) priorStreaming?.dispose();
+    if (this.streaming === this.stagingOnlyStreaming) this.stagingOnlyStreaming = null;
+    this.discardReplacement();
+    return rendered;
+  }
+
+  discardReplacement(): void {
+    this.stageStreamingBudget = null;
+    this.disposeStagedSplat(this.stagedSplat);
+    this.disposeStagedSplat(this.combinedSplat);
+    this.stagedSplat = null;
+    this.combinedSplat = null;
+    this.streaming?.discardStage();
+    this.stagingOnlyStreaming?.dispose();
+    this.stagingOnlyStreaming = null;
+  }
+
+  private disposeStagedSplat(staged: StagedSplat | null, disposePipeline = true): void {
+    if (disposePipeline) staged?.pipeline?.dispose();
+    staged?.sort?.dispose();
+    staged?.tracker.dispose();
+  }
+
+  private disposeSplats(): void {
+    this.splats?.dispose();
+    this.splats = null;
+    this.ownedSplat?.sort?.dispose();
+    this.ownedSplat?.tracker.dispose();
+    this.ownedSplat = null;
   }
 
   get allocationBytes(): number {
@@ -264,7 +439,8 @@ export class Renderer {
   isPrepared(width: number, height: number, settings: ViewerSettings, loaded: SplatDataset | readonly SplatRenderLayer[] | null, assets = noSceneAssets): boolean {
     return this.targets?.width === width && this.targets.height === height && !this.needsInstances(settings, assets) &&
       (!usesStreaming(settings, assets) || this.streaming?.budgetMb === settings.vramBudgetMb) &&
-      (!this.usesSplats(settings, loaded) ? !this.splats?.streamingMode : (this.splats?.arenaBudgetMb === this.splatArenaBudget(settings, loaded) &&
+      (!this.usesSplats(settings, loaded) ? (Array.isArray(loaded) ? this.splats === null : !this.splats?.streamingMode) :
+        (this.splats?.arenaBudgetMb === this.splatArenaBudget(settings, loaded) &&
         this.splats.streamingMode === this.usesStreamedSplats(loaded) &&
         this.splats.isPrepared(settings, loaded)));
   }
@@ -283,6 +459,35 @@ export class Renderer {
     return Array.isArray(loaded) && loaded.some(isStreamedSplatLayer);
   }
 
+  private async prepareStreaming(budget: number, active = false): Promise<StreamingScene> {
+    if (this.streaming?.budgetMb === budget) return this.streaming;
+    if (this.stagingOnlyStreaming?.budgetMb === budget) {
+      const streaming = this.stagingOnlyStreaming;
+      if (active) {
+        this.streaming = streaming;
+        this.stagingOnlyStreaming = null;
+      }
+      return streaming;
+    }
+    const existing = this.pendingStreaming.get(budget);
+    if (existing) {
+      existing.active ||= active;
+      return existing.ready;
+    }
+    if (!this.streamServices) throw new Error('Streaming services were not configured.');
+    const ready = StreamingScene.create(this.device, this.tracker, this.frameUniform, colorFormat, budget, this.streamServices).then((streaming) => {
+      if (this.disposed) {
+        streaming.dispose();
+        throw new Error('Renderer was disposed during streaming initialization.');
+      }
+      if (pending.active) this.streaming = streaming;
+      return streaming;
+    }).finally(() => this.pendingStreaming.delete(budget));
+    const pending = { active, ready };
+    this.pendingStreaming.set(budget, pending);
+    return ready;
+  }
+
   async prepare(
     width: number, height: number, settings: ViewerSettings, canvas: GpuCanvasSurface,
     loaded: SplatDataset | readonly SplatRenderLayer[] | null, diagnostics: string[], assets = noSceneAssets,
@@ -290,27 +495,20 @@ export class Renderer {
   ): Promise<boolean> {
     if (this.needsInstances(settings, assets)) await this.prepareInstances(settings);
     if (usesStreaming(settings, assets) && this.streaming?.budgetMb !== settings.vramBudgetMb) {
-      if (!this.streamServices) throw new Error('Streaming services were not configured.');
       const prior = this.streaming;
       if (prior) {
         prior.dispose();
         this.streaming = null;
         this.arenaReallocationCount++;
       }
-      const streaming = await StreamingScene.create(this.device, this.tracker, this.frameUniform, colorFormat,
-        settings.vramBudgetMb, this.streamServices);
-      if (this.disposed) {
-        streaming.dispose();
-        throw new Error('Renderer was disposed during streaming initialization.');
-      }
-      this.streaming = streaming;
+      await this.prepareStreaming(settings.vramBudgetMb, true);
     }
     if (this.usesSplats(settings, loaded)) {
       const arenaBudget = this.splatArenaBudget(settings, loaded);
       const streaming = this.usesStreamedSplats(loaded);
-      if (this.splats && (this.splats.arenaBudgetMb !== arenaBudget || this.splats.streamingMode !== streaming)) {
-        this.splats.dispose();
-        this.splats = null;
+      if (this.splats && (this.splats.arenaBudgetMb !== arenaBudget || this.splats.streamingMode !== streaming ||
+          (this.splats.residentCountLimit !== undefined && !this.splats.usesSource(loaded)))) {
+        this.disposeSplats();
         this.arenaReallocationCount++;
       }
       if (!this.splats) {
@@ -328,9 +526,8 @@ export class Renderer {
         this.splats = splats;
       }
       await this.splats.prepareStatic(settings, loaded, truncated);
-    } else if (this.splats?.streamingMode) {
-      this.splats.dispose();
-      this.splats = null;
+    } else if (Array.isArray(loaded) || this.splats?.streamingMode) {
+      this.disposeSplats();
     }
     return this.ensureTargets(width, height, canvas);
   }
@@ -397,8 +594,11 @@ export class Renderer {
     const internalHeight = Math.max(1, Math.round(height * activeScale));
     const splat = this.usesSplats(settings, loaded) ? this.splats : null;
     const geometry = usesStreaming(settings, assets) ? this.streaming : null;
+    const stagingBytes = this.stagingUploadBytes;
+    const uploadBudget = UPLOAD_BYTES_PER_FRAME - stagingBytes;
+    this.stagingUploadBytes = 0;
     const splatBudget = splat?.streamingMode && geometry?.hasPendingUploads
-      ? UPLOAD_BYTES_PER_FRAME - 2 * 1024 * 1024 : UPLOAD_BYTES_PER_FRAME;
+      ? uploadBudget - 2 * 1024 * 1024 : uploadBudget;
     const splatBytes = splat?.uploadStreamingPages(camera, width, height, splatBudget, layerStates) ?? 0;
     this.updateFrameData(camera, settings, width, height, internalWidth, internalHeight, activeScale);
 
@@ -422,7 +622,7 @@ export class Renderer {
       scene.draw(vertices, instances);
     }
     const streams = geometry?.draw(scene, camera, settings, assets, highlight, width, height, now, this.arenaReallocationCount,
-      UPLOAD_BYTES_PER_FRAME - splatBytes);
+      uploadBudget - splatBytes);
     if (!streams) this.streaming?.clear();
     scene.end();
     const runEdl = settings.edlEnabled && points + (streams?.points ?? 0) > 0;
@@ -495,6 +695,7 @@ export class Renderer {
     const slot = this.timestamps?.encodeReadback(encoder);
     this.device.queue.submit([encoder.finish()]);
     splat?.afterSubmit();
+    geometry?.afterSubmit();
     if (picks) this.picker.afterSubmit(picks, (id) => this.streamServices?.ids.key(id));
     if (items?.packet) projections?.(items.packet);
 
@@ -511,7 +712,7 @@ export class Renderer {
       chunkTableCapacity: 0, textureLayersUsed: 0, textureLayersCapacity: 0, compressedTextureLayersUsed: 0,
       compressedTextureLayersCapacity: 0, externalTilesetsExpanded: 0, externalTilesetMaxDepth: 0, externalTilesetFailures: 0,
     } : null);
-    if (budget) budget.uploadBytesThisFrame += splatBytes;
+    if (budget) budget.uploadBytesThisFrame += splatBytes + stagingBytes;
     return {
       resolution: { canvasWidth: width, canvasHeight: height, internalWidth, internalHeight, activeScale },
       counts: {
@@ -551,8 +752,8 @@ export class Renderer {
     this.context = null;
     this.targets = null;
     this.timestamps?.dispose();
-    this.splats?.dispose();
-    this.disposeOwnedSort?.();
+    this.disposeSplats();
+    this.discardReplacement();
     this.streaming?.dispose();
     this.tracker.dispose();
   }

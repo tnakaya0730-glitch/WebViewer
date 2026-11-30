@@ -18,8 +18,16 @@ pub fn run() {
             Ok(())
         })
         .on_page_load(|webview, payload| {
-            if payload.event() == tauri::webview::PageLoadEvent::Finished {
-                let _ = webview.eval("console.info('[WebViewer desktop]', {crossOriginIsolated: self.crossOriginIsolated, webgpu: !!navigator.gpu})");
+            if webview.label() != "main" { return; }
+            match payload.event() {
+                tauri::webview::PageLoadEvent::Started => {
+                    if let Some(jobs) = webview.try_state::<Jobs>() {
+                        jobs.release_session();
+                    }
+                }
+                tauri::webview::PageLoadEvent::Finished => {
+                    let _ = webview.eval("console.info('[WebViewer desktop]', {crossOriginIsolated: self.crossOriginIsolated, webgpu: !!navigator.gpu})");
+                }
             }
         })
         .on_webview_event(|webview, event| {
@@ -27,18 +35,22 @@ pub fn run() {
             if let WebviewEvent::DragDrop(DragDropEvent::Drop { paths, .. }) = event {
                 let paths = paths.clone();
                 let app = webview.app_handle().clone();
+                let session = app.state::<Jobs>().session();
                 async_runtime::spawn_blocking(move || {
                     let jobs = app.state::<Jobs>();
                     for path in paths {
-                        match jobs.register(&path) {
+                        match jobs.register_for_session(&path, session) {
                             Ok(handle) => {
-                                if app.emit("desktop:file-dropped", &handle).is_err()
+                                if (jobs.session() != session || app.emit("desktop:file-dropped", &handle).is_err())
                                     && let Some(id) = handle.mount_id
                                 {
                                     jobs.release_mount(&id);
                                 }
                             }
-                            Err(error) => eprintln!("Could not open dropped asset: {error}"),
+                            Err(error) if jobs.session() == session => {
+                                let _ = app.emit("desktop:file-drop-error", &error);
+                            }
+                            Err(_) => {}
                         }
                     }
                 });
