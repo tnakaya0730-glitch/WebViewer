@@ -18,9 +18,10 @@ async function collect(directory) {
   return files;
 }
 
-function isReactModule(specifier) {
+function isForbiddenCoreModule(specifier) {
   return specifier === 'react' || specifier.startsWith('react/')
-    || specifier === 'react-dom' || specifier.startsWith('react-dom/');
+    || specifier === 'react-dom' || specifier.startsWith('react-dom/')
+    || specifier === '@tauri-apps' || specifier.startsWith('@tauri-apps/');
 }
 
 function moduleText(node) {
@@ -57,13 +58,13 @@ for (const file of files) {
   function visit(node) {
     if (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) {
       const specifier = node.moduleSpecifier && moduleText(node.moduleSpecifier);
-      if (specifier && isReactModule(specifier)) report(node.moduleSpecifier, `React import from '${specifier}' is forbidden`);
+      if (specifier && isForbiddenCoreModule(specifier)) report(node.moduleSpecifier, `Forbidden UI/desktop import '${specifier}' in @webviewer/core`);
     } else if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword) {
       const specifier = node.arguments.length ? moduleText(node.arguments[0]) : null;
-      if (specifier && isReactModule(specifier)) report(node.arguments[0], `Dynamic React import from '${specifier}' is forbidden`);
+      if (specifier && isForbiddenCoreModule(specifier)) report(node.arguments[0], `Dynamic UI/desktop import '${specifier}' is forbidden in @webviewer/core`);
     } else if (ts.isImportTypeNode(node)) {
       const specifier = moduleText(node.argument.literal);
-      if (specifier && isReactModule(specifier)) report(node.argument.literal, `React type import from '${specifier}' is forbidden`);
+      if (specifier && isForbiddenCoreModule(specifier)) report(node.argument.literal, `UI/desktop type import '${specifier}' is forbidden in @webviewer/core`);
     }
 
     if (inspectDom && ts.isIdentifier(node) && ['document', 'window', 'HTMLElement'].includes(node.text)) {

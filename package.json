@@ -11,6 +11,9 @@
     "test": "npm --workspace @webviewer/core run test",
     "smoke": "node packages/core/test/browser/smoke.mjs",
     "test:optimizer": "node packages/core/test/fixtures/run-optimizer-e2e.mjs",
+    "desktop:dev": "npm --workspace @webviewer/desktop run dev",
+    "desktop:build": "npm --workspace @webviewer/desktop run build",
+    "test:desktop": "cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --workspace && cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --workspace --all-targets -- -D warnings",
     "lint": "node scripts/check-core-boundaries.mjs"
   }
 }
