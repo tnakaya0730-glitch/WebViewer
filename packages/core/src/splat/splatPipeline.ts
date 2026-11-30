@@ -933,6 +933,11 @@ export class SplatPipeline {
       control: this.control, args: this.dispatchArgs, pages: this.pageUniform, layers: this.layerUniform };
   }
 
+  hasLayerContent(id: string, slot: number, view?: { camera: Camera64; aspect: number }): boolean {
+    return !!this.sortedRefs && (this.streaming?.hasLayerContent(id, view) === true ||
+      this.state?.pageLayers.includes(slot) === true);
+  }
+
   get sortedCount(): number { return this.stats[3]!; }
 
   recordGpuTiming(sortMs: number): void {

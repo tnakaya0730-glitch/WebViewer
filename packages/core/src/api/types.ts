@@ -435,6 +435,7 @@ export type ViewerCommand = (
   | { type: 'clearLoadedSceneAssets' }
   | { type: 'setFeatureHighlight'; featureId: number | null }
   | { type: 'addLayer'; commandId?: string; id?: string; kind: 'points' | 'mesh' | 'splats'; name?: string; source: AddLayerSource; focus?: boolean }
+  | { type: 'replaceLayerSource'; commandId?: string; id: string; source: AddLayerSource; name?: string }
   | { type: 'updateLayer'; commandId?: string; id: string; patch: { visible?: boolean; pickable?: boolean; opacity?: number; name?: string; transform?: Partial<Pick<LayerTransform, 'translation' | 'rotationDeg' | 'scale'>> } }
   | { type: 'removeLayer'; commandId?: string; id: string }
   | { type: 'focusLayer'; commandId?: string; id: string; durationMs?: number }

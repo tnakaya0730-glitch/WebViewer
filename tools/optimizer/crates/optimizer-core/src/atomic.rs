@@ -1,9 +1,9 @@
-//! Atomic outputs: everything is written next to the destination under a `.partial-<pid>`
+//! Atomic outputs: everything is written next to the destination under a `.partial-<pid>-<seq>`
 //! name and renamed into place only after the pipeline finished. Drop guards remove the
 //! partial output on error, panic or cancellation *before* the commit.
 //!
 //! Commit with `--force` never deletes the existing output before the new one is in place:
-//! the old output is first renamed to `<out>.old-<pid>`, the staged output is renamed to
+//! the old output is first renamed to `<out>.old-<pid>-<seq>`, the staged output is renamed to
 //! `<out>`, and only then is the backup deleted. If the second rename fails the backup is
 //! renamed back and the staged output is kept (its path is part of the error), so a failed
 //! commit can never destroy both outputs.
@@ -11,6 +11,7 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::sleep;
 use std::time::Duration;
 
@@ -51,6 +52,12 @@ fn sibling(path: &Path, suffix: &str) -> PathBuf {
     path.with_file_name(name)
 }
 
+fn staging_path(path: &Path, kind: &str) -> PathBuf {
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    sibling(path, &format!(".{kind}-{}-{seq}", std::process::id()))
+}
+
 fn remove_any(path: &Path) -> io::Result<()> {
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.is_dir() => retry_io(|| fs::remove_dir_all(path)),
@@ -72,7 +79,7 @@ fn rename(from: &Path, to: &Path) -> io::Result<()> {
 }
 
 /// Moves `partial` to `target`, replacing an existing `target` (only with `force`) through
-/// a `<target>.old-<pid>` backup. `rename` is injectable for failure tests.
+/// a `<target>.old-<pid>-<seq>` backup. `rename` is injectable for failure tests.
 ///
 /// On error `partial` is left untouched and the previous `target` is restored when possible.
 fn swap_into_place(
@@ -90,7 +97,7 @@ fn swap_into_place(
         if !force {
             return Err(failed("the output appeared while converting (use --force to replace it)".into()));
         }
-        let backup = sibling(target, &format!(".old-{}", std::process::id()));
+        let backup = staging_path(target, "old");
         // A backup left by a crashed run with the same pid is stale.
         remove_any(&backup).map_err(|e| failed(format!("cannot clear stale backup {}: {e}", backup.display())))?;
         rename(target, &backup)
@@ -120,7 +127,7 @@ fn swap_into_place(
     }
 }
 
-/// A single output file staged as `<out>.partial-<pid>`.
+/// A single output file staged as `<out>.partial-<pid>-<seq>`.
 pub struct PartialFile {
     target: PathBuf,
     partial: PathBuf,
@@ -130,11 +137,11 @@ pub struct PartialFile {
 }
 
 impl PartialFile {
-    /// Prepares `<target>.partial-<pid>`; fails early when `target` exists without `force`.
+    /// Prepares `<target>.partial-<pid>-<seq>`; fails early when `target` exists without `force`.
     pub fn new(target: &Path, force: bool) -> Result<Self> {
         check_output(target, force)?;
         ensure_parent(target)?;
-        let partial = sibling(target, &format!(".partial-{}", std::process::id()));
+        let partial = staging_path(target, "partial");
         remove_any(&partial).map_err(|e| OptimizerError::io(&partial, e))?;
         Ok(Self { target: target.to_path_buf(), partial, force, keep: false })
     }
@@ -170,7 +177,7 @@ impl Drop for PartialFile {
     }
 }
 
-/// A directory output staged as `<out>.partial-<pid>`.
+/// A directory output staged as `<out>.partial-<pid>-<seq>`.
 pub struct PartialDir {
     target: PathBuf,
     partial: PathBuf,
@@ -179,11 +186,11 @@ pub struct PartialDir {
 }
 
 impl PartialDir {
-    /// Creates an empty `<target>.partial-<pid>` directory.
+    /// Creates an empty `<target>.partial-<pid>-<seq>` directory.
     pub fn new(target: &Path, force: bool) -> Result<Self> {
         check_output(target, force)?;
         ensure_parent(target)?;
-        let partial = sibling(target, &format!(".partial-{}", std::process::id()));
+        let partial = staging_path(target, "partial");
         remove_any(&partial).map_err(|e| OptimizerError::io(&partial, e))?;
         fs::create_dir_all(&partial).map_err(|e| OptimizerError::io(&partial, e))?;
         Ok(Self { target: target.to_path_buf(), partial, force, keep: false })
@@ -239,6 +246,23 @@ mod tests {
         names
     }
 
+    #[test]
+    fn staging_the_same_target_twice_keeps_independent_outputs() {
+        let dir = scratch("same-target");
+        let target = dir.join("out");
+        let first = PartialDir::new(&target, false).unwrap();
+        first.write("first", b"one").unwrap();
+        let second = PartialDir::new(&target, false).unwrap();
+        second.write("second", b"two").unwrap();
+        assert_ne!(first.path(), second.path());
+        assert_eq!(fs::read(first.path().join("first")).unwrap(), b"one");
+        assert_eq!(fs::read(second.path().join("second")).unwrap(), b"two");
+        drop(second);
+        first.commit().unwrap();
+        assert_eq!(fs::read(target.join("first")).unwrap(), b"one");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     /// Fails the rename of the staged output onto the target; every other rename succeeds.
     fn failing_final_move(partial: PathBuf) -> impl FnMut(&Path, &Path) -> io::Result<()> {
         move |from, to| {
@@ -254,7 +278,7 @@ mod tests {
             let partial = PartialFile::new(&target, false).unwrap();
             partial.write_all(b"abandoned").unwrap();
             assert!(partial.path().exists());
-            assert!(partial.path().to_string_lossy().ends_with(&format!(".partial-{}", std::process::id())));
+            assert!(partial.path().to_string_lossy().contains(&format!(".partial-{}-", std::process::id())));
         }
         assert!(names(&dir).is_empty(), "the drop guard removes an uncommitted partial");
         let partial = PartialFile::new(&target, false).unwrap();
@@ -309,8 +333,8 @@ mod tests {
         assert!(message.contains("restored"), "{message}");
         assert_eq!(fs::read(target.join("old.txt")).unwrap(), b"old", "the previous output is back in place");
         assert_eq!(fs::read(staged.join("new.txt")).unwrap(), b"new", "the staged output survives the drop guard");
-        let backup = sibling(&target, &format!(".old-{}", std::process::id()));
-        assert!(!backup.exists());
+        let backup_prefix = format!("tiles.old-{}-", std::process::id());
+        assert!(!names(&dir).iter().any(|name| name.starts_with(&backup_prefix)));
         fs::remove_dir_all(dir).unwrap();
     }
 

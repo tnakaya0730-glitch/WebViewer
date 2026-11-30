@@ -457,6 +457,18 @@ export class SplatStreaming {
     if (!this.disposed) this.wake();
   }
 
+  hasLayerContent(id: string, view?: { camera: Camera64; aspect: number }): boolean {
+    const covered = (branch: Branch): boolean => {
+      if (view && !branch.node.alwaysVisible && !sphereInFrustum(branch.sphere, view.camera, view.aspect)) return true;
+      return branch.selected || (branch.children.length > 0 && branch.children.every(covered));
+    };
+    for (const branch of this.active) {
+      if (branch.layer.id !== id) continue;
+      return !view || this.roots.every((root) => root.layer.id !== id || covered(root));
+    }
+    return false;
+  }
+
   get elements(): number { return this.staticElements + this.activeElements; }
 
   private countOverlaps(): number {

@@ -6,6 +6,7 @@ import type {
 } from '../api/types';
 import { emptyCapabilities, errorMessage, type DeviceOptions } from '../gpu/device';
 import { RenderEngine } from './renderEngine';
+import { createSortWorker } from '../splat/sortWorkerClient';
 import type { HostEvents, RenderHost } from './renderHost';
 import type { HostToWorker, WorkerToHost } from './workerProtocol';
 import type { LazChunkDecoder } from '../pointcloud/copcLoader';
@@ -357,20 +358,6 @@ function waitForWorker<T extends 'ready' | 'attached'>(
       fail(error);
     }
   });
-}
-
-function createSortWorker() {
-  if (typeof Worker === 'undefined' || typeof MessageChannel === 'undefined') return null;
-  let worker: Worker | null = null;
-  try {
-    worker = new Worker(new URL('../splat/splatSort.worker.ts', import.meta.url), { type: 'module' });
-    const { port1, port2 } = new MessageChannel();
-    worker.postMessage(port2, [port2]);
-    return { port: port1, dispose: () => { port1.close(); worker?.terminate(); } };
-  } catch {
-    worker?.terminate();
-    return null;
-  }
 }
 
 function createDecodeWorkers() {

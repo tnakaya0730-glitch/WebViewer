@@ -102,6 +102,9 @@ fn copc_reports_json_and_streams_ndjson_progress() {
     assert_eq!(summary["kind"], "copc");
     assert_eq!(summary["summary"]["countsMatch"], true);
     assert_eq!(summary["summary"]["pointFormat"], 7);
+    let header = json(&run(&["inspect", "--header-only", "out.copc.laz"], &dir));
+    assert_eq!(header["summary"]["format"], "copc");
+    assert_eq!(header["summary"]["pointCount"], json(&forced)["items"]);
     let bytes_a = std::fs::read(dir.join("out.copc.laz")).unwrap();
     run(&["copc", "in.las", "-o", "out.copc.laz", "--force"], &dir);
     assert!(bytes_a == std::fs::read(dir.join("out.copc.laz")).unwrap(), "deterministic CLI output");
@@ -158,11 +161,18 @@ fn sog_auto_inspect_and_errors() {
     let inspect = json(&run(&["inspect", "scene.sog"], &dir));
     assert_eq!(inspect["summary"]["version"], 2);
     assert_eq!(inspect["summary"]["count"], 2_000);
+    let header = json(&run(&["inspect", "--header-only", "scene.sog"], &dir));
+    assert_eq!(header["summary"]["splatCount"], 2_000);
+    let header = json(&run(&["inspect", "--header-only", "in.ply"], &dir));
+    assert_eq!(header["summary"]["vertexCount"], 2_000);
     let streamed = run(&["sog", "in.ply", "-o", "streamed", "--mode", "streamed", "--min-node-splats", "100"], &dir);
     assert!(streamed.status.success());
     let inspect = json(&run(&["inspect", "streamed"], &dir));
     assert_eq!(inspect["kind"], "streamed-sog");
     assert_eq!(inspect["summary"]["hierarchical"], true);
+    let header = json(&run(&["inspect", "--header-only", "streamed"], &dir));
+    assert_eq!(header["summary"]["format"], "streamed-sog");
+    assert_eq!(header["summary"]["splatCount"], 2_000);
     std::fs::write(dir.join("bad.txt"), b"hello").unwrap();
     let unknown = run(&["auto", "bad.txt", "-o", "x"], &dir);
     assert_eq!(unknown.status.code(), Some(2));

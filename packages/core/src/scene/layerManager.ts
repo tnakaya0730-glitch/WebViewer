@@ -82,6 +82,18 @@ export class LayerManager {
     if (properties) this.propertyRevision++;
   }
 
+  withReplacement(state: ViewerState, id: string, dataset: LayerData): LayerManager {
+    const staged = new LayerManager();
+    // Keep slots stable across cutover even if earlier layers were removed.
+    for (const [key, slot] of this.slots) staged.slots.set(key, slot);
+    for (const [key, version] of this.versions) staged.versions.set(key, version);
+    for (const [key, value] of this.datasets) staged.datasets.set(key, value);
+    staged.datasets.set(id, dataset);
+    staged.sync(state);
+    staged.rebuild();
+    return staged;
+  }
+
   getDataset(id: string): LayerData | undefined { return this.datasets.get(id); }
 
   setDataset(id: string, dataset: LayerData): void {

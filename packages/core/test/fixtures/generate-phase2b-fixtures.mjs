@@ -110,7 +110,10 @@ async function main() {
       ];
       for (const name of names.filter((n) => committed.includes(n))) {
         const [fresh, golden] = await Promise.all([readFile(join(first, name)), readFile(join(target, name))]);
-        if (!fresh.equals(golden)) drift.push('changed: ' + name + ' (' + golden.length + ' -> ' + fresh.length + ' bytes)');
+      // Git can check out text fixtures with CRLF on Windows.
+      const checked = /\.(json|ndjson)$/.test(name)
+        ? Buffer.from(golden.toString('utf8').replace(/\r\n/g, '\n')) : golden;
+      if (!fresh.equals(checked)) drift.push('changed: ' + name + ' (' + checked.length + ' -> ' + fresh.length + ' bytes)');
       }
       if (drift.length) {
         console.error(['Phase 2B golden fixtures drifted from the optimizer output:', ...drift.map((line) => '  ' + line),

@@ -59,6 +59,7 @@ export class StreamingScene {
   private readonly owners = new WeakMap<LodNode<Content>, StreamLayer>();
   private readonly copies = new Map<StreamLayer, LodNode<Content>>();
   private readonly geometry = new WeakMap<LodNode<Content>, { transform: LayerState['transform']; sphere: LodNode<Content>['sphere']; error: number }>();
+  private readonly drawnLayers = new Set<string>();
   private visibleMeshes = new Set<MeshBatch>();
   private visiblePoints: Extract<Resident, { kind: 'point' }>[] = [];
   private readonly preparedMeshes = new WeakMap<DecodedMesh, MeshPage[]>();
@@ -336,6 +337,15 @@ export class StreamingScene {
     this.points.draw(pass, this.visiblePoints, matrix);
   }
 
+  hasLayerContent(id: string, view?: { camera: Camera64; aspect: number }): boolean {
+    if (!this.drawnLayers.has(id)) return false;
+    if (!view) return true;
+    for (const [layer, root] of this.copies) {
+      if (layer.id === id) return this.manager.hasCoverage(root, view.camera, view.aspect);
+    }
+    return false;
+  }
+
   get hasPickGeometry(): boolean { return this.visibleMeshes.size > 0 || this.visiblePoints.length > 0; }
   get hasPendingUploads(): boolean { return this.manager.hasPendingUploads; }
 
@@ -362,7 +372,10 @@ export class StreamingScene {
     const visible = new Set<MeshBatch>();
     const points: Extract<Resident, { kind: 'point' }>[] = [];
     let renderedPoints = 0, renderedMeshParts = 0, meshVertices = 0, occlusionBoxes = 0;
+    this.drawnLayers.clear();
     for (const { value, node } of selected) {
+      const owner = this.owners.get(node);
+      if (owner) this.drawnLayers.add(owner.id);
       if (value.kind === 'point') {
         points.push(value);
         renderedPoints += value.batch.count;
@@ -370,7 +383,7 @@ export class StreamingScene {
         renderedMeshParts += value.parts;
         if (node.id === 'synthetic:occlusion-boxes') occlusionBoxes += value.parts;
         for (const batch of value.batches) {
-          const owner = this.owners.get(node);
+
           this.mesh.setDither(batch, (owner ? this.layerStates?.get(owner.layerSlot)?.opacity ?? 1 : 1) < 1);
           visible.add(batch);
           meshVertices += batch.indexCount;
@@ -415,6 +428,7 @@ export class StreamingScene {
   clear(): void {
     this.manager.setRoots([]);
     this.visibleMeshes.clear();
+    this.drawnLayers.clear();
     this.visiblePoints = [];
     this.sources = undefined;
     this.copies.clear();

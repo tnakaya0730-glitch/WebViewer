@@ -143,6 +143,14 @@ export class GlobalBudgetManager<T, D, R> {
     return count;
   }
 
+  hasCoverage(node: LodNode<T>, camera: Camera64, aspect: number): boolean {
+    if (!sphereInFrustum((this.backend.geometry?.(node) ?? node).sphere, camera, aspect)) return true;
+    if (node.externalState && node.externalState !== 'expanded') return false;
+    if (this.entries.get(node)?.phase === 'resident') return true;
+    if (!node.children.length) return node.content === null;
+    return node.children.every((child) => this.hasCoverage(child, camera, aspect));
+  }
+
   evictionRate(now: number): number {
     while (this.evictionTimes[0] !== undefined && this.evictionTimes[0] <= now - 1000) this.evictionTimes.shift();
     return this.evictionTimes.length;

@@ -13,6 +13,7 @@
 pub mod atomic;
 pub mod copc;
 pub mod error;
+pub mod inspect;
 pub mod sog;
 pub mod tiles;
 pub mod zip_store;
@@ -25,6 +26,7 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 
 pub use error::{OptimizerError, Result};
+pub use inspect::{AssetFormat, AssetHeader, inspect_header};
 
 /// Schema version of the progress and report JSON documents.
 pub const SCHEMA_VERSION: u32 = 1;

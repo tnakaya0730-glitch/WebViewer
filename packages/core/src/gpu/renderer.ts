@@ -5,6 +5,7 @@ import { DepthContractConstants as depth } from '../contracts/coordinates';
 import { TimestampRing } from '../metrics/timestampRing';
 import { FrameContext, passBit, passNames } from './frameContext';
 import { SplatPipeline } from '../splat/splatPipeline';
+import { createSortWorker } from '../splat/sortWorkerClient';
 import { isSplatScene, type SplatDataset } from '../splat/syntheticSplats';
 import {
   ChunkCount, InstanceBytes, JitterGridQuadCount, OcclusionBoxes, SceneIds, writeBoxInstances, writePointInstances, writeSceneChunks,
@@ -110,6 +111,8 @@ export class Renderer {
   private splats: SplatPipeline | null = null;
   private occluders: Pipeline | null = null;
   private streaming: StreamingScene | null = null;
+  private inheritedStreamServices: StreamServices | undefined;
+  private disposeOwnedSort: (() => void) | undefined;
 
   constructor(
     readonly device: GPUDevice,
@@ -226,6 +229,32 @@ export class Renderer {
     if (this.context !== context) this.context?.unconfigure();
     context?.configure({ device: this.device, format: this.format, alphaMode: 'opaque' });
     this.context = context;
+  }
+
+  createStagingRenderer(intercept: (...args: Parameters<StreamServices['error']>) => boolean): Renderer {
+    const normal = this.inheritedStreamServices ?? this.streamServices;
+    const services = normal && { ...normal, error: (...args: Parameters<StreamServices['error']>) => {
+      if (!intercept(...args)) normal.error(...args);
+    } };
+    // The sorter stores one dataset per port. The preview and the staged scene
+    // can both need CPU sorting before the visible scene is switched.
+    const sort = this.sortPort ? createSortWorker() : null;
+    const next = new Renderer(this.device, this.format, sort?.port ?? null, this.shareSortBuffers,
+      this.onCpuSortReady, services, this.arenaReallocationCount, this.overlays);
+    next.inheritedStreamServices = normal;
+    next.disposeOwnedSort = sort?.dispose;
+    return next;
+  }
+
+  transferCanvasTo(next: Renderer): void {
+    next.context?.unconfigure();
+    next.context = this.context;
+    this.context = null;
+  }
+
+  hasLayerContent(layer: LayerState, slot: number, view?: { camera: Camera64; aspect: number }): boolean {
+    return layer.kind === 'splats' ? this.splats?.hasLayerContent(layer.id, slot, view) === true
+      : this.streaming?.hasLayerContent(layer.id, view) === true;
   }
 
   get allocationBytes(): number {
@@ -523,6 +552,7 @@ export class Renderer {
     this.targets = null;
     this.timestamps?.dispose();
     this.splats?.dispose();
+    this.disposeOwnedSort?.();
     this.streaming?.dispose();
     this.tracker.dispose();
   }

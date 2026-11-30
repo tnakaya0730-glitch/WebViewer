@@ -1,0 +1,18 @@
+[package]
+name = "desktop-runtime"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.96"
+license = "MIT"
+publish = false
+
+[dependencies]
+getrandom = "0.3"
+optimizer-core = { path = "../../../../../tools/optimizer/crates/optimizer-core" }
+rayon = "1.12"
+serde = { version = "1", features = ["derive"] }
+sha2 = "0.10"
+
+[dev-dependencies]
+serde_json = "1"
+tempfile = "3"
