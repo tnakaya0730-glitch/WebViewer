@@ -6,7 +6,8 @@ import { SceneAssetError } from '../scene/assetError';
 
 export const MESH_VERTICES_PER_PAGE = 8_192;
 export const MESH_INDICES_PER_PAGE = 24_576;
-export const MESH_VERTEX_BYTES = 28;
+export const MESH_VERTEX_BYTES = 32;
+const VERTEX_WORDS = MESH_VERTEX_BYTES / 4;
 export const INDIRECT_BYTES = 20;
 const vertexPageBytes = MESH_VERTICES_PER_PAGE * MESH_VERTEX_BYTES;
 const indexPageBytes = MESH_INDICES_PER_PAGE * 4;
@@ -33,20 +34,23 @@ function packNormal(x: number, y: number, z: number): number {
   return (Math.round(a * 32767) & 65535) | ((Math.round(b * 32767) & 65535) << 16);
 }
 
-export function splitMesh(mesh: DecodedMesh, slot: number, featureId: (local: number) => number): MeshPage[] {
+export function splitMesh(mesh: DecodedMesh, slot: number, featureId: (local: number) => number,
+  materialSlots?: readonly number[]): MeshPage[] {
   const pages: MeshPage[] = [];
-  let vertices = new Uint32Array(MESH_VERTICES_PER_PAGE * 7);
+  let vertices = new Uint32Array(MESH_VERTICES_PER_PAGE * VERTEX_WORDS);
   let floats = new Float32Array(vertices.buffer);
   let indices = new Uint32Array(MESH_INDICES_PER_PAGE);
   let vertexCount = 0, indexCount = 0;
   function flush() {
-    pages.push({ vertices: vertices.slice(0, vertexCount * 7), indices: indices.slice(0, indexCount) });
-    vertices = new Uint32Array(MESH_VERTICES_PER_PAGE * 7);
+    pages.push({ vertices: vertices.slice(0, vertexCount * VERTEX_WORDS), indices: indices.slice(0, indexCount) });
+    vertices = new Uint32Array(MESH_VERTICES_PER_PAGE * VERTEX_WORDS);
     floats = new Float32Array(vertices.buffer);
     indices = new Uint32Array(MESH_INDICES_PER_PAGE);
     vertexCount = indexCount = 0;
   }
-  for (const primitive of mesh.primitives) {
+  for (const [primitiveIndex, primitive] of mesh.primitives.entries()) {
+    const material = primitive.material;
+    const matSlot = materialSlots?.[primitiveIndex] ?? 0xffff;
     const references = new Map<number, number>();
     for (let i = 0; i < primitive.indices.length; i += 3) {
       const a = primitive.indices[i]!, b = primitive.indices[i + 1]!, c = primitive.indices[i + 2]!;
@@ -61,20 +65,27 @@ export function splitMesh(mesh: DecodedMesh, slot: number, featureId: (local: nu
         if (index === undefined) {
           index = vertexCount++;
           references.set(vertex, index);
-          const src = vertex * 3, dst = index * 7;
+          const src = vertex * 3, dst = index * VERTEX_WORDS;
           floats[dst] = primitive.positions[src]!;
           floats[dst + 1] = primitive.positions[src + 1]!;
           floats[dst + 2] = primitive.positions[src + 2]!;
           vertices[dst + 3] = packNormal(primitive.normals[src]!, primitive.normals[src + 1]!, primitive.normals[src + 2]!);
           vertices[dst + 4] = primitive.colors[vertex]!;
           vertices[dst + 5] = featureId(primitive.features[vertex]!);
-          vertices[dst + 6] = slot & 65535;
+          vertices[dst + 6] = (matSlot << 16) | (slot & 0xffff);
+          if (material && primitive.uvs) {
+            const quantize = (axis: 0 | 1) => {
+              const delta = primitive.uvs![vertex * 2 + axis]! - material.uvOffset[axis];
+              return Math.round(65535 * Math.min(1, Math.max(0, delta / (material.uvScale[axis] || 1))));
+            };
+            vertices[dst + 7] = quantize(0) | quantize(1) << 16;
+          }
         }
         indices[indexCount++] = index;
       }
     }
   }
-  if (indexCount) pages.push({ vertices: vertices.slice(0, vertexCount * 7), indices: indices.slice(0, indexCount) });
+  if (indexCount) pages.push({ vertices: vertices.slice(0, vertexCount * VERTEX_WORDS), indices: indices.slice(0, indexCount) });
   return pages;
 }
 
@@ -90,7 +101,7 @@ export class MeshArena {
   static async create(device: GPUDevice, tracker: GpuResourceTracker, budgetMb: number): Promise<MeshArena> {
     const limit = arenaByteLimit(device.limits);
     const ratio = budgetMb / 512;
-    const vertexPages = Math.max(1, Math.floor(Math.min(64e6 * ratio, limit) / vertexPageBytes));
+    const vertexPages = Math.max(1, Math.floor(Math.min(64e6 * ratio * (MESH_VERTEX_BYTES / 28), limit) / vertexPageBytes));
     const indexPages = Math.max(1, Math.floor(Math.min(32e6 * ratio, limit) / indexPageBytes));
     const vertices = new ArenaPageAllocator(device, tracker, 'Mesh vertex arena', MESH_VERTEX_BYTES, {
       pageElements: MESH_VERTICES_PER_PAGE,
@@ -127,7 +138,9 @@ export class MeshArena {
     if (pages.length > Math.min(this.vertices.reusablePages, this.indices.reusablePages)) return null;
     const segments: WriteSegment[] = [];
     const batchPages = pages.map((page) => {
-      for (let i = 6; i < page.vertices.length; i += 7) page.vertices[i] = chunkSlot & 65535;
+      for (let i = 6; i < page.vertices.length; i += VERTEX_WORDS) {
+        page.vertices[i] = (page.vertices[i]! & 0xffff0000) | (chunkSlot & 0xffff);
+      }
       const vertex = this.vertices.allocate(), index = this.indices.allocate();
       const batch: MeshBatch = { command: vertex.pageSlot, indexCount: page.indices.length };
       segments.push(
@@ -148,6 +161,13 @@ export class MeshArena {
         }
       },
     };
+  }
+
+  canReserve(pageCount: number): boolean {
+    if (pageCount > Math.min(this.vertices.pageCapacity, this.indices.pageCapacity)) {
+      throw new SceneAssetError('too_large', 'Mesh exceeds its arena capacity.');
+    }
+    return pageCount <= Math.min(this.vertices.reusablePages, this.indices.reusablePages);
   }
 
   dispose(): void {

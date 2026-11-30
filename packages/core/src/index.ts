@@ -9,5 +9,6 @@ export { createReversedZPerspective, unprojectReversedZ } from './camera/project
 export { computeCameraRelativeMatrix } from './scene/chunkTransform';
 export { RollingStats } from './metrics/rollingStats';
 export { RenderScheduler } from './scheduler/renderScheduler';
-export type { LazChunkDecoder, CopcHeader } from './pointcloud/copcLoader';
+export type { LazChunkDecoder, CopcHeader, CopcSource } from './pointcloud/copcLoader';
+export type { ResourceCategory } from './gpu/resourceTracker';
 export { createViewerState, reduceViewerCommand } from './api/reducer';

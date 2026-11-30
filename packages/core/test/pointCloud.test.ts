@@ -93,7 +93,7 @@ describe('COPC 1.0', () => {
     v.setUint16(30, 0xbb00, true); v.setUint16(32, 0x8800, true); v.setUint16(34, 0x2200, true);
     const entry = { depth: 0, x: 0, y: 0, z: 0, offset: 600, byteSize: 8, pointCount: 1 };
     const bounds = copcBounds(header, entry);
-    const packed = await decodeCopcChunk({ kind: 'copc', header, entry, url: 'https://fixtures.invalid/cloud' },
+    const packed = await decodeCopcChunk({ kind: 'copc', header, entry, source: { kind: 'url', url: 'https://fixtures.invalid/cloud' } },
       bounds, { decode: async () => raw });
     const [x, y, z] = quantizePoint([1002.56, 2000, 3000], bounds);
     expect([...packed]).toEqual([(x | y << 16) >>> 0, z | (8 << 16) | (4 << 24), rgba8(0xbb, 0x88, 0x22)]);

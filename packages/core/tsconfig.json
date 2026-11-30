@@ -4,6 +4,6 @@
     "lib": ["ES2022", "WebWorker"],
     "types": ["@webgpu/types"]
   },
-  "include": ["src", "test/**/*.test.ts", "vitest.config.ts"],
+  "include": ["src", "test/**/*.test.ts", "test/**/*.d.ts", "vitest.config.ts"],
   "exclude": ["src/index.ts", "src/host/createViewer.ts"]
 }

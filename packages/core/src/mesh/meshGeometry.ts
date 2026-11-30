@@ -1,4 +1,5 @@
 import type { ChunkTransform64 } from '../contracts/coordinates';
+import { SceneAssetError } from '../scene/assetError';
 import type { Bounds, Vec3 } from '../scene/streamingGeometry';
 
 export const identityMatrix = () => new Float64Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
@@ -47,6 +48,50 @@ export interface MeshPrimitive {
   colors: Uint32Array<ArrayBuffer>;
   features: Uint32Array<ArrayBuffer>;
   indices: Uint32Array<ArrayBuffer>;
+  uvs?: Float32Array<ArrayBuffer>;
+  material?: MeshMaterial;
+}
+
+export interface MeshImage {
+  bytes: Uint8Array<ArrayBuffer>;
+  mimeType?: string;
+  bitmap?: ImageBitmap;
+}
+export const MESH_TEXTURE_SIZE = 512;
+
+export function meshImages(mesh: DecodedMesh): Set<MeshImage> {
+  return new Set(mesh.primitives.flatMap(({ material }) => material?.image ? [material.image] : []));
+}
+
+export function closeMeshBitmaps(mesh: DecodedMesh): void {
+  for (const image of meshImages(mesh)) {
+    image.bitmap?.close();
+    image.bitmap = undefined;
+  }
+}
+
+export async function prepareMeshBitmaps(mesh: DecodedMesh, signal: AbortSignal): Promise<void> {
+  try {
+    for (const image of meshImages(mesh)) {
+      signal.throwIfAborted();
+      image.bitmap ??= await createImageBitmap(new Blob([image.bytes], { type: image.mimeType }), {
+        colorSpaceConversion: 'none', premultiplyAlpha: 'none',
+        resizeWidth: MESH_TEXTURE_SIZE, resizeHeight: MESH_TEXTURE_SIZE, resizeQuality: 'high',
+      });
+    }
+    signal.throwIfAborted();
+  } catch (error) {
+    closeMeshBitmaps(mesh);
+    signal.throwIfAborted();
+    throw new SceneAssetError('bad_header', 'Could not decode glTF base-color image: ' + String(error));
+  }
+}
+export interface MeshMaterial {
+  image?: MeshImage;
+  flags: number;
+  alphaCutoff: number;
+  uvOffset: [number, number];
+  uvScale: [number, number];
 }
 
 export interface DecodedMesh {
@@ -54,4 +99,7 @@ export interface DecodedMesh {
   origin: Vec3;
   bounds: Bounds;
   parts: number;
+  compression?: string[];
+  textureCount?: number;
+  warning?: string;
 }

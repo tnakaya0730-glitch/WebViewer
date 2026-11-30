@@ -2,6 +2,7 @@ import { DepthContractConstants as depth } from '../contracts/coordinates';
 import type { FeatureState } from './featureState';
 import { INDIRECT_BYTES, MESH_VERTEX_BYTES, type MeshArena, type MeshBatch } from './meshArena';
 import { pickBindGroupLayout } from '../picking/pickLayout';
+import type { MeshTextures } from './meshTextures';
 import wgsl from './mesh.wgsl?raw';
 
 export class MeshPipeline {
@@ -10,6 +11,8 @@ export class MeshPipeline {
   private readonly instanceCount = new Uint32Array(1);
   private bundle: GPURenderBundle | null = null;
   private recordCount = 0;
+  private atlasRecordCount = 0;
+  private atlasBindingDirty = false;
   private readonly dither = new Set<MeshBatch>();
   private bindGroup: GPUBindGroup | null = null;
   private reuseCount = 0;
@@ -25,12 +28,13 @@ export class MeshPipeline {
     private readonly meta: GPUBuffer,
     private readonly features: FeatureState,
     private readonly arena: MeshArena,
+    private readonly textures: MeshTextures,
   ) {
     this.instanceCounts = new Uint8Array(arena.commands.size / INDIRECT_BYTES);
   }
 
   static async create(device: GPUDevice, color: GPUTextureFormat, frame: GPUBuffer, chunks: GPUBuffer, meta: GPUBuffer,
-    features: FeatureState, arena: MeshArena): Promise<MeshPipeline> {
+    features: FeatureState, arena: MeshArena, textures: MeshTextures): Promise<MeshPipeline> {
     const module = device.createShaderModule({ label: 'Batched mesh', code: wgsl });
     const { messages } = await module.getCompilationInfo();
     const errors = messages.filter(({ type }) => type === 'error');
@@ -40,6 +44,9 @@ export class MeshPipeline {
       { binding: 1, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
       { binding: 2, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
       { binding: 3, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
+      { binding: 4, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
+      { binding: 5, visibility: GPUShaderStage.FRAGMENT, texture: { viewDimension: '2d-array' } },
+      { binding: 6, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
     ] });
     const drawLayout = device.createPipelineLayout({ bindGroupLayouts: [layout] });
     const pickLayout = device.createPipelineLayout({ bindGroupLayouts: [layout, pickBindGroupLayout(device)] });
@@ -50,19 +57,26 @@ export class MeshPipeline {
         { format: 'uint32', offset: 12, shaderLocation: 1 },
         { format: 'unorm8x4', offset: 16, shaderLocation: 2 },
         { format: 'uint32x2', offset: 20, shaderLocation: 3 },
+        { format: 'unorm16x2', offset: 28, shaderLocation: 4 },
       ] }] },
       fragment: picking ? { module, entryPoint: 'fsMeshPick', targets: [{ format: 'rg32uint' }] }
         : { module, entryPoint: 'fsMesh', constants: { DITHER: +dither }, targets: [{ format: color }] },
       depthStencil: { format: depth.format, depthWriteEnabled: true, depthCompare: depth.compare },
     });
     const [opaque, dither, pick] = await Promise.all([build(false, false), build(false, true), build(true, true)]);
-    return new MeshPipeline(device, [opaque, dither], pick, layout, color, frame, chunks, meta, features, arena);
+    return new MeshPipeline(device, [opaque, dither], pick, layout, color, frame, chunks, meta, features, arena, textures);
   }
 
   get bundleRecordCount(): number { return this.recordCount; }
+  get atlasBundleRecordCount(): number { return this.atlasRecordCount; }
   get bundleReuseRatio(): number { return this.reuseCount / Math.max(1, this.reuseCount + this.recordCount); }
 
   invalidate(): void { this.bundle = null; this.bindGroup = null; }
+
+  textureBindingChanged(): void {
+    this.atlasBindingDirty = true;
+    this.invalidate();
+  }
 
   add(batches: readonly MeshBatch[]): void {
     for (const batch of batches) this.residents.add(batch);
@@ -89,7 +103,11 @@ export class MeshPipeline {
     encoder.setIndexBuffer(this.arena.indices.buffer, 'uint32');
     this.bindGroup ??= this.device.createBindGroup({
       layout: this.layout,
-      entries: [this.frame, this.chunks, this.features.buffer, this.meta].map((buffer, binding) => ({ binding, resource: { buffer } })),
+      entries: [
+        ...[this.frame, this.chunks, this.features.buffer, this.meta, this.textures.table].map((buffer, binding) => ({ binding, resource: { buffer } })),
+        { binding: 5, resource: this.textures.textureView },
+        { binding: 6, resource: this.textures.sampler },
+      ],
     });
     encoder.setBindGroup(0, this.bindGroup);
   }
@@ -126,6 +144,10 @@ export class MeshPipeline {
       }
       this.bundle = encoder.finish();
       this.recordCount++;
+      if (this.atlasBindingDirty) {
+        this.atlasRecordCount++;
+        this.atlasBindingDirty = false;
+      }
     }
     pass.executeBundles([this.bundle]);
     return this.residents.size;

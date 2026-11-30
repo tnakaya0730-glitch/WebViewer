@@ -11,7 +11,22 @@ export type SceneMode = 'boxes' | 'points' | 'jitter' | 'zfight' | 'splats' | 's
 export type SplatSortBackend = 'gpu' | 'cpu';
 export type SplatSortKeyBits = 16 | 24 | 32;
 export type SplatShDegree = 0 | 3;
-export type AssetLoadErrorCode = 'too_large' | 'unsupported_format' | 'bad_header' | 'truncated' | 'network';
+export type AssetLoadErrorCode = 'too_large' | 'unsupported_format' | 'bad_header' | 'truncated' | 'network' | 'decoder_unavailable';
+
+export type DecoderStatus = 'available' | 'ready' | 'error';
+export interface DecoderCapabilityEntry {
+  status: DecoderStatus;
+  initMs?: number;
+  error?: string;
+}
+export interface DecoderCapabilities {
+  laz: DecoderCapabilityEntry;
+  draco: DecoderCapabilityEntry;
+  meshopt: DecoderCapabilityEntry;
+  sog: DecoderCapabilityEntry;
+}
+
+export type AssetFormat = 'ply' | 'spz' | 'sog' | 'streamed-sog' | 'copc' | 'glb' | '3dtiles';
 
 export interface AssetLoadEvent {
   layerId?: string;
@@ -26,6 +41,10 @@ export interface AssetLoadEvent {
   warning?: string;
   code?: AssetLoadErrorCode;
   message?: string;
+  format?: AssetFormat;
+  formatVersion?: string;
+  compression?: string[];
+  textureCount?: number;
 }
 
 export interface ViewerSettings {
@@ -70,6 +89,7 @@ export interface CapabilityReport {
   limits: Record<string, number>;
   timestampQuerySupported: boolean;
   preferredCanvasFormat: string;
+  decoders?: DecoderCapabilities;
 }
 
 export interface PassTimingMs {
@@ -117,6 +137,11 @@ export interface BudgetTelemetry {
   chunkTableUsed: number;
   chunkTableCapacity: number;
   arenaReallocationCount: number;
+  textureLayersUsed: number;
+  textureLayersCapacity: number;
+  externalTilesetsExpanded: number;
+  externalTilesetMaxDepth: number;
+  externalTilesetFailures: number;
 }
 
 export interface FrameTelemetry {
@@ -366,8 +391,8 @@ export interface ViewerSnapshot {
 }
 
 export type AddLayerSource =
-  | { type: 'url'; url: string }
-  | { type: 'file'; name: string; file: Blob }
+  | { type: 'url'; url: string; formatHint?: AssetFormat }
+  | { type: 'file'; name: string; file: Blob; formatHint?: AssetFormat }
   | { type: 'synthetic'; preset: 'point_octree' | 'city_hlod' | 'splats' };
 
 export type ViewerCommand = (

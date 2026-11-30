@@ -3,6 +3,16 @@ import type { Camera64 } from '../camera/camera64';
 export type Vec3 = [number, number, number];
 export interface Bounds { min: Vec3; max: Vec3 }
 export interface Sphere { center: Vec3; radius: number }
+export interface ExternalTilesetContext {
+  externalUri: string;
+  externalDepth: number;
+  ancestorUrls: string[];
+  viewerFromWorld: Float64Array<ArrayBuffer>;
+  transform: Float64Array<ArrayBuffer>;
+  refine: 'add' | 'replace';
+  id: string;
+  lodLevel: number;
+}
 export interface LodNode<T> {
   id: string;
   lodLevel: number;
@@ -12,6 +22,12 @@ export interface LodNode<T> {
   content: T | null;
   children: LodNode<T>[];
   refine?: 'add' | 'replace';
+  externalState?: 'unexpanded' | 'loading' | 'expanded' | 'failed';
+  externalUri?: string;
+  externalDepth?: number;
+  ancestorUrls?: string[];
+  externalContext?: ExternalTilesetContext;
+  formatVersion?: string;
 }
 
 export function boundsFromZUp({ min, max }: Bounds): Bounds {

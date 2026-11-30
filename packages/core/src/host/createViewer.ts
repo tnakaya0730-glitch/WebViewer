@@ -380,7 +380,7 @@ function createDecodeWorkers() {
     for (const worker of workers) worker.terminate();
   };
   try {
-    for (let i = 0; i < 2; i++) {
+    for (let i = 0; i < 3; i++) {
       const worker = new Worker(new URL('../workers/decode.worker.ts', import.meta.url), { type: 'module' });
       workers.push(worker);
       const { port1, port2 } = new MessageChannel();

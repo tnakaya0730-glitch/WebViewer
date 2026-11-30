@@ -1,5 +1,5 @@
 import { useEffect, useRef } from 'react';
-import type { CapabilityReport, FrameTelemetry, ViewerController } from '@webviewer/core';
+import type { BudgetTelemetry, CapabilityReport, DecoderCapabilities, FrameTelemetry, ViewerController } from '@webviewer/core';
 
 interface TelemetryHudProps { viewer: ViewerController; capabilities: CapabilityReport; jsHeapBytes: number | null; }
 const mb = (bytes: number) => `${(bytes / 1_048_576).toFixed(1)} MB`;
@@ -27,7 +27,12 @@ export function TelemetryHud({ viewer, capabilities, jsHeapBytes }: TelemetryHud
       const root = rootRef.current;
       if (!telemetry || !root) return;
       const settings = viewer.getSettings();
-      const budget = telemetry.budget;
+      const budget: BudgetTelemetry | null = telemetry.budget;
+      const decoderStatus = (name: keyof DecoderCapabilities) => {
+        const entry = capabilities.decoders?.[name];
+        if (!entry) return 'N/A';
+        return `${entry.status ?? 'unknown'}${entry.initMs === undefined ? '' : ` (${entry.initMs.toFixed(1)} ms)`}${entry.error ? `: ${entry.error}` : ''}`;
+      };
       const budgetData = budget ? {
         budgetPhysical: `${mb(budget.physicalBytes)} / ${mb(budget.vramBudgetBytes)}`,
         pointOccupancy: `${(budget.pointOccupancyRatio * 100).toFixed(1)}%`,
@@ -39,7 +44,9 @@ export function TelemetryHud({ viewer, capabilities, jsHeapBytes }: TelemetryHud
         bundle: `${budget.bundleRecordCount.toLocaleString()} / ${(budget.bundleReuseRatio * 100).toFixed(1)}%`,
         chunkTable: `${budget.chunkTableUsed.toLocaleString()} / ${budget.chunkTableCapacity.toLocaleString()}`,
         arenaReallocs: budget.arenaReallocationCount.toLocaleString(),
-      } : { budgetPhysical: '-', pointOccupancy: '-', meshOccupancy: '-', pointNodes: '-', meshTiles: '-', loadQueue: '-', lru: '-', bundle: '-', chunkTable: '-', arenaReallocs: '-' };
+        textureLayers: budget.textureLayersUsed === undefined || budget.textureLayersCapacity === undefined ? 'N/A' : `${budget.textureLayersUsed} / ${budget.textureLayersCapacity}`,
+        externalTilesets: budget.externalTilesetsExpanded === undefined ? 'N/A' : `${budget.externalTilesetsExpanded} expanded / depth ${budget.externalTilesetMaxDepth ?? 'N/A'} / ${budget.externalTilesetFailures ?? 0} failures`,
+      } : { budgetPhysical: '-', pointOccupancy: '-', meshOccupancy: '-', pointNodes: '-', meshTiles: '-', loadQueue: '-', lru: '-', bundle: '-', chunkTable: '-', arenaReallocs: '-', textureLayers: '-', externalTilesets: '-' };
       const data: Record<string, string> = {
         isolated: capabilities.crossOriginIsolated ? 'isolated' : 'not isolated',
         host: capabilities.hostModeActual,
@@ -76,6 +83,8 @@ export function TelemetryHud({ viewer, capabilities, jsHeapBytes }: TelemetryHud
         splatStaleness: telemetry.splat ? String(telemetry.splat.orderStalenessFrames) : '-',
         splatAsset: telemetry.splat?.loadedAssetName ?? '-',
         ...budgetData,
+        decoderLaz: decoderStatus('laz'), decoderDraco: decoderStatus('draco'),
+        decoderMeshopt: decoderStatus('meshopt'), decoderSog: decoderStatus('sog'),
       };
       for (const [key, value] of Object.entries(data)) {
         const node = root.querySelector<HTMLElement>(`[data-metric="${key}"]`);
@@ -83,6 +92,9 @@ export function TelemetryHud({ viewer, capabilities, jsHeapBytes }: TelemetryHud
       }
       const categories = root.querySelector<HTMLElement>('[data-metric="vramCategories"]');
       if (categories) categories.textContent = Object.entries(telemetry.vram.byCategory).map(([key, value]) => `${key}: ${mb(value)}`).join(' | ') || 'none';
+      const sceneTexture = root.querySelector<HTMLElement>('[data-metric="sceneTextureVram"]');
+      const sceneTextureBytes = telemetry.vram.byCategory?.['scene-texture'] ?? 0;
+      if (sceneTexture) sceneTexture.textContent = sceneTextureBytes > 0 ? mb(sceneTextureBytes) : '-';
       const canvas = sparkRef.current;
       const context = canvas?.getContext('2d');
       if (canvas && context) {
@@ -111,6 +123,7 @@ export function TelemetryHud({ viewer, capabilities, jsHeapBytes }: TelemetryHud
     <section className="hud-section"><h3>Runtime</h3><div className="metric-grid">
       <Metric label="Isolation" id="isolated" /><Metric label="Host" id="host" /><Metric label="Limits" id="limits" /><Metric label="Scheduler" id="scheduler" /><Metric label="Submits / sec" id="submits" />
     </div></section>
+    <section className="hud-section"><h3>Decoders</h3><div className="metric-grid"><Metric label="LAZ" id="decoderLaz"/><Metric label="Draco" id="decoderDraco"/><Metric label="Meshopt" id="decoderMeshopt"/><Metric label="SOG" id="decoderSog"/></div></section>
     <section className="hud-section"><h3>Adapter</h3><div className="metric-grid">
       <StaticMetric label="Vendor" value={adapter.vendor} /><StaticMetric label="Architecture" value={adapter.architecture} /><StaticMetric label="Description" value={adapter.description} />
       <StaticMetric label="Fallback adapter" value={capabilities.isFallbackAdapter ? 'Yes' : 'No'} /><StaticMetric label="timestamp-query" value={capabilities.timestampQuerySupported ? 'Supported' : 'Unavailable'} />
@@ -118,10 +131,10 @@ export function TelemetryHud({ viewer, capabilities, jsHeapBytes }: TelemetryHud
       <StaticMetric label="Features requested / enabled" value={`${capabilities.requestedFeatures.length} / ${capabilities.enabledFeatures.length}`} />
     </div></section>
     <section className="hud-section"><h3>Frame timing</h3><div className="metric-grid"><Metric label="CPU encode" id="cpu" /><Metric label="rAF interval" id="raf" /><Metric label="GPU total" id="gpu" /><Metric label="Scene pass" id="sceneGpu" /><Metric label="EDL pass" id="edlGpu" /><Metric label="Splat order" id="splatOrderGpu" /><Metric label="Splat sort" id="splatSortGpu" /><Metric label="Splat project" id="splatProjectGpu" /><Metric label="Splat raster" id="splatRasterGpu" /><Metric label="Upscale pass" id="upscaleGpu" /><Metric label="Overlay pass" id="overlayGpu" /><Metric label="p50" id="p50"/><Metric label="p95" id="p95"/><Metric label="p99" id="p99"/><Metric label="> 33 ms frames" id="slow"/></div><canvas className="sparkline" ref={sparkRef} width={260} height={44} aria-label="Recent frame time sparkline" /></section>
-    <section className="hud-section"><h3>Budget &amp; Streaming</h3><div className="metric-grid"><Metric label="Physical / Budget" id="budgetPhysical"/><Metric label="Point occupancy" id="pointOccupancy"/><Metric label="Mesh occupancy" id="meshOccupancy"/><Metric label="Point nodes / Rendered pts | Total" id="pointNodes"/><Metric label="Mesh tiles / Draws / Parts" id="meshTiles"/><Metric label="Load queue / Upload MB" id="loadQueue"/><Metric label="LRU evictions total / per sec" id="lru"/><Metric label="Bundle records / Reuse %" id="bundle"/><Metric label="ChunkTable used / capacity" id="chunkTable"/><Metric label="Arena reallocs" id="arenaReallocs"/></div></section>
+    <section className="hud-section"><h3>Budget &amp; Streaming</h3><div className="metric-grid"><Metric label="Physical / Budget" id="budgetPhysical"/><Metric label="Point occupancy" id="pointOccupancy"/><Metric label="Mesh occupancy" id="meshOccupancy"/><Metric label="Point nodes / Rendered pts | Total" id="pointNodes"/><Metric label="Mesh tiles / Draws / Parts" id="meshTiles"/><Metric label="Load queue / Upload MB" id="loadQueue"/><Metric label="LRU evictions total / per sec" id="lru"/><Metric label="Bundle records / Reuse %" id="bundle"/><Metric label="ChunkTable used / capacity" id="chunkTable"/><Metric label="Arena reallocs" id="arenaReallocs"/><Metric label="Texture atlas layers used / capacity" id="textureLayers"/><Metric label="External tilesets / max depth / failures" id="externalTilesets"/></div></section>
     <section className="hud-section"><h3>3DGS</h3><div className="metric-grid"><Metric label="Total" id="splatTotal"/><Metric label="Visible / Culled" id="splatVisible"/><Metric label="Quad area / Overdraw" id="splatArea"/><Metric label="Actual SH" id="splatSh"/><Metric label="Sort ms / Upload ms" id="splatSortUpload"/><Metric label="Sorts/sec / Skip %" id="splatRateSkip"/><Metric label="Order staleness (frames)" id="splatStaleness"/><Metric label="Loaded asset" id="splatAsset"/></div></section>
     <section className="hud-section"><h3>Workload</h3><div className="metric-grid"><Metric label="Scene" id="scene"/><Metric label="Draw calls" id="draws"/><Metric label="Vertices" id="vertices"/><Metric label="Instances" id="instances"/><Metric label="Points" id="points"/><Metric label="Canvas" id="canvas"/><Metric label="Internal" id="internal"/><Metric label="Scale" id="scale"/><Metric label="RT reallocations" id="rt"/></div></section>
-    <section className="hud-section"><h3>Memory & recovery</h3><div className="metric-grid"><Metric label="Estimated VRAM" id="vram"/><Metric label="JS heap" id="heap"/><Metric label="Uncaptured errors" id="errors"/><Metric label="Device lost" id="lost"/><Metric label="Recoveries" id="recovered"/></div><p className="submetric" data-metric="vramCategories">none</p><p className="submetric error-text" data-metric="lastError">none</p><p className="submetric" data-metric="diagnostics">none</p></section>
+    <section className="hud-section"><h3>Memory & recovery</h3><div className="metric-grid"><Metric label="Estimated VRAM" id="vram"/><Metric label="Scene textures" id="sceneTextureVram"/><Metric label="JS heap" id="heap"/><Metric label="Uncaptured errors" id="errors"/><Metric label="Device lost" id="lost"/><Metric label="Recoveries" id="recovered"/></div><p className="submetric" data-metric="vramCategories">none</p><p className="submetric error-text" data-metric="lastError">none</p><p className="submetric" data-metric="diagnostics">none</p></section>
     <div className="hud-actions"><button onClick={() => void copyCaps()}>Copy CapabilityReport JSON</button><button onClick={() => saveJson('webviewer-capabilities.json', capabilities)}>Download JSON</button></div>
   </aside>;
 }
