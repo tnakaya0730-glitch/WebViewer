@@ -1,6 +1,7 @@
-import { initialSettings, mergeSettings } from '../api/settings';
+import { initialSettings } from '../api/settings';
+import { createViewerState, mergeSnapshotPatch, reduceViewerCommand, type ViewerState } from '../api/reducer';
 import type {
-  AssetLoadEvent, BenchmarkResult, CapabilityReport, FrameTelemetry, LimitsMode, PowerPreferenceMode, RenderHostMode,
+  AssetLoadEvent, CameraStateSnapshot, CameraAnimationEndEvent, CommandResultEvent, OverlayProjectionPacket, PickResult, ViewerSnapshot, BenchmarkResult, CapabilityReport, FrameTelemetry, LimitsMode, PowerPreferenceMode, RenderHostMode,
   SceneMode, SplatShDegree, SplatSortBackend, SplatSortKeyBits, ViewerCommand, ViewerController, ViewerSettings,
 } from '../api/types';
 import { emptyCapabilities, errorMessage, type DeviceOptions } from '../gpu/device';
@@ -36,7 +37,16 @@ export interface ViewerInitOptions {
 
 interface SharedViewer {
   host: Promise<RenderHost>;
-  settings: ViewerSettings;
+  viewer: ViewerState;
+  snapshotFrame: number | null;
+  snapshotCamera: CameraStateSnapshot;
+  camera: CameraStateSnapshot;
+  cameras: Set<(value: CameraStateSnapshot) => void>;
+  snapshots: Set<(value: ViewerSnapshot) => void>;
+  picks: Set<(value: PickResult) => void>;
+  overlays: Set<(value: OverlayProjectionPacket) => void>;
+  results: Set<(value: CommandResultEvent) => void>;
+  animations: Set<(value: CameraAnimationEndEvent) => void>;
   latest: FrameTelemetry | null;
   references: number;
   telemetry: Set<(telemetry: FrameTelemetry) => void>;
@@ -55,26 +65,36 @@ export async function createViewer(options: ViewerInitOptions): Promise<ViewerCo
   const { canvas } = options;
   let shared = viewers.get(canvas);
   if (!shared) {
+    const viewer = createViewerState(initialSettings({
+      scene: options.initialScene,
+      splatCount: options.initialSplatCount,
+      splatSortBackend: options.initialSplatSortBackend,
+      splatSortKeyBits: options.initialSplatSortKeyBits,
+      splatShDegree: options.initialSplatShDegree,
+      splatSortThrottleHz: options.initialSplatSortThrottleHz,
+      pointCount: options.initialPointCount,
+      boxCount: options.initialBoxCount,
+      interactingScale: options.initialScale,
+      edlEnabled: options.initialEdlEnabled,
+      edlStrength: options.initialEdlStrength,
+      edlRadiusPx: options.initialEdlRadiusPx,
+      vramBudgetMb: options.initialVramBudgetMb,
+      pointBudget: options.initialPointBudget,
+      pointSsePx: options.initialPointSsePx,
+      tileSsePx: options.initialTileSsePx,
+      continuous: options.continuous,
+    }));
     const state: Omit<SharedViewer, 'host'> = {
-      settings: initialSettings({
-        scene: options.initialScene,
-        splatCount: options.initialSplatCount,
-        splatSortBackend: options.initialSplatSortBackend,
-        splatSortKeyBits: options.initialSplatSortKeyBits,
-        splatShDegree: options.initialSplatShDegree,
-        splatSortThrottleHz: options.initialSplatSortThrottleHz,
-        pointCount: options.initialPointCount,
-        boxCount: options.initialBoxCount,
-        interactingScale: options.initialScale,
-        edlEnabled: options.initialEdlEnabled,
-        edlStrength: options.initialEdlStrength,
-        edlRadiusPx: options.initialEdlRadiusPx,
-        vramBudgetMb: options.initialVramBudgetMb,
-        pointBudget: options.initialPointBudget,
-        pointSsePx: options.initialPointSsePx,
-        tileSsePx: options.initialTileSsePx,
-        continuous: options.continuous,
-      }),
+      viewer,
+      snapshotFrame: null,
+      snapshotCamera: viewer.snapshot.camera,
+      camera: viewer.snapshot.camera,
+      cameras: new Set(),
+      snapshots: new Set(),
+      picks: new Set(),
+      overlays: new Set(),
+      results: new Set(),
+      animations: new Set(),
       latest: null,
       references: 0,
       telemetry: new Set(),
@@ -84,7 +104,16 @@ export async function createViewer(options: ViewerInitOptions): Promise<ViewerCo
       fatalListeners: new Set(),
       fatalReason: null,
     };
-    const host = startHost(options, state.settings, {
+    const host = startHost(options, state.viewer.snapshot.settings, {
+      pickResult: (value) => { for (const listener of state.picks) listener(value); },
+      overlayProjections: (value) => { for (const listener of state.overlays) listener(value); },
+      commandResult: (value) => { for (const listener of state.results) listener(value); },
+      cameraAnimationEnd: (value) => { for (const listener of state.animations) listener(value); },
+      cameraChange: (camera) => {
+        state.camera = freezeTree(camera);
+        for (const listener of state.cameras) listener(camera);
+      },
+      snapshotPatch: (patch) => updateSnapshot(state, mergeSnapshotPatch(state.viewer, patch), patch.cameraSettled),
       telemetry: (value) => {
         state.latest = value;
         for (const listener of state.telemetry) listener(value);
@@ -135,14 +164,66 @@ export async function createViewer(options: ViewerInitOptions): Promise<ViewerCo
     subscriptions.add(unsubscribe);
     return unsubscribe;
   }
+  const pending = new Map<string, (reason: PickResult['reason']) => void>();
+  const emitResult = (event: CommandResultEvent) => { for (const listener of state.results) listener(event); };
+  const dispatch = (input: ViewerCommand) => {
+    if (disposed) return;
+    const command = withIds(input);
+    const current = command.type === 'saveBookmark' ? mergeSnapshotPatch(state.viewer, { camera: state.camera }) : state.viewer;
+    const { state: next, error } = reduceViewerCommand(current, command);
+    if (error || !host.capabilities.supported) {
+      // Phase 0 callers without a command ID surface camera focus errors in telemetry.
+      if (error && command.type === 'cameraFocusAabb' && command.commandId === undefined && host.capabilities.supported) {
+        host.dispatch(command);
+        return;
+      }
+      if (typeof command.commandId === 'string') emitResult({ commandId: command.commandId, ok: false, ...error,
+        code: error?.code ?? 'unsupported' });
+      if (command.type === 'pick') {
+        const result = { requestId: command.requestId, frameId: 0, screen: { u: command.u, v: command.v },
+          hit: false, reason: (error ? 'out_of_bounds' : 'device_lost') as PickResult['reason'] };
+        for (const listener of state.picks) listener(result);
+      }
+      if (command.type === 'goToBookmark' || command.type === 'cameraFlyTo' ||
+          command.type === 'focusLayer' || command.type === 'focusAnnotation') {
+        const requestId = ('requestId' in command ? command.requestId : command.commandId) ?? crypto.randomUUID();
+        for (const listener of state.animations) listener({ requestId, reason: 'rejected' });
+      }
+      return;
+    }
+    updateSnapshot(state, next);
+    host.dispatch(command);
+  };
   return {
     get capabilities() { return host.capabilities; },
-    dispatch(command) {
-      if (disposed) return;
-      if (command.type === 'setSettings') state.settings = mergeSettings(state.settings, command.patch);
-      host.dispatch(command);
+    dispatch,
+    getSettings: () => ({ ...state.viewer.snapshot.settings }),
+    getSnapshot: () => structuredClone({ ...state.viewer.snapshot, camera: state.camera }),
+    pick(u, v) {
+      const requestId = crypto.randomUUID();
+      const failure = (reason: PickResult['reason']): PickResult => ({ requestId, frameId: 0, screen: { u, v }, hit: false, reason });
+      if (disposed) return Promise.resolve(failure('disposed'));
+      return new Promise((resolve) => {
+        const finish = (result: PickResult) => {
+          if (!pending.delete(requestId)) return;
+          clearTimeout(timer);
+          unsubscribe();
+          resolve(result);
+        };
+        const unsubscribe = subscribe(state.picks, (result) => {
+          if (result.requestId === requestId) finish(result);
+        });
+        const timer = setTimeout(() => finish(failure('timeout')), 5500);
+        pending.set(requestId, (reason) => finish(failure(reason)));
+        dispatch({ type: 'pick', requestId, u, v });
+      });
     },
-    getSettings: () => ({ ...state.settings }),
+    onCameraChange: (listener) => subscribe(state.cameras, listener),
+    onSnapshotChange: (listener) => subscribe(state.snapshots, listener),
+    onPickResult: (listener) => subscribe(state.picks, listener),
+    onOverlayProjections: (listener) => subscribe(state.overlays, listener),
+    onCommandResult: (listener) => subscribe(state.results, listener),
+    onCameraAnimationEnd: (listener) => subscribe(state.animations, listener),
     getLatestTelemetry: () => state.latest,
     onTelemetry: (listener) => subscribe(state.telemetry, listener),
     onAssetLoad: (listener) => subscribe(state.assetLoads, listener),
@@ -161,13 +242,49 @@ export async function createViewer(options: ViewerInitOptions): Promise<ViewerCo
     dispose() {
       if (disposed) return;
       disposed = true;
+      for (const finish of pending.values()) finish('disposed');
       for (const unsubscribe of subscriptions) unsubscribe();
       if (--state.references === 0) {
         viewers.delete(canvas);
+        if (state.snapshotFrame !== null) cancelAnimationFrame(state.snapshotFrame);
         host.dispose();
       }
     },
   };
+}
+
+function withIds(command: ViewerCommand): ViewerCommand {
+  switch (command.type) {
+    case 'addLayer':
+    case 'addMeasurement':
+    case 'saveBookmark': return { ...command, id: command.id === undefined ? crypto.randomUUID() : command.id };
+    case 'addAnnotation': return command.pin ? { ...command, pin: { ...command.pin, id: command.pin.id === undefined ? crypto.randomUUID() : command.pin.id } } : command;
+    case 'goToBookmark':
+    case 'cameraFlyTo': return { ...command, requestId: command.requestId === undefined ? crypto.randomUUID() : command.requestId };
+    default: return command;
+  }
+}
+
+function freezeTree<T extends object>(value: T): T {
+  if (Object.isFrozen(value)) return value;
+  for (const child of Object.values(value)) {
+    if (child !== null && typeof child === 'object') freezeTree(child);
+  }
+  return Object.freeze(value);
+}
+
+function updateSnapshot(state: Omit<SharedViewer, 'host'>, next: ViewerState, cameraSettled = false) {
+  if (state.viewer === next && (!cameraSettled || state.snapshotCamera === state.camera)) return;
+  state.snapshotCamera = state.camera;
+  state.viewer = { ...next, snapshot: { ...next.snapshot, camera: state.camera, revision: state.viewer.snapshot.revision + 1 } };
+  if (state.snapshotFrame !== null || state.snapshots.size === 0) return;
+  state.snapshotFrame = requestAnimationFrame(() => {
+    state.snapshotFrame = null;
+    const previous = state.viewer.snapshot;
+    const snapshot = freezeTree(previous.camera === state.camera ? previous : { ...previous, camera: state.camera });
+    state.snapshotCamera = snapshot.camera;
+    for (const listener of state.snapshots) listener(snapshot);
+  });
 }
 
 async function startHost(options: ViewerInitOptions, settings: ViewerSettings, events: HostEvents): Promise<RenderHost> {
@@ -325,6 +442,12 @@ async function startWorker(
       if (data.type === 'telemetry') events.telemetry(data.telemetry);
       else if (data.type === 'assetLoad') events.assetLoad(data.event);
       else if (data.type === 'benchmark') events.benchmark(data.result);
+      else if (data.type === 'pickResult') events.pickResult(data.result);
+      else if (data.type === 'cameraChange') events.cameraChange(data.camera);
+      else if (data.type === 'snapshotPatch') events.snapshotPatch(data.patch);
+      else if (data.type === 'overlayProjections') events.overlayProjections(data.packet);
+      else if (data.type === 'commandResult') events.commandResult(data.event);
+      else if (data.type === 'cameraAnimationEnd') events.cameraAnimationEnd(data.event);
       else if (data.type === 'failed') fail(data.reason);
     });
     await waitForWorker(thread, 'attached', () => {

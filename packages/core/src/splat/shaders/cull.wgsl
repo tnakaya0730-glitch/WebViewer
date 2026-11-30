@@ -36,11 +36,12 @@ fn intersectsSidePlanes(p: vec3<f32>, chunk: Chunk, index: u32) -> bool {
 @compute @workgroup_size(256)
 fn csCullCount(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
   let page = uPageTable[activePage(group.y)];
-  let block = group.y * (uSplat.totalSlots / uSplat.pageCount / 256u) + group.x;
+  let block = activeBlock(group.y) + group.x;
   let local = group.x * 256u + lane;
+  if (group.x * 256u >= page.z) { return; }
   if (lane < 8u) { atomicStore(&votes[lane], 0u); }
   workgroupBarrier();
-  if (local < page.z) {
+  if (local < page.z && layerTable[page.x].y != 0u) {
     let index = page.y + local;
     let a = streamA[index];
     let chunk = chunkTable[page.w];
@@ -69,7 +70,10 @@ fn distanceKey(p: vec3<f32>) -> u32 {
 
 @compute @workgroup_size(256)
 fn csCompact(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
-  let block = group.y * (uSplat.totalSlots / uSplat.pageCount / 256u) + group.x;
+  let slot = activePage(group.y);
+  let page = uPageTable[slot];
+  if (group.x * 256u >= page.z) { return; }
+  let block = activeBlock(group.y) + group.x;
   let word = lane / 32u;
   let mask = maskIn[block * 8u + word];
   let bit = 1u << (lane % 32u);
@@ -77,8 +81,6 @@ fn csCompact(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_
   var offset = blockOffsets[block] + countOneBits(mask & (bit - 1u));
   for (var i = 0u; i < word; i++) { offset += countOneBits(maskIn[block * 8u + i]); }
   if (offset >= atomicLoad(&controlAndStats[15])) { return; }
-  let slot = activePage(group.y);
-  let page = uPageTable[slot];
   let local = group.x * 256u + lane;
   let a = streamA[page.y + local];
   keysA[offset] = distanceKey(cameraRelative(worldRelative(chunkTable[page.w], bitcast<vec3<f32>>(a.xyz))));

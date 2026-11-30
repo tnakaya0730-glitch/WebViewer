@@ -26,6 +26,7 @@ export interface StreamBackend<T, D, R> {
   pointCount(node: LodNode<T>): number;
   ready(): void;
   error(node: LodNode<T>, error: unknown): void;
+  geometry?(node: LodNode<T>): Pick<LodNode<T>, 'sphere' | 'error'>;
 }
 interface Entry<T, D, R> {
   node: LodNode<T>;
@@ -99,6 +100,7 @@ class PointQueue<T> {
 
 export class GlobalBudgetManager<T, D, R> {
   private roots: readonly Root<T>[] = [];
+  private retained: readonly LodNode<T>[] = [];
   private readonly entries = new Map<LodNode<T>, Entry<T, D, R>>();
   private readonly evictionTimes: number[] = [];
   private readonly draining = new Set<StreamKind>();
@@ -109,10 +111,11 @@ export class GlobalBudgetManager<T, D, R> {
 
   constructor(private readonly backend: StreamBackend<T, D, R>) {}
 
-  setRoots(roots: readonly Root<T>[]): void {
-    if (roots.length === this.roots.length &&
+  setRoots(roots: readonly Root<T>[], retained: readonly LodNode<T>[] = []): void {
+    if (retained.length === this.retained.length && retained.every((node, i) => node === this.retained[i]) && roots.length === this.roots.length &&
         roots.every(({ node, kind }, i) => node === this.roots[i]?.node && kind === this.roots[i]?.kind)) return;
-    const nodes = new Set(roots.map((root) => root.node));
+    this.retained = retained;
+    const nodes = new Set([...roots.map((root) => root.node), ...retained]);
     const removed = [...this.entries.values()].filter((entry) => !nodes.has(entry.ancestors[0] ?? entry.node))
       .sort((a, b) => b.node.lodLevel - a.node.lodLevel);
     for (const entry of removed) this.release(entry);
@@ -140,7 +143,7 @@ export class GlobalBudgetManager<T, D, R> {
     ++this.frame;
     const { desired } = this.traverse(view, pointBudget);
     for (const entry of this.entries.values()) {
-      if (desired.has(entry.node) || (entry.phase !== 'loading' && entry.phase !== 'queued')) continue;
+      if (this.retained.includes(entry.ancestors[0] ?? entry.node) || desired.has(entry.node) || (entry.phase !== 'loading' && entry.phase !== 'queued')) continue;
       this.release(entry);
       if (entry.attempts > 1) {
         // A canceled retry retains its failure history and can resume on demand.
@@ -181,7 +184,7 @@ export class GlobalBudgetManager<T, D, R> {
       (node.content === null && node.children.every(ready));
     const visitMesh = (node: LodNode<T>, ancestors: readonly LodNode<T>[],
       siblingPriority: number | null, drawAllowed: boolean) => {
-      const visible = sphereInFrustum(node.sphere, view.camera, aspect);
+      const visible = sphereInFrustum((this.backend.geometry?.(node) ?? node).sphere, view.camera, aspect);
       if (!visible && siblingPriority === null) return;
       const sse = visible ? this.sse(node, view) : 0;
       if (node.content) desired.set(node, { node, kind: 'mesh', ancestors, sse: Math.max(sse, siblingPriority ?? 0) });
@@ -203,7 +206,7 @@ export class GlobalBudgetManager<T, D, R> {
     };
     const queue = new PointQueue<T>();
     const enqueue = (node: LodNode<T>, ancestors: readonly LodNode<T>[]) => {
-      if (sphereInFrustum(node.sphere, view.camera, aspect)) {
+      if (sphereInFrustum((this.backend.geometry?.(node) ?? node).sphere, view.camera, aspect)) {
         queue.push({ kind: 'point', node, ancestors, sse: this.sse(node, view) });
       }
     };
@@ -238,7 +241,8 @@ export class GlobalBudgetManager<T, D, R> {
   }
 
   private sse(node: LodNode<T>, { camera, height }: View): number {
-    return screenSpaceError(node.error, node.sphere, camera.position, camera.near, height, camera.fovYRad);
+    const { error, sphere } = this.backend.geometry?.(node) ?? node;
+    return screenSpaceError(error, sphere, camera.position, camera.near, height, camera.fovYRad);
   }
 
   private evict(view: View, kind: StreamKind, desired: ReadonlyMap<LodNode<T>, Demand<T>>): void {
@@ -249,9 +253,9 @@ export class GlobalBudgetManager<T, D, R> {
     for (const entry of this.entries.values()) {
       if (entry.phase !== 'resident') continue;
       for (const ancestor of entry.ancestors) descendants.set(ancestor, (descendants.get(ancestor) ?? 0) + 1);
-      if (entry.kind !== kind || entry.node.lodLevel === 0 || desired.has(entry.node) ||
+      if (entry.kind !== kind || (entry.node.lodLevel === 0 && !this.retained.includes(entry.node)) || desired.has(entry.node) ||
           this.frame - entry.lastVisibleFrame < 30 || view.now - entry.lastVisibleAt < 1000) continue;
-      const sse = sphereInFrustum(entry.node.sphere, view.camera, view.width / view.height) ? this.sse(entry.node, view) : 0;
+      const sse = sphereInFrustum((this.backend.geometry?.(entry.node) ?? entry.node).sphere, view.camera, view.width / view.height) ? this.sse(entry.node, view) : 0;
       if (sse < 0.75 * this.threshold(kind, view)) ranked.push({ entry, sse });
     }
     ranked.sort((a, b) => a.entry.lastVisibleFrame - b.entry.lastVisibleFrame || a.sse - b.sse || b.entry.node.lodLevel - a.entry.node.lodLevel);

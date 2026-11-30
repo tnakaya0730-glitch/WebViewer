@@ -4,6 +4,7 @@ import { bufferUpload } from '../gpu/bufferUpload';
 import type { GpuResourceTracker } from '../gpu/resourceTracker';
 import { SceneAssetError } from '../scene/assetError';
 import { POINT_BYTES, POINT_PAGE_BYTES, POINTS_PER_PAGE } from './pointPacking';
+import { pickBindGroupLayout } from '../picking/pickLayout';
 import wgsl from './points.wgsl?raw';
 
 interface PointPage { base: number; count: number }
@@ -15,16 +16,26 @@ export class PointPipeline {
     private readonly arena: ArenaPageAllocator,
     private readonly pipeline: GPURenderPipeline,
     private readonly group: GPUBindGroup,
+    private readonly pick: GPURenderPipeline,
   ) {}
 
-  static async create(device: GPUDevice, tracker: GpuResourceTracker, frame: GPUBuffer, chunks: GPUBuffer, budgetMb: number, color: GPUTextureFormat) {
+  static async create(device: GPUDevice, tracker: GpuResourceTracker, frame: GPUBuffer, chunks: GPUBuffer, meta: GPUBuffer, budgetMb: number, color: GPUTextureFormat) {
     const module = device.createShaderModule({ label: 'Packed point quads', code: wgsl });
-    const pipeline = await device.createRenderPipelineAsync({
-      label: 'Packed point quads', layout: 'auto',
-      vertex: { module, entryPoint: 'vsPoints' },
-      fragment: { module, entryPoint: 'fsPoints', targets: [{ format: color }] },
+    const { messages } = await module.getCompilationInfo();
+    const errors = messages.filter(({ type }) => type === 'error');
+    if (errors.length) throw new Error(errors.map(({ message }) => message).join('\n'));
+    const layout = device.createBindGroupLayout({ entries: [0, 1, 2, 3].map((binding) => ({
+      binding, visibility: GPUShaderStage.VERTEX,
+      buffer: { type: binding === 0 ? 'uniform' : 'read-only-storage' },
+    })) });
+    const build = (picking: boolean) => device.createRenderPipelineAsync({
+      label: picking ? 'Point pick' : 'Packed point quads',
+      layout: device.createPipelineLayout({ bindGroupLayouts: picking ? [layout, pickBindGroupLayout(device)] : [layout] }),
+      vertex: { module, entryPoint: picking ? 'vsPointsPick' : 'vsPoints' },
+      fragment: { module, entryPoint: picking ? 'fsPointsPick' : 'fsPoints', targets: [{ format: picking ? 'rg32uint' : color }] },
       depthStencil: { format: depth.format, depthCompare: depth.compare, depthWriteEnabled: true },
     });
+    const [pipeline, pick] = await Promise.all([build(false), build(true)]);
     const arena = new ArenaPageAllocator(device, tracker, 'Packed point arena', POINT_BYTES, {
       pageElements: POINTS_PER_PAGE, category: 'scene-points',
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST, fixed: true,
@@ -33,10 +44,10 @@ export class PointPipeline {
       const bytes = Math.min(96 * 1024 * 1024 * budgetMb / 512, arenaByteLimit(device.limits));
       await arena.reserve(Math.max(1, Math.floor(bytes / POINT_PAGE_BYTES)));
       const group = device.createBindGroup({
-        layout: pipeline.getBindGroupLayout(0),
-        entries: [frame, chunks, arena.buffer].map((buffer, binding) => ({ binding, resource: { buffer } })),
+        layout,
+        entries: [frame, chunks, arena.buffer, meta].map((buffer, binding) => ({ binding, resource: { buffer } })),
       });
-      return new PointPipeline(device, arena, pipeline, group);
+      return new PointPipeline(device, arena, pipeline, group, pick);
     } catch (error) {
       arena.dispose();
       throw error;
@@ -67,10 +78,11 @@ export class PointPipeline {
     };
   }
 
-  draw(pass: GPURenderPassEncoder, batches: readonly { slot: number; batch: PointBatch }[]): number {
+  draw(pass: GPURenderPassEncoder, batches: readonly { slot: number; batch: PointBatch }[], matrix?: GPUBindGroup): number {
     if (!batches.length) return 0;
-    pass.setPipeline(this.pipeline);
+    pass.setPipeline(matrix ? this.pick : this.pipeline);
     pass.setBindGroup(0, this.group);
+    if (matrix) pass.setBindGroup(1, matrix);
     let calls = 0;
     for (const { slot, batch } of batches) for (const { base, count } of batch.pages) {
       pass.draw(6 * count, 1, 6 * base, slot);

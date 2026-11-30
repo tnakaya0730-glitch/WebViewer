@@ -67,6 +67,7 @@ export interface CpuSortData {
   streamB: Uint32Array;
   pageSlots: Uint32Array;
   pageChunks: Uint32Array;
+  pageBases?: Uint32Array;
   sharedOutput?: Uint32Array<SharedArrayBuffer>;
 }
 
@@ -80,6 +81,8 @@ export interface CpuSortView {
   l0: number;
   l1: number;
   keyBits: SplatSortKeyBits;
+  pageVisibility?: Uint8Array;
+  pageCounts?: number[];
 }
 
 export type CpuSortRequest =
@@ -126,18 +129,19 @@ export class CpuSplatSort {
     this.radix = new CpuRadixSort(words.length / 4);
   }
 
-  sort({ rows, view, near, tanX, tanY, guardband, l0, l1, keyBits }: CpuSortView): Uint32Array {
-    const { streamA, streamB, pageSlots, pageChunks } = this.data;
+  sort({ rows, view, near, tanX, tanY, guardband, l0, l1, keyBits, pageVisibility, pageCounts }: CpuSortView): Uint32Array {
+    const { streamA, streamB, pageSlots, pageChunks, pageBases } = this.data;
     const slopeX = f(tanX * guardband);
     const slopeY = f(tanY * guardband);
     const normalX = f(Math.sqrt(f(1 + f(tanX * tanX))));
     const normalY = f(Math.sqrt(f(1 + f(tanY * tanY))));
     let count = 0;
     for (let page = 0; page < pageSlots.length; page++) {
+      if (pageVisibility?.[page] === 0) continue;
       const r = pageChunks[page]! * 12;
       const maxScale = chunkLinearMaxScale(rows, r);
-      const start = page * PAGE_ELEMENTS * 4;
-      const end = Math.min(streamA.length, start + PAGE_ELEMENTS * 4);
+      const start = (pageBases?.[page] ?? page * PAGE_ELEMENTS) * 4;
+      const end = Math.min(streamA.length, start + (pageCounts?.[page] ?? PAGE_ELEMENTS) * 4);
       for (let i = start; i < end; i += 4) {
         if (!(streamA[i + 3]! >>> 24)) continue;
         const x = this.positions[i]!;

@@ -29,7 +29,8 @@ struct Chunk {
 @group(0) @binding(2) var<uniform> uPageTable: array<vec4<u32>, 4096>;
 @group(0) @binding(3) var<uniform> uActivePages: array<vec4<u32>, 1024>;
 
-fn activePage(i: u32) -> u32 { return uActivePages[i / 4u][i % 4u]; }
+fn activePage(i: u32) -> u32 { return uActivePages[i].x; }
+fn activeBlock(i: u32) -> u32 { return uActivePages[i].y; }
 fn stageIndex(group: vec3<u32>) -> u32 { return group.y * 65535u + group.x; }
 fn totalGroups(n: u32, tile: u32) -> u32 { return (n + tile - 1u) / tile; }
 
@@ -45,3 +46,5 @@ fn cameraRelative(world: vec3<f32>) -> vec3<f32> {
   let view = transpose(uFrame.view);
   return vec3(dot3(view[0].xyz, world), dot3(view[1].xyz, world), dot3(view[2].xyz, world));
 }
+
+@group(0) @binding(14) var<uniform> layerTable: array<vec4u, 256>;

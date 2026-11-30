@@ -1,4 +1,11 @@
-import { mergeSettings } from '../api/settings';
+import { createViewerState, mergeSnapshotPatch, reduceViewerCommand, type LayerLoadPatch, type ViewerState } from '../api/reducer';
+import { CameraAnimator, orbitFromPosition } from '../camera/cameraAnimator';
+import { OverlayFrame } from '../annotations/overlayMath';
+import { PickQueue } from '../picking/picker';
+import { LayerManager, type LayerData } from '../scene/layerManager';
+import { createOcclusionBoxes, createSyntheticCityHlod } from '../mesh/syntheticCityHlod';
+import { createSyntheticPointOctree } from '../pointcloud/syntheticPointOctree';
+import type { Bounds } from '../scene/layerTransform';
 import type {
   CapabilityReport, FrameTelemetry, SchedulerState, ViewerCommand, ViewerSettings,
 } from '../api/types';
@@ -10,7 +17,7 @@ import { normalizeBenchmark, OrbitBenchmark } from '../metrics/benchmark';
 import { RollingStats } from '../metrics/rollingStats';
 import { resetSyntheticCamera } from '../scene/syntheticScenes';
 import { loadSplatFile, SplatLoadError } from '../splat/loaders';
-import { isSplatScene, type SplatDataset } from '../splat/syntheticSplats';
+import { createSyntheticSplats, isSplatScene, type SplatDataset } from '../splat/syntheticSplats';
 import { RenderScheduler } from '../scheduler/renderScheduler';
 import type { HostEvents, RenderHost } from './renderHost';
 import { SceneAssetError } from '../scene/assetError';
@@ -33,9 +40,20 @@ export class RenderEngine implements RenderHost {
   private height = 1;
   private dpr = 1;
   private readonly camera = new Camera64();
+  private readonly layers = new LayerManager();
+  private readonly overlays = new OverlayFrame();
+  private viewer: ViewerState;
+  private readonly animator: CameraAnimator;
+  private readonly picks: PickQueue;
+  private readonly objectUrls = new Map<string, string>();
+  private readonly additionalLoads = new Map<string, AbortController>();
+  private readonly syntheticSplats = new Map<string, { count: number; degree: number }>();
   private readonly scheduler = new RenderScheduler();
   private readonly stats = new RollingStats();
   private benchmark: OrbitBenchmark | null = null;
+  private benchmarkLayers: LayerManager | null = null;
+  private cameraCommitAt: number | null = null;
+  private lastCameraPose: ReturnType<Camera64['snapshot']>;
   private drainingBenchmark: OrbitBenchmark | null = null;
   private readonly submitTimes: number[] = [];
   private frame: RenderedFrame | null = null;
@@ -63,12 +81,10 @@ export class RenderEngine implements RenderHost {
   private errorCount = 0;
   private lastError: string | null = null;
   private diagnostics: string[] = [];
-  private loaded: SplatDataset | null = null;
-  private assets: SceneAssets = { point: null, mesh: null };
   private featureHighlight: number | null = null;
   private readonly featureIds = new FeatureIds();
   private readonly decoder: DecodePool;
-  private readonly sceneLoads = new Map<keyof SceneAssets, AbortController>();
+  private readonly sceneLoads = new Map<'point' | 'mesh', AbortController>();
   private loadRevision = 0;
   private sortRevision = 0;
   private sortedRevision = -1;
@@ -85,6 +101,15 @@ export class RenderEngine implements RenderHost {
     this.decoder = new DecodePool(decodePorts);
     this.capabilityReport = emptyCapabilities(options);
     resetSyntheticCamera(this.camera, settings);
+    this.lastCameraPose = this.camera.snapshot();
+    this.viewer = createViewerState(settings, this.lastCameraPose);
+    this.animator = new CameraAnimator(this.camera, (event) => {
+      if (event.reason === 'completed') this.publishCamera();
+      this.events.cameraAnimationEnd(event);
+    });
+    this.picks = new PickQueue((result) => this.events.pickResult(result));
+    this.layers.sync(this.viewer);
+    this.syncPresets();
     this.scheduler.setContinuous(settings.continuous);
   }
 
@@ -99,6 +124,13 @@ export class RenderEngine implements RenderHost {
     else this.schedule();
   }
 
+  publishInitialLayers(): void {
+    for (const layer of this.viewer.snapshot.layers) {
+      const bounds = this.viewer.baseBounds[layer.id];
+      if (bounds) this.events.snapshotPatch({ layer: { id: layer.id, status: layer.status, bounds, version: this.viewer.layerVersions[layer.id] } });
+    }
+  }
+
   attach(canvas: GpuCanvasSurface): void {
     this.canvas = canvas;
     this.width = canvas.width;
@@ -111,14 +143,48 @@ export class RenderEngine implements RenderHost {
   dispatch(command: ViewerCommand): void {
     if (this.disposed) return;
     const now = performance.now();
+    const previous = command.type === 'saveBookmark' ? mergeSnapshotPatch(this.viewer, { camera: this.lastCameraPose }) : this.viewer;
+    const priorSort = this.layers.sortRevision;
+    const reduced = reduceViewerCommand(previous, command);
+    const animates = command.type === 'focusLayer' || command.type === 'focusAnnotation' ||
+      command.type === 'cameraFlyTo' || command.type === 'goToBookmark';
+    const animationId = animates
+      ? ('requestId' in command && command.requestId) || command.commandId || crypto.randomUUID()
+      : null;
+    const problem = reduced.error ?? (animates && this.benchmark
+      ? { code: 'busy' as const, message: 'Camera animation is unavailable during a benchmark.' } : undefined);
+    if (problem) {
+      if (command.type === 'cameraFocusAabb' && command.commandId === undefined) this.reportCommandError(problem.message);
+      if (command.commandId !== undefined) this.events.commandResult({ commandId: command.commandId, ok: false, ...problem });
+      if (animationId) this.events.cameraAnimationEnd({ requestId: animationId, reason: 'rejected' });
+      if (command.type === 'pick') this.events.pickResult(this.picks.failure(command, 'out_of_bounds'));
+      return;
+    }
+    this.viewer = reduced.state;
+    if (previous !== this.viewer) this.layers.sync(this.viewer);
+    for (const [id, controller] of this.additionalLoads) {
+      if (!this.viewer.snapshot.layers.some((entry) => entry.id === id)) {
+        controller.abort();
+        this.additionalLoads.delete(id);
+        this.syntheticSplats.delete(id);
+      }
+    }
+    for (const [id, url] of this.objectUrls) {
+      if (!this.viewer.snapshot.layers.some((entry) => entry.id === id)) {
+        URL.revokeObjectURL(url);
+        this.objectUrls.delete(id);
+      }
+    }
+    if (priorSort !== this.layers.sortRevision) this.sortRevision++;
     switch (command.type) {
       case 'setSettings': {
-        const next = mergeSettings(this.settings, command.patch);
+        const next = this.viewer.snapshot.settings;
         if (next.scene !== this.settings.scene ||
           (next.scene === 'jitter' && next.jitterOffsetMeters !== this.settings.jitterOffsetMeters)) {
           this.resetCamera(next);
         }
         this.settings = next;
+        this.syncPresets();
         this.sortRevision++;
         this.scheduler.setContinuous(next.continuous || this.benchmark !== null);
         this.scheduler.invalidate('settings', now);
@@ -134,14 +200,17 @@ export class RenderEngine implements RenderHost {
         }
         break;
       case 'pointerOrbit':
+        this.animator.cancel();
         this.camera.orbit(command.dx, command.dy);
         this.scheduler.invalidate('camera', now);
         break;
       case 'pointerPan':
+        this.animator.cancel();
         this.camera.pan(command.dx, command.dy, this.height / this.dpr);
         this.scheduler.invalidate('camera', now);
         break;
       case 'pointerZoom':
+        this.animator.cancel();
         this.camera.zoom(command.delta);
         this.scheduler.invalidate('camera', now);
         break;
@@ -150,18 +219,22 @@ export class RenderEngine implements RenderHost {
         this.scheduler.invalidate('camera', now);
         break;
       case 'cameraFocusAabb':
+        this.animator.cancel();
         this.camera.focusAabb(command.min, command.max, this.width / this.height);
         this.scheduler.invalidate('camera', now);
         break;
       case 'destroyDeviceForTest':
+        this.picks.failAll('device_lost');
         this.renderer?.device.destroy();
         break;
       case 'startBenchmark':
+        this.animator.cancel();
         if (!this.renderer) break;
         this.drainingBenchmark = null;
         this.benchmark = new OrbitBenchmark(
           normalizeBenchmark(command.config, this.settings), this.settings, this.capabilities, this.benchmarkCounters(),
         );
+        this.benchmarkLayers = this.benchmark.config.path === 'layers' ? this.createBenchmarkLayers(this.benchmark.settings) : null;
         if (this.loaded && isSplatScene(this.benchmark.settings.scene)) {
           this.benchmark.camera.focusAabb(this.loaded.bounds.min, this.loaded.bounds.max, this.width / this.height);
         }
@@ -171,17 +244,19 @@ export class RenderEngine implements RenderHost {
         break;
       case 'loadSplatFile':
         void this.loadAsset(command.name, command.file);
+        this.scheduler.invalidate('data', now);
         break;
       case 'loadGlbFile':
       case 'loadCopcUrl':
       case 'loadTilesetUrl':
         void this.loadSceneAsset(command);
+        this.scheduler.invalidate('data', now);
         break;
       case 'clearLoadedSceneAssets':
         for (const controller of this.sceneLoads.values()) controller.abort();
         this.sceneLoads.clear();
-        this.assets = { point: null, mesh: null };
         this.featureHighlight = null;
+        this.syncPresets();
         this.resetCamera(this.settings);
         this.sortRevision++;
         this.scheduler.invalidate('data', now);
@@ -195,29 +270,255 @@ export class RenderEngine implements RenderHost {
         break;
       case 'clearLoadedSplat':
         this.loadRevision++;
-        if (this.loaded) {
-          this.loaded = null;
+        this.syncPresets();
+        if (previous.legacy.splats) {
           if (isSplatScene(this.settings.scene)) this.resetCamera(this.settings);
           this.sortRevision++;
           this.scheduler.invalidate('data', now);
         }
         break;
+      case 'addLayer':
+        void this.loadLayer(command);
+        this.scheduler.invalidate('data', now);
+        break;
+      case 'removeLayer':
+        if (previous.legacy.splats === command.id) this.loadRevision++;
+        if (previous.legacy.points === command.id) this.sceneLoads.get('point')?.abort();
+        if (previous.legacy.mesh === command.id) this.sceneLoads.get('mesh')?.abort();
+        this.syntheticSplats.delete(command.id);
+        this.scheduler.invalidate('data', now);
+        break;
+      case 'updateLayer':
+      case 'addAnnotation':
+      case 'updateAnnotation':
+      case 'removeAnnotation':
+      case 'addMeasurement':
+      case 'removeMeasurement':
+      case 'clearMeasurements':
+        this.scheduler.invalidate('data', now);
+        break;
+      case 'pick':
+        if (!this.renderer) this.events.pickResult(this.picks.failure(command, 'device_lost'));
+        else {
+          this.picks.add(command);
+          if (this.picks.hasPending) this.scheduler.invalidate('data', now);
+        }
+        break;
+      case 'focusLayer': {
+        const entry = this.viewer.snapshot.layers.find(({ id }) => id === command.id)!;
+        this.focusBounds(entry.bounds!, command.durationMs, animationId!, now);
+        break;
+      }
+      case 'focusAnnotation': {
+        const pin = this.viewer.snapshot.annotations.find(({ id }) => id === command.id)!;
+        this.animate({ ...this.camera.snapshot(), target: pin.position }, command.durationMs, animationId!, now);
+        break;
+      }
+      case 'goToBookmark': {
+        const bookmark = this.viewer.snapshot.bookmarks.find(({ id }) => id === command.id)!;
+        this.animate(orbitFromPosition(bookmark.position, bookmark.target), command.durationMs, animationId!, now);
+        break;
+      }
+      case 'cameraFlyTo':
+        this.animate(orbitFromPosition(command.position, command.target), command.durationMs, animationId!, now);
+        break;
+      case 'saveBookmark':
+        this.events.snapshotPatch({ bookmark: this.viewer.snapshot.bookmarks.at(-1)! });
+        break;
+      case 'removeBookmark':
+        break;
       case 'cancelBenchmark':
         this.benchmark = null;
+        this.benchmarkLayers = null;
         this.drainingBenchmark = null;
         this.scheduler.setContinuous(this.settings.continuous);
         this.scheduler.invalidate('settings', now);
         break;
     }
+    this.publishCamera();
+    if (command.commandId !== undefined) this.events.commandResult({ commandId: command.commandId, ok: true });
     this.schedule();
   }
 
+  private animate(target: ReturnType<Camera64['snapshot']> | null, duration: number | undefined, id: string, now: number) {
+    if (this.animator.start(target, duration ?? 350, now, id, this.benchmark !== null)) this.scheduler.invalidate('camera', now);
+  }
+
+  private focusBounds(bounds: Bounds, duration: number | undefined, id: string, now: number) {
+    const camera = new Camera64();
+    const { yawRad, pitchRad } = this.camera.snapshot();
+    camera.setOrbit(yawRad, pitchRad);
+    camera.focusAabb(bounds.min, bounds.max, this.width / this.height);
+    this.animate(camera.snapshot(), duration, id, now);
+  }
+
+  private publishCamera() {
+    const next = this.camera.snapshot();
+    const old = this.lastCameraPose;
+    if (next.distance === old.distance && next.yawRad === old.yawRad && next.pitchRad === old.pitchRad &&
+        next.target.every((value, i) => value === old.target[i])) return;
+    this.lastCameraPose = next;
+    this.cameraCommitAt = performance.now() + 180;
+    this.events.cameraChange(next);
+  }
+
+  private settleCamera(state: SchedulerState, now: number): void {
+    if (this.cameraCommitAt === null || this.animator.active) return;
+    if (state === 'interacting' || (state === 'continuous' && now < this.cameraCommitAt)) return;
+    this.cameraCommitAt = null;
+    this.events.snapshotPatch({ cameraSettled: true });
+  }
+
+  private applyPatch(patch: Parameters<typeof mergeSnapshotPatch>[1]) {
+    if (patch.layer) patch = { ...patch, layer: { ...patch.layer, version: this.viewer.layerVersions[patch.layer.id] } };
+    this.viewer = mergeSnapshotPatch(this.viewer, patch);
+    this.layers.sync(this.viewer);
+    this.events.snapshotPatch(patch);
+  }
+
+  private setLayerData(id: string, dataset: LayerData, warning?: string, verticalDatum?: LayerLoadPatch['verticalDatum']) {
+    this.layers.setDataset(id, dataset);
+    const bounds = 'root' in dataset ? dataset.root.bounds : dataset.bounds;
+    this.applyPatch({ layer: { id, status: 'ready', bounds, verticalDatum, ...(warning ? { error: warning } : {}) } });
+  }
+
+  private presetMesh(settings: ViewerSettings): MeshNode {
+    return settings.scene === 'splats_occluded' ? createOcclusionBoxes() : createSyntheticCityHlod();
+  }
+
+  private createBenchmarkLayers(settings: ViewerSettings): LayerManager {
+    let state = createViewerState(settings);
+    const manager = new LayerManager();
+    manager.sync(state);
+    for (const layer of state.snapshot.layers) {
+      const currentPreset = this.viewer.presets[layer.kind];
+      const current = currentPreset && settings.scene === this.settings.scene ? this.layers.getDataset(currentPreset) : undefined;
+      const legacy = this.layers.getDataset(this.viewer.legacy[layer.kind] ?? '');
+      let dataset: LayerData;
+      if (layer.kind === 'splats') {
+        const compatible = current && 'pageChunks' in current && current.count === settings.splatCount &&
+          !!current.c === (settings.splatShDegree === 3);
+        dataset = legacy ?? (compatible ? current : createSyntheticSplats(settings.splatCount, settings.splatShDegree));
+      } else {
+        dataset = legacy ?? current ?? (layer.kind === 'points' ? createSyntheticPointOctree() : this.presetMesh(settings));
+      }
+      manager.setDataset(layer.id, dataset);
+      state = mergeSnapshotPatch(state, { layer: { id: layer.id, status: 'ready',
+        bounds: 'root' in dataset ? dataset.root.bounds : dataset.bounds } });
+    }
+    manager.sync(state);
+    return manager;
+  }
+
+  private syncPresets() {
+    for (const layer of this.viewer.snapshot.layers) {
+      if (layer.id !== this.viewer.presets[layer.kind] && !this.syntheticSplats.has(layer.id)) continue;
+      if (layer.kind === 'splats') {
+        const count = this.settings.splatCount, degree = this.settings.splatShDegree;
+        const existing = this.syntheticSplats.get(layer.id);
+        if (!this.layers.getDataset(layer.id) || existing?.count !== count || existing?.degree !== degree) {
+          this.syntheticSplats.set(layer.id, { count, degree });
+          this.setLayerData(layer.id, createSyntheticSplats(count, degree));
+        }
+      } else if (!this.layers.getDataset(layer.id)) {
+        this.setLayerData(layer.id, layer.kind === 'points' ? createSyntheticPointOctree()
+          : this.presetMesh(this.settings));
+      }
+    }
+  }
+
+  private async loadLayer(command: Extract<ViewerCommand, { type: 'addLayer' }>) {
+    const id = command.id!;
+    const { kind, source } = command;
+    const controller = new AbortController();
+    const { signal } = controller;
+    this.additionalLoads.set(id, controller);
+    const started = performance.now();
+    const name = source.type === 'file' ? source.name : source.type === 'url' ? source.url : source.preset;
+    try {
+      let dataset: LayerData;
+      if (source.type === 'synthetic') {
+        if (kind === 'splats') this.syntheticSplats.set(id, { count: this.settings.splatCount, degree: this.settings.splatShDegree });
+        dataset = kind === 'points' ? createSyntheticPointOctree() : kind === 'mesh' ? createSyntheticCityHlod()
+          : createSyntheticSplats(this.settings.splatCount, this.settings.splatShDegree);
+      } else if (source.type === 'file') {
+        if (kind === 'points') {
+          const url = URL.createObjectURL(source.file);
+          this.objectUrls.set(id, url);
+          dataset = await this.decoder.decode({ type: 'copc', url }, signal);
+          if (this.laz) await resolveCopcColorShift(dataset, this.laz, signal);
+        } else {
+          dataset = kind === 'splats' ? await loadSplatFile(source.name, source.file) : await this.decodeGlb(source.name, source.file, signal);
+        }
+      } else {
+        const url = new URL(source.url, this.assetBaseUrl);
+        if (kind === 'splats') {
+          const response = await fetch(url, { signal });
+          if (!response.ok) throw new SceneAssetError('network', 'Could not load the splat asset.');
+          dataset = await loadSplatFile(decodeURIComponent(url.pathname.split('/').at(-1) || ''), await response.blob());
+        } else if (kind === 'points') {
+          dataset = await this.decoder.decode({ type: 'copc', url: url.href }, signal);
+          if (this.laz) await resolveCopcColorShift(dataset, this.laz, signal);
+        } else if (/\.glb$/i.test(url.pathname)) {
+          const response = await fetch(url, { signal });
+          if (!response.ok) throw new SceneAssetError('network', 'Could not load the GLB asset.');
+          dataset = await this.decodeGlb(url.href, await response.blob(), signal, url.href);
+        } else {
+          dataset = await this.decoder.decode({ type: 'tileset', url: url.href }, signal);
+        }
+      }
+      if (this.disposed || signal.aborted) return;
+      this.setLayerData(id, dataset);
+      const bounds = this.viewer.snapshot.layers.find((entry) => entry.id === id)?.bounds;
+      if (command.focus && bounds) {
+        this.animator.cancel();
+        this.focusBounds(bounds, 350, id, performance.now());
+      }
+      this.events.assetLoad({ ok: true, name, layerId: id, legacy: false, bounds: bounds ?? undefined, parseMs: performance.now() - started });
+      this.scheduler.invalidate('data', performance.now());
+      this.schedule();
+    } catch (error) {
+      if (this.disposed || signal.aborted) return;
+      const message = errorMessage(error);
+      const url = this.objectUrls.get(id);
+      if (url) {
+        URL.revokeObjectURL(url);
+        this.objectUrls.delete(id);
+      }
+      this.applyPatch({ layer: { id, status: 'error', error: message } });
+      this.events.assetLoad({ ok: false, name, layerId: id, legacy: false, code: error instanceof SceneAssetError || error instanceof SplatLoadError ? error.code : 'bad_header', message });
+    } finally {
+      if (this.additionalLoads.get(id) === controller) this.additionalLoads.delete(id);
+    }
+  }
+
+  private async decodeGlb(name: string, file: Blob, signal: AbortSignal, tileUri = 'file:' + name): Promise<MeshNode> {
+    if (!/\.glb(?:[?#]|$)/i.test(name)) throw new SceneAssetError('unsupported_format', 'Expected a .glb file.');
+    const mesh = await this.decoder.decode({ type: 'mesh', chunk: { kind: 'file', tileUri, file },
+      bounds: { min: [0, 0, 0], max: [0, 0, 0] } }, signal);
+    return { id: tileUri, bounds: mesh.bounds, sphere: boundingSphere(mesh.bounds), lodLevel: 0, error: 0,
+      content: { kind: 'decoded', mesh, tileUri }, children: [] };
+  }
+
+  private get loaded(): SplatDataset | null {
+    const source = this.layers.getDataset(this.viewer.legacy.splats ?? '');
+    return source && 'pageChunks' in source ? source : null;
+  }
+
+  private legacyAssets(): SceneAssets {
+    const point = this.layers.getDataset(this.viewer.legacy.points ?? '');
+    const mesh = this.layers.getDataset(this.viewer.legacy.mesh ?? '');
+    return { point: point && 'root' in point ? point : null, mesh: mesh && 'children' in mesh ? mesh : null };
+  }
+
   private resetCamera(settings: ViewerSettings): void {
+    this.animator.cancel();
     resetSyntheticCamera(this.camera, settings);
     if (this.loaded && isSplatScene(settings.scene)) {
       this.camera.focusAabb(this.loaded.bounds.min, this.loaded.bounds.max, this.width / this.height);
     }
-    const bounds = this.assets.mesh?.bounds ?? this.assets.point?.root.bounds;
+    const { mesh, point } = this.legacyAssets();
+    const bounds = mesh?.bounds ?? point?.root.bounds;
     if (bounds) this.camera.focusAabb(bounds.min, bounds.max, this.width / this.height);
   }
 
@@ -233,13 +534,7 @@ export class RenderEngine implements RenderHost {
       let next: Partial<SceneAssets>;
       let warning: string | undefined;
       if (command.type === 'loadGlbFile') {
-        if (!/\.glb$/i.test(command.name)) throw new SceneAssetError('unsupported_format', 'Expected a .glb file.');
-        const tileUri = 'file:' + command.name;
-        const mesh = await this.decoder.decode({ type: 'mesh', chunk: { kind: 'file', tileUri, file: command.file },
-          bounds: { min: [0, 0, 0], max: [0, 0, 0] } }, signal);
-        const root: MeshNode = { id: tileUri, bounds: mesh.bounds, sphere: boundingSphere(mesh.bounds), lodLevel: 0, error: 0,
-          content: { kind: 'decoded', mesh, tileUri }, children: [] };
-        next = { mesh: root };
+        next = { mesh: await this.decodeGlb(command.name, command.file, signal) };
       } else {
         let url: string;
         try { url = new URL(command.url, this.assetBaseUrl).href; } catch {
@@ -255,16 +550,24 @@ export class RenderEngine implements RenderHost {
         }
       }
       if (this.disposed || signal.aborted) return;
-      this.assets = { ...this.assets, ...next };
+      const dataset = next.mesh ?? next.point;
+      const id = this.viewer.legacy[kind === 'mesh' ? 'mesh' : 'points'];
+      if (id && dataset) this.setLayerData(id, dataset);
       const bounds = next.mesh?.bounds ?? next.point?.root.bounds;
-      if (bounds) this.camera.focusAabb(bounds.min, bounds.max, this.width / this.height);
+      if (bounds) {
+        this.animator.cancel();
+        this.camera.focusAabb(bounds.min, bounds.max, this.width / this.height);
+      }
+      this.publishCamera();
       this.sortRevision++;
       this.scheduler.invalidate('data', performance.now());
       this.schedule();
-      this.events.assetLoad({ ok: true, name, bounds, warning, parseMs: performance.now() - startedAt });
+      this.events.assetLoad({ ok: true, name, layerId: id, legacy: true, bounds, warning, parseMs: performance.now() - startedAt });
     } catch (error) {
       if (!this.disposed && !signal.aborted) {
-        this.events.assetLoad({ ok: false, name, code: error instanceof SceneAssetError ? error.code : 'bad_header', message: errorMessage(error) });
+        const id = this.viewer.legacy[kind === 'mesh' ? 'mesh' : 'points'];
+        if (id) this.applyPatch({ layer: { id, status: 'error', error: errorMessage(error) } });
+        this.events.assetLoad({ ok: false, name, layerId: id, legacy: true, code: error instanceof SceneAssetError ? error.code : 'bad_header', message: errorMessage(error) });
       }
     } finally {
       if (this.sceneLoads.get(kind) === controller) this.sceneLoads.delete(kind);
@@ -277,9 +580,11 @@ export class RenderEngine implements RenderHost {
     try {
       const data = await loadSplatFile(name, file);
       if (this.disposed || revision !== this.loadRevision) return;
-      this.loaded = data;
+      const id = this.viewer.legacy.splats;
+      if (id) this.setLayerData(id, data);
       this.sortRevision++;
       if (isSplatScene(this.settings.scene)) this.resetCamera(this.settings);
+      this.publishCamera();
       this.scheduler.invalidate('data', performance.now());
       this.schedule();
       const shDegree = data.c ? 3 : 0;
@@ -288,14 +593,16 @@ export class RenderEngine implements RenderHost {
       const actual = limits ? actualShDegree(requested, data.pageChunks.length, limits) : requested;
       const downgrade = requested > actual ? 'The device arena limit reduced SH3 to SH0.' : undefined;
       this.events.assetLoad({
-        ok: true, name, splatCount: data.count, shDegree, actualShDegree: actual,
+        ok: true, name, layerId: id, legacy: true, splatCount: data.count, shDegree, actualShDegree: actual,
         parseMs: performance.now() - startedAt, bounds: data.bounds,
         warning: [data.warning, downgrade].filter(Boolean).join(' ') || undefined,
       });
     } catch (error) {
       if (this.disposed || revision !== this.loadRevision) return;
+      const id = this.viewer.legacy.splats;
+      if (id) this.applyPatch({ layer: { id, status: 'error', error: errorMessage(error) } });
       this.events.assetLoad({
-        ok: false, name, code: error instanceof SplatLoadError ? error.code : 'bad_header', message: errorMessage(error),
+        ok: false, name, layerId: id, legacy: true, code: error instanceof SplatLoadError ? error.code : 'bad_header', message: errorMessage(error),
       });
     }
   }
@@ -307,6 +614,12 @@ export class RenderEngine implements RenderHost {
 
   dispose(): void {
     this.disposed = true;
+    this.picks.failAll('disposed');
+    this.animator.cancel();
+    for (const controller of this.additionalLoads.values()) controller.abort();
+    this.additionalLoads.clear();
+    for (const url of this.objectUrls.values()) URL.revokeObjectURL(url);
+    this.objectUrls.clear();
     this.cancelScheduledFrame();
     if (this.idleReport !== null) clearTimeout(this.idleReport);
     const current = this.renderer;
@@ -341,12 +654,12 @@ export class RenderEngine implements RenderHost {
           this.scheduler.invalidate('data', performance.now());
           this.schedule();
         },
-        error: (content, error) => {
+        error: (content, error, owner) => {
           if (this.disposed) return;
           const name = content.kind === 'copc' ? content.url : 'tileUri' in content ? content.tileUri : 'Synthetic point octree';
-          this.events.assetLoad({ ok: false, name, code: error instanceof SceneAssetError ? error.code : 'bad_header', message: errorMessage(error) });
+          this.events.assetLoad({ ok: false, name, layerId: owner?.id, legacy: owner?.legacy, code: error instanceof SceneAssetError ? error.code : 'bad_header', message: errorMessage(error) });
         },
-      }, this.arenaReallocationCount);
+      }, this.arenaReallocationCount, this.overlays);
     const diagnostics: string[] = [];
     device.addEventListener('uncapturederror', (event) => {
       if (this.disposed) return;
@@ -379,6 +692,7 @@ export class RenderEngine implements RenderHost {
 
   private async recover(lost: Renderer, info: GPUDeviceLostInfo): Promise<void> {
     if (this.disposed || this.renderer !== lost) return;
+    this.picks.failAll('device_lost');
     this.lostCount++;
     this.arenaReallocationCount = lost.arenaReallocationCount;
     this.lastError = `Device lost (${info.reason})${info.message ? ': ' + info.message : ''}`;
@@ -426,6 +740,10 @@ export class RenderEngine implements RenderHost {
     this.wake = null;
     const { frame, wakeAt } = this.scheduler.plan();
     const now = performance.now();
+    if (this.animator.active && now >= this.blockedUntil) {
+      this.requestFrame();
+      return;
+    }
     if (this.blockedUntil > now || (!frame && wakeAt !== null)) {
       this.wake = setTimeout(() => {
         this.wake = null;
@@ -454,6 +772,10 @@ export class RenderEngine implements RenderHost {
     const canvas = this.canvas;
     const renderer = this.renderer;
     if (this.disposed || !canvas || !renderer) return;
+    if (this.animator.tick(now)) {
+      this.publishCamera();
+      this.scheduler.invalidate('camera', now);
+    }
     const state = this.scheduler.beginFrame(now);
     if (!state) {
       this.schedule();
@@ -467,17 +789,19 @@ export class RenderEngine implements RenderHost {
       const width = Math.min(limit, this.width);
       const height = Math.min(limit, this.height);
       const dpr = this.dpr;
-      const loaded = this.loaded;
-      const assets = this.assets;
-      const revision = this.sortRevision;
+      const manager = benchmark ? this.benchmarkLayers : this.layers;
+      const structure = (manager ?? this.layers).structureRevision;
+      const loaded = manager ? manager.splatLayers : this.loaded;
+      const assets = manager ? { point: null, mesh: null, layers: manager.streamLayers, states: manager.states } : this.legacyAssets();
       if (!renderer.isPrepared(width, height, settings, loaded, assets)) {
-        if (await renderer.prepare(width, height, settings, canvas, loaded, this.diagnostics, assets)) this.rtAllocationCount++;
+        if (await renderer.prepare(width, height, settings, canvas, loaded, this.diagnostics, assets, benchmark ? undefined : (id, truncated) => this.setTruncated(id, truncated))) this.rtAllocationCount++;
       }
       if (this.disposed || renderer !== this.renderer || benchmark !== this.benchmark) return;
-      if ((!benchmark && settings !== this.settings) || loaded !== this.loaded || assets !== this.assets) return;
+      if ((!benchmark && settings !== this.settings) || structure !== (manager ?? this.layers).structureRevision) return;
       const frameAt = performance.now();
       if (benchmark && !benchmark.beforeFrame(frameAt)) {
         this.benchmark = null;
+        this.benchmarkLayers = null;
         this.drainingBenchmark = benchmark;
         benchmark.finish(this.benchmarkCounters());
         this.scheduler.setContinuous(this.settings.continuous);
@@ -491,12 +815,16 @@ export class RenderEngine implements RenderHost {
           ? settings.interactingScale
           : settings.settledScale
       );
+      const revision = this.sortRevision;
       this.frame = renderer.render(
         benchmark?.camera ?? this.camera, settings, activeScale, frameAt, state,
         benchmark?.config.simulateInteraction === true, revision !== this.sortedRevision, assets, this.featureHighlight,
+        loaded, manager?.states, this.viewer.snapshot, this.picks, this.frameNumber + 1, dpr,
+        (packet) => this.events.overlayProjections(packet),
       );
       this.sortedRevision = revision;
       const submittedAt = performance.now();
+      this.settleCamera(state, submittedAt);
       const justRecovered = this.awaitingRecoveryFrame;
       if (justRecovered) {
         this.awaitingRecoveryFrame = false;
@@ -523,6 +851,7 @@ export class RenderEngine implements RenderHost {
       }
     } catch (error) {
       if (!this.disposed && renderer === this.renderer) {
+        renderer.abortPicks(this.picks);
         this.lastError = errorMessage(error);
         this.blockedUntil = performance.now() + 500;
         this.publish();
@@ -532,6 +861,18 @@ export class RenderEngine implements RenderHost {
       this.busy = false;
       this.schedule();
     }
+  }
+
+  private setTruncated(id: string, truncated: boolean) {
+    const layer = this.viewer.snapshot.layers.find((entry) => entry.id === id);
+    if (!layer || (layer.status === 'truncated') === truncated) return;
+    if (!truncated) {
+      this.applyPatch({ layer: { id, status: 'ready', error: undefined } });
+      return;
+    }
+    const warning = 'The splat arena reached its capacity. This layer was truncated.';
+    this.applyPatch({ layer: { id, status: 'truncated', error: warning } });
+    this.events.assetLoad({ ok: true, name: layer.name, layerId: id, legacy: this.viewer.legacy[layer.kind] === id, warning });
   }
 
   private captureTiming(

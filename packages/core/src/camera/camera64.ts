@@ -1,5 +1,7 @@
+import type { CameraStateSnapshot } from '../api/types';
+
 const MaxPitch = Math.PI / 2 - 0.001;
-const MinDistance = 0.001;
+export const MinDistance = 0.001;
 const MaxDistance = 1e9;
 const DefaultTarget = [0, 0, 0];
 
@@ -16,6 +18,11 @@ export class Camera64 {
 
   constructor() {
     this.reset();
+  }
+
+  snapshot(): CameraStateSnapshot {
+    return { target: [this.target[0]!, this.target[1]!, this.target[2]!],
+      yawRad: this.yaw, pitchRad: this.pitch, distance: this.distance, fovYDeg: 60 };
   }
 
   get near(): number {
@@ -78,9 +85,11 @@ export class Camera64 {
     const sy = Math.sin(this.yaw);
     const cy = Math.cos(this.yaw);
     const sp = Math.sin(this.pitch);
-    this.target[0] = this.target[0]! + (-dx * cy - dy * sy * sp) * metersPerPixel;
-    this.target[1] = this.target[1]! + dy * Math.cos(this.pitch) * metersPerPixel;
-    this.target[2] = this.target[2]! + (dx * sy - dy * cy * sp) * metersPerPixel;
+    const x = this.target[0]! + (-dx * cy - dy * sy * sp) * metersPerPixel;
+    const y = this.target[1]! + dy * Math.cos(this.pitch) * metersPerPixel;
+    const z = this.target[2]! + (dx * sy - dy * cy * sp) * metersPerPixel;
+    if (![x, y, z].every(Number.isFinite)) return;
+    this.target.set([x, y, z]);
     this.setOrbit(this.yaw, this.pitch);
   }
 

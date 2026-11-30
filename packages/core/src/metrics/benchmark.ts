@@ -16,6 +16,7 @@ export function normalizeBenchmark(config: BenchmarkConfig, settings: ViewerSett
   const splats = mergeSettings(settings, config);
   return {
     ...config,
+    path: config.path === 'legacy' ? 'legacy' : 'layers',
     splatCount: splats.splatCount,
     splatSortBackend: splats.splatSortBackend,
     splatSortKeyBits: splats.splatSortKeyBits,

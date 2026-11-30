@@ -8,7 +8,8 @@ import { fileURLToPath } from 'node:url';
 import { createServer } from 'vite';
 
 const coreRoot = fileURLToPath(new URL('../../', import.meta.url));
-const modes = process.env.CORE_SMOKE_MODES?.split(',') ?? ['worker', 'main', 'fallback', 'phase0b', 'phase0c'];
+const phase0cBaselines = ['point-octree-1m', 'city-hlod-50k', 'integrated-balanced', 'integrated-quality-4k'];
+const modes = process.env.CORE_SMOKE_MODES?.split(',') ?? ['worker', 'main', 'fallback', 'phase0b', 'phase0c', 'phase1a'];
 
 async function chromePath() {
   const { CHROME_PATH, LOCALAPPDATA, PATH, ProgramFiles } = process.env;
@@ -555,7 +556,7 @@ async function main() {
     assert.ok(target, 'Chrome DevTools did not expose a page.');
     cdp = await connect(target.webSocketDebuggerUrl);
     for (const mode of modes) {
-      const url = 'http://127.0.0.1:' + vitePort + '/__core_smoke__?mode=' + mode + (mode.startsWith('phase0') ? '&limits=default' : '');
+      const url = 'http://127.0.0.1:' + vitePort + '/__core_smoke__?mode=' + mode + (mode.startsWith('phase') ? '&limits=default' : '');
       const response = await fetch(url);
       assert.ok(response.ok, `Smoke test server returned HTTP ${response.status} for ${url}`);
       const navigation = await cdp.send('Page.navigate', { url });
@@ -567,9 +568,14 @@ async function main() {
         });
         return evaluation.result.value === true;
       }, mode + ' page');
+      const benchmarkBaselines = mode === 'phase1a-bench' ? await Promise.all(phase0cBaselines.map(async (name) =>
+        JSON.parse(await readFile(new URL('../../../../reports/phase-0c/bench-' + name + '.json', import.meta.url), 'utf8')))) : null;
       const evaluation = await cdp.send('Runtime.evaluate', {
         expression: mode === 'phase0c' ? "import('/test/browser/phase0c.mjs').then((module) => module.runPhase0c(" +
           JSON.stringify(Math.max(10, Number(process.env.CORE_SMOKE_ORBIT_SECONDS) || 13)) + '))'
+          : benchmarkBaselines ? "import('/test/browser/phase1a.mjs').then((module) => module.benchmarkPhase1a(" +
+            JSON.stringify(benchmarkBaselines) + '))'
+          : mode === 'phase1a' ? "import('/test/browser/phase1a.mjs').then((module) => module.runPhase1a())"
           : '(' + (mode === 'phase0b' ? runPhase0b : runInBrowser).toString() + ')(' + JSON.stringify(mode) + ')',
         awaitPromise: true, returnByValue: true,
       });

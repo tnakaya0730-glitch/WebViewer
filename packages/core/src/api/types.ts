@@ -1,3 +1,5 @@
+import type { VerticalDatumMeta } from '../contracts/coordinates';
+
 export type RenderHostMode = 'worker' | 'main';
 export type LimitsMode = 'adapter' | 'default';
 export type PowerPreferenceMode = 'low' | 'high';
@@ -12,6 +14,8 @@ export type SplatShDegree = 0 | 3;
 export type AssetLoadErrorCode = 'too_large' | 'unsupported_format' | 'bad_header' | 'truncated' | 'network';
 
 export interface AssetLoadEvent {
+  layerId?: string;
+  legacy?: boolean;
   ok: boolean;
   name: string;
   splatCount?: number;
@@ -158,6 +162,7 @@ export interface FrameTelemetry {
 }
 
 export interface BenchmarkConfig {
+  path?: 'legacy' | 'layers';
   name: 'orbit';
   scene: SceneMode;
   pointCount: number;
@@ -244,7 +249,128 @@ export interface BenchmarkResult {
   jsHeapBytes?: number | null;
 }
 
-export type ViewerCommand =
+export type CommandErrorCode = 'invalid_argument' | 'not_found' | 'busy' | 'unsupported' | 'budget_exceeded';
+export type PickFailureReason = 'cancelled' | 'device_lost' | 'disposed' | 'out_of_bounds' | 'busy' | 'timeout';
+export type LayerStatus = 'loading' | 'ready' | 'error' | 'truncated';
+
+export interface LayerTransform {
+  pivot: [number, number, number];          // ロード時 bounds 中心で固定
+  translation: [number, number, number];
+  rotationDeg: [number, number, number];    // intrinsic Y->X->Z (yaw, pitch, roll)
+  scale: number;                            // uniform [1e-3, 1e3]
+}
+
+export interface LayerState {
+  id: string;
+  name: string;
+  kind: 'points' | 'mesh' | 'splats';
+  source: 'synthetic' | 'file' | 'url';
+  status: LayerStatus;
+  error?: string;
+  visible: boolean;
+  pickable: boolean;
+  opacity: number;
+  transform: LayerTransform;
+  capabilities: { opacity: boolean; transform: boolean; pick: boolean };
+  verticalDatum?: VerticalDatumMeta;
+  bounds: { min: [number, number, number]; max: [number, number, number] } | null;
+}
+
+export interface PickResult {
+  requestId: string;
+  frameId: number;
+  screen: { u: number; v: number };
+  hit: boolean;
+  reason?: PickFailureReason;
+  kind?: 'points' | 'mesh' | 'splats';
+  layerId?: string | null;
+  featureId?: number | null;
+  featureKey?: { tileUri: string; localFeatureId: number } | null;
+  worldPosition?: [number, number, number];
+  distanceM?: number;
+  approximate?: boolean;
+}
+
+export interface AnnotationPin {
+  id: string;
+  label: string;
+  note: string;
+  color: string;
+  position: [number, number, number];       // ワールド f64（layerId != null 時は変換後を同期）
+  localPosition?: [number, number, number]; // layerId != null 時のレイヤーローカル座標
+  layerId: string | null;
+  visible: boolean;
+}
+
+export interface DistanceMeasurement {
+  id: string;
+  label: string;
+  start: [number, number, number];
+  end: [number, number, number];
+  startLayerId: string | null;
+  endLayerId: string | null;
+  startLocal?: [number, number, number];
+  endLocal?: [number, number, number];
+  distanceM: number;
+  horizontalM: number;
+  deltaYM: number;
+  approximate: boolean;
+  visible: boolean;
+}
+
+export interface CameraStateSnapshot {
+  target: [number, number, number];
+  yawRad: number;
+  pitchRad: number;
+  distance: number;
+  fovYDeg: number;
+}
+
+export interface CameraBookmark {
+  id: string;
+  name: string;
+  position: [number, number, number];
+  target: [number, number, number];
+  fovYDeg: number;
+}
+
+export interface OverlayProjectionPacket {
+  frameId: number;
+  ids: Uint32Array;                         // snapshot 上のピン/計測への数値インデックスまたはハッシュ ID
+  keys: string[];                           // 静的キー参照（id 解決用）
+  uvFlags: Float32Array;                    // stride 3: [u, v, flags] (bit0=visible, bit1=behind, bit2=offscreen)
+}
+
+export interface CommandResultEvent {
+  commandId: string;
+  ok: boolean;
+  code?: CommandErrorCode;
+  message?: string;
+}
+
+export interface CameraAnimationEndEvent {
+  requestId: string;
+  reason: 'completed' | 'cancelled' | 'rejected';
+}
+
+export interface ViewerSnapshot {
+  schemaVersion: 1;
+  revision: number;
+  coordinateSystem: 'viewer-y-up-meters';
+  camera: CameraStateSnapshot;
+  settings: ViewerSettings;
+  layers: LayerState[];
+  annotations: AnnotationPin[];
+  measurements: DistanceMeasurement[];
+  bookmarks: CameraBookmark[];
+}
+
+export type AddLayerSource =
+  | { type: 'url'; url: string }
+  | { type: 'file'; name: string; file: Blob }
+  | { type: 'synthetic'; preset: 'point_octree' | 'city_hlod' | 'splats' };
+
+export type ViewerCommand = (
   | { type: 'setSettings'; patch: Partial<ViewerSettings> }
   | { type: 'resize'; width: number; height: number; dpr: number }
   | { type: 'pointerOrbit'; dx: number; dy: number }
@@ -261,7 +387,24 @@ export type ViewerCommand =
   | { type: 'loadCopcUrl'; url: string }
   | { type: 'loadTilesetUrl'; url: string }
   | { type: 'clearLoadedSceneAssets' }
-  | { type: 'setFeatureHighlight'; featureId: number | null };
+  | { type: 'setFeatureHighlight'; featureId: number | null }
+  | { type: 'addLayer'; commandId?: string; id?: string; kind: 'points' | 'mesh' | 'splats'; name?: string; source: AddLayerSource; focus?: boolean }
+  | { type: 'updateLayer'; commandId?: string; id: string; patch: { visible?: boolean; pickable?: boolean; opacity?: number; name?: string; transform?: Partial<Pick<LayerTransform, 'translation' | 'rotationDeg' | 'scale'>> } }
+  | { type: 'removeLayer'; commandId?: string; id: string }
+  | { type: 'focusLayer'; commandId?: string; id: string; durationMs?: number }
+  | { type: 'pick'; commandId?: string; requestId: string; u: number; v: number }
+  | { type: 'addAnnotation'; commandId?: string; pin: { id?: string; label: string; note?: string; color?: string; position: [number, number, number]; layerId?: string | null; visible?: boolean } }
+  | { type: 'updateAnnotation'; commandId?: string; id: string; patch: { label?: string; note?: string; color?: string; position?: [number, number, number]; visible?: boolean } }
+  | { type: 'removeAnnotation'; commandId?: string; id: string }
+  | { type: 'focusAnnotation'; commandId?: string; id: string; durationMs?: number }
+  | { type: 'addMeasurement'; commandId?: string; id?: string; label?: string; start: [number, number, number]; end: [number, number, number]; startLayerId?: string | null; endLayerId?: string | null; approximate?: boolean }
+  | { type: 'removeMeasurement'; commandId?: string; id: string }
+  | { type: 'clearMeasurements'; commandId?: string }
+  | { type: 'saveBookmark'; commandId?: string; id?: string; name: string }
+  | { type: 'goToBookmark'; commandId?: string; id: string; durationMs?: number; requestId?: string }
+  | { type: 'removeBookmark'; commandId?: string; id: string }
+  | { type: 'cameraFlyTo'; commandId?: string; requestId?: string; position: [number, number, number]; target: [number, number, number]; durationMs?: number }
+) & { commandId?: string };
 
 export interface ViewerController {
   readonly capabilities: CapabilityReport;
@@ -274,4 +417,12 @@ export interface ViewerController {
   onAssetLoad(listener: (event: AssetLoadEvent) => void): () => void;
   onFatal(listener: (reason: string) => void): () => void;
   dispose(): void;
+  getSnapshot(): ViewerSnapshot;
+  pick(u: number, v: number): Promise<PickResult>;
+  onCameraChange(listener: (camera: CameraStateSnapshot) => void): () => void;
+  onSnapshotChange(listener: (snapshot: ViewerSnapshot) => void): () => void;
+  onPickResult(listener: (result: PickResult) => void): () => void;
+  onOverlayProjections(listener: (packet: OverlayProjectionPacket) => void): () => void;
+  onCommandResult(listener: (event: CommandResultEvent) => void): () => void;
+  onCameraAnimationEnd(listener: (event: CameraAnimationEndEvent) => void): () => void;
 }

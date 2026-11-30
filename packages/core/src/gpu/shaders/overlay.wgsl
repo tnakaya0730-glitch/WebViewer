@@ -55,3 +55,63 @@ fn fsOverlay(input: OverlayVertex) -> @location(0) vec4f {
   }
   return vec4f(input.color, 1);
 }
+struct AnnotationInstance {
+  a: vec4f,
+  b: vec4f,
+  color: vec4f,
+}
+@group(0) @binding(3) var<storage, read> decorations: array<AnnotationInstance>;
+
+struct DecorationVertex {
+  @builtin(position) position: vec4f,
+  @location(0) coord: vec2f,
+  @location(1) @interpolate(flat) color: vec4f,
+  @location(2) @interpolate(flat) shape: u32,
+}
+
+fn annotationGhost(clip: vec4f) -> f32 {
+  let size = vec2i(frame.resolution.zw);
+  let uv = clip.xy / clip.w * vec2f(0.5, -0.5) + 0.5;
+  let anchor = vec2i(floor(uv * vec2f(size)));
+  let threshold = clip.z / clip.w * 1.0001;
+  for (var y = -1; y <= 1; y++) {
+    for (var x = -1; x <= 1; x++) {
+      let pixel = anchor + vec2i(x, y);
+      if (any(pixel < vec2i(0)) || any(pixel >= size)) { return 1.0; }
+      if (textureLoad(depthTexture, pixel, 0) <= threshold) { return 1.0; }
+    }
+  }
+  return 0.35;
+}
+
+@vertex
+fn vsDecoration(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> DecorationVertex {
+  let item = decorations[instance];
+  let corner = vec2f(f32(vertex & 1u) * 2.0 - 1.0, f32(vertex >> 1u) * 2.0 - 1.0);
+  let a = frame.projection * vec4f(item.a.xyz, 1);
+  if (item.a.w == 0.0) {
+    let offset = corner * (item.b.w + 1.0) * 2.0 / frame.resolution.xy;
+    let position = vec4f(a.xy + offset * a.w, a.zw);
+    return DecorationVertex(position, corner * (item.b.w + 1.0) / item.b.w,
+      vec4f(item.color.rgb, annotationGhost(a)), 0u);
+  }
+  let b = frame.projection * vec4f(item.b.xyz, 1);
+  let delta = (b.xy / b.w - a.xy / a.w) * frame.resolution.xy;
+  let ortho = vec2f(-delta.y, delta.x) * inverseSqrt(max(dot(delta, delta), 1e-8));
+  let endpoint = select(a, b, corner.x > 0.0);
+  let offset = ortho * corner.y * item.b.w * 2.0 / frame.resolution.xy;
+  return DecorationVertex(vec4f(endpoint.xy + offset * endpoint.w, endpoint.zw), corner, item.color, 1u);
+}
+
+@fragment
+fn fsDecoration(input: DecorationVertex) -> @location(0) vec4f {
+  let d = length(input.coord);
+  let aa = max(fwidth(d), 0.001);
+  if (input.shape == 0u) {
+    return vec4f(input.color.rgb, input.color.a * (1.0 - smoothstep(1.0 - aa, 1.0 + aa, d)));
+  }
+  let size = frame.resolution.zw;
+  let pixel = vec2i(clamp(input.position.xy * size / frame.resolution.xy, vec2f(0), size - 1.0));
+  let sceneDepth = textureLoad(depthTexture, pixel, 0);
+  return vec4f(input.color.rgb, select(1.0, 0.35, sceneDepth > input.position.z * 1.0001));
+}
