@@ -18,7 +18,7 @@
   - `rot: u32`（4B：正規化クォータニオンの smallest-three `2-10-10-10` パック）
   - `scaleXY: u32`（4B：`pack2x16float` による log-scale X, Y）
   - `scaleZ_shIdx: u32`（4B：下位 16bit = f16 log-scale Z、上位 16bit = u16 SH codebook index）
-  - `flags: u32`（4B：chunkId / LOD レベル / レイヤー bit / 選択状態）
+  - `flags: u32`（4B：chunkId / LOD レベル / 選択状態。※複数 3DGS レイヤー識別子 `layerSlot` はページ単位で `uPageTable[slot].x` に格納し、Stream B `flags` と二重管理しない）
 - **Stream C（オプション — SH 高次成分 SH1〜SH3）**
   - **方式 a（PLY / SPZ 由来）**：`u8 × 45` を 48B ストライドで保持
   - **方式 b（SOG 由来）**：Stream B の `u16` codebook index ＋ 共有 codebook バッファ
