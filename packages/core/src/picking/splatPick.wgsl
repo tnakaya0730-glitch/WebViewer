@@ -25,15 +25,17 @@ fn logTransmission(i: u32, dOpaque: f32) -> f32 {
   let z = bitcast<f32>(projected[start + 2u]);
   if (z <= dOpaque) { return 0.0; }
   let axis = unpack2x16float(projected[start + 3u]);
-  let minorCutoff = unpack2x16float(projected[start + 4u]);
+  let word4 = projected[start + 4u];
+  let minor = unpack2x16float(word4).x;
+  let cut = vec2(f32((word4 >> 16u) & 255u), f32((word4 >> 24u) & 255u)) * (MAX_SPLAT_CUTOFF / 255.0);
   let axisSq = dot(axis, axis);
-  if (axisSq == 0.0 || minorCutoff.x == 0.0) { return 0.0; }
+  if (axisSq == 0.0 || minor == 0.0) { return 0.0; }
   let center = vec2f(bitcast<f32>(projected[start]), bitcast<f32>(projected[start + 1u]));
   let ndc = ((vec2f(probe.pixel) + 0.5) / vec2f(probe.size) * 2.0 - 1.0) * vec2f(1.0, -1.0);
   let delta = (ndc - center) * vec2f(probe.size) * 0.5;
-  let uv = vec2f(dot(delta, axis) / axisSq, dot(delta, vec2f(-axis.y, axis.x)) / (sqrt(axisSq) * minorCutoff.x));
+  let uv = vec2f(dot(delta, axis) / axisSq, dot(delta, vec2f(-axis.y, axis.x)) / (sqrt(axisSq) * minor));
   if (any(abs(uv) > vec2f(1.0))) { return 0.0; }
-  let local = uv * minorCutoff.y;
+  let local = uv * cut;
   let a = unpack4x8unorm(projected[start + 5u]).a;
   let alpha = min(0.99, a * exp(-0.5 * dot(local, local)));
   if (alpha < 1.0 / 255.0) { return 0.0; }

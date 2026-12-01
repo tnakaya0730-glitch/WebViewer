@@ -2,6 +2,7 @@ import type { PickFailureReason, PickResult, ViewerCommand } from '../api/types'
 import { MAX_STATIC_SCAN_ELEMENTS } from '../gpu/arenaAllocator';
 import type { GpuResourceTracker } from '../gpu/resourceTracker';
 import { computePipelines } from '../splat/gpuRadixSort';
+import { PROJECTED_SPLAT_WGSL } from '../splat/splatPacking';
 import type { SplatPipeline } from '../splat/splatPipeline';
 import { chooseDepth, pickMatrix, pickPixel, unprojectPixel, type FrameSnapshot } from './pickingMath';
 import { pickBindGroupLayout } from './pickLayout';
@@ -99,7 +100,7 @@ export class Picker {
   ) {}
 
   static async create(device: GPUDevice, tracker: GpuResourceTracker, diagnostics: string[]): Promise<Picker> {
-    const pipelines = await computePipelines(device, probeShader + '\n' + splatShader, entries, diagnostics);
+    const pipelines = await computePipelines(device, PROJECTED_SPLAT_WGSL + probeShader + '\n' + splatShader, entries, diagnostics);
     const buffer = (label: string, size: number, usage: GPUBufferUsageFlags) =>
       tracker.createBuffer({ label, size, usage }, 'pick');
     const texture = (label: string, format: GPUTextureFormat, usage: GPUTextureUsageFlags, bytes: number) =>

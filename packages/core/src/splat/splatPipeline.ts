@@ -12,7 +12,7 @@ import {
   bufferGroup, computePipelines, CONTROL_BYTES, DRAW_OFFSET, GpuRadixSort, makeArguments, shaderModule,
   SPLAT_TILE, STATS_OFFSET, workBuffer, type RadixWork,
 } from './gpuRadixSort';
-import { PROJECTED_SPLAT } from './splatPacking';
+import { PROJECTED_SPLAT, PROJECTED_SPLAT_WGSL } from './splatPacking';
 import { createSyntheticSplats, type SplatDataset } from './syntheticSplats';
 import { SplatStreaming } from './splatStreaming';
 import {
@@ -208,8 +208,8 @@ export class SplatPipeline {
       GpuRadixSort.create(device, tracker, diagnostics),
       computePipelines(device, cullShader, ['csCullCount', 'csCompact'], diagnostics),
       computePipelines(device, common + scan + blockScan, ['csScanBlocks', 'csScanSuper', 'csAddSuper'], diagnostics),
-      computePipelines(device, common + project, projectEntries, diagnostics),
-      shaderModule(device, 'splatRaster', common + raster, diagnostics),
+      computePipelines(device, PROJECTED_SPLAT_WGSL + common + project, projectEntries, diagnostics),
+      shaderModule(device, 'splatRaster', PROJECTED_SPLAT_WGSL + common + raster, diagnostics),
     ]);
     const blend = { operation: 'add', srcFactor: 'one', dstFactor: 'one-minus-src-alpha' } as const;
     const rasterPipeline = await device.createRenderPipelineAsync({
@@ -922,7 +922,8 @@ export class SplatPipeline {
     this.frameData.set(view);
     this.frameData.set([width, height, width / (2 * tanX), height / (2 * tanY), tanX, tanY, near, 0], 16);
     this.uniformWords.set([state.logicalSlots.length, state.blocks * SPLAT_TILE, settings.splatSortKeyBits, state.splitPage * PAGE_ELEMENTS]);
-    this.uniformFloats.set([l0, l1, guardband, Math.max(width, height) * 0.5], 4);
+    // Even at twice the viewport size, an offscreen center near this cap can clip a splat with sigma much larger than the cap.
+    this.uniformFloats.set([l0, l1, guardband, Math.min(Math.max(width, height) * 2, 32768)], 4);
     const { rows } = state;
     const cameraMoved = state.cameraPosition.some((value, i) => value !== camera.position[i]);
     if (cameraMoved) state.cameraPosition.set(camera.position);

@@ -3,8 +3,10 @@ export type Quaternion = [number, number, number, number];
 
 export const SH_DC = 0.28209479177387814;
 export const ANTIALIASED = 1;
+export const MAX_SPLAT_CUTOFF = 3.35;
+export const PROJECTED_SPLAT_WGSL = `const MAX_SPLAT_CUTOFF: f32 = ${MAX_SPLAT_CUTOFF};\n`;
 export const PROJECTED_SPLAT = {
-  stride: 24, centerX: 0, centerY: 4, depth: 8, majorAxis: 12, minorRadius: 16, cutoff: 18, rgba: 20,
+  stride: 24, centerX: 0, centerY: 4, depth: 8, majorAxis: 12, minorRadius: 16, cutMajor: 18, cutMinor: 19, rgba: 20,
 } as const;
 
 const scratch = new Float32Array(1);
@@ -174,7 +176,7 @@ export function readStreamC(bytes: Uint8Array, index: number): Float32Array {
 }
 
 export function writeProjectedSplat(
-  view: DataView, index: number, center: Vec3, major: [number, number], minor: number, cutoff: number, rgba: number,
+  view: DataView, index: number, center: Vec3, major: [number, number], minor: number, cut: [number, number], rgba: number,
 ): void {
   const o = index * PROJECTED_SPLAT.stride;
   view.setFloat32(o + PROJECTED_SPLAT.centerX, center[0], true);
@@ -183,6 +185,8 @@ export function writeProjectedSplat(
   view.setUint16(o + PROJECTED_SPLAT.majorAxis, encodeF16(major[0]), true);
   view.setUint16(o + PROJECTED_SPLAT.majorAxis + 2, encodeF16(major[1]), true);
   view.setUint16(o + PROJECTED_SPLAT.minorRadius, encodeF16(minor), true);
-  view.setUint16(o + PROJECTED_SPLAT.cutoff, encodeF16(cutoff), true);
+  const packCutoff = (value: number) => Math.ceil(Math.min(1, Math.max(0, value / MAX_SPLAT_CUTOFF)) * 255);
+  view.setUint8(o + PROJECTED_SPLAT.cutMajor, packCutoff(cut[0]));
+  view.setUint8(o + PROJECTED_SPLAT.cutMinor, packCutoff(cut[1]));
   view.setUint32(o + PROJECTED_SPLAT.rgba, rgba, true);
 }

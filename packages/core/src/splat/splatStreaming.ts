@@ -18,6 +18,10 @@ interface Branch {
   readonly selfCut: Branch[];
   transform?: LayerState['transform'];
   sphere: Sphere;
+  visible: boolean;
+  sse: number;
+  ownPriority: number;
+  subtreePriority: number;
   selected: boolean;
   activeBelow: number;
   used: number;
@@ -76,17 +80,24 @@ function sameCut(a: readonly Branch[], b: readonly Branch[]): boolean {
   return a.length === b.length && a.every((entry, i) => entry === b[i]);
 }
 
-function refinementPriority(sse: number, sphere: Sphere, camera: Camera64): number {
+export function refinementPriority(sse: number, sphere: Sphere, camera: Camera64): number {
   const forward = camera.forwardDepth(sphere.center);
   const distance = Math.hypot(sphere.center[0] - camera.position[0]!, sphere.center[1] - camera.position[1]!,
     sphere.center[2] - camera.position[2]!);
   const lateral = Math.sqrt(Math.max(0, (distance - forward) * (distance + forward)));
-  const angle = Math.max(0, lateral - sphere.radius * 0.5) / Math.max(forward, camera.near);
-  const focus = Math.max(0, Math.hypot(sphere.center[0] - camera.target[0]!, sphere.center[1] - camera.target[1]!,
-    sphere.center[2] - camera.target[2]!) - sphere.radius) / camera.orbitDistance;
+  const orbitScale = Math.max(camera.orbitDistance, camera.near);
+  const focusRadius = Math.min(sphere.radius, orbitScale * 2);
+  const distToTarget = Math.hypot(sphere.center[0] - camera.target[0]!, sphere.center[1] - camera.target[1]!,
+    sphere.center[2] - camera.target[2]!);
+  const focus = Math.max(0, distToTarget - focusRadius) / orbitScale;
+  const angleRadius = Math.min(sphere.radius * 0.5, orbitScale);
+  const angleDenom = Math.max(forward, Math.min(sphere.radius, orbitScale), camera.near);
+  const angle = Math.max(0, lateral - angleRadius) / angleDenom;
+  const oversize = Math.max(0, sphere.radius / (orbitScale * 3) - 1);
+  const behind = Math.max(0, -forward) / (Math.abs(forward) + orbitScale);
   // SSE controls eligibility. Prefer detail near the center of the view and the orbit target when space is limited.
   const errorWeight = 1 + Math.min(1, sse / (4 * refineSse)) * 0.25;
-  return errorWeight / (1 + 48 * angle ** 2 + 8 * focus ** 2);
+  return errorWeight / (1 + 48 * angle ** 2 + 8 * focus ** 2 + 8 * oversize ** 2 + 4 * behind ** 2);
 }
 
 export class SplatStreaming {
@@ -141,7 +152,8 @@ export class SplatStreaming {
         continue;
       }
       const branch: Branch = { node, layer, parent, children: [], selected: false,
-        selfCut: [], sphere: node.sphere, activeBelow: 0, used: 0, failed: false, failures: 0,
+        selfCut: [], sphere: node.sphere, visible: false, sse: 0, ownPriority: 0, subtreePriority: 0,
+        activeBelow: 0, used: 0, failed: false, failures: 0,
         lastRefineFrame: -Infinity, budgetBlocked: false, pages: [] };
       branch.selfCut.push(branch);
       branches.push(branch);
@@ -173,21 +185,28 @@ export class SplatStreaming {
     this.budgetCapped = this.remainingDetail = this.visibleLayer = false;
     let rootPages = 0;
     for (const root of this.roots) {
-      if (layers?.get(root.layer.layerSlot)?.visible !== false) rootPages += root.node.pages;
+      const layer = layers?.get(root.layer.layerSlot);
+      if (layer?.visible === false) continue;
+      this.visibleLayer = true;
+      rootPages += root.node.pages;
+      this.updatePriorities(root, camera, height, aspect, layer?.transform);
     }
     this.keepCoarseRoots = rootPages <= Math.floor(this.availablePlannerPages / 2);
     for (const root of this.roots) {
       const layer = layers?.get(root.layer.layerSlot);
-      if (layer?.visible !== false) this.visibleLayer = true;
-      this.visit(root, camera, height, aspect, layer);
+      this.visit(root, camera, aspect, layer);
     }
     // Cover visible roots first, then keep viable requests in each priority tier.
     this.proposals.sort((a, b) => Number(b.rootCoverage) - Number(a.rootCoverage) ||
       Number(a.budgetFill) - Number(b.budgetFill) || Number(b.retained) - Number(a.retained) || b.priority - a.priority);
     let { needed, budgetPressure } = this.admitTransitions();
-    if (!this.admitted.length && budgetPressure) {
-      if (this.proposeBudgetCoarsening(budgetPressure)) needed = this.admitTransitions().needed;
-      else if (this.proposals.at(-1)?.budgetFill) needed = this.admitTransitions(true).needed;
+    if (budgetPressure) {
+      const { priority } = budgetPressure;
+      // A ready donor can release only part of the deficit while other donors
+      // still decode. Keep making room before lower-priority cuts can refill it.
+      const makingProgress = this.admitted.some((candidate) => !candidate.budgetFill && candidate.priority >= priority);
+      if (!makingProgress && this.proposeBudgetCoarsening(budgetPressure)) needed = this.admitTransitions().needed;
+      else if (!this.admitted.length && this.proposals.at(-1)?.budgetFill) needed = this.admitTransitions(true).needed;
     }
     for (const branch of this.previousDemand) {
       if (this.demand.has(branch)) continue;
@@ -291,18 +310,34 @@ export class SplatStreaming {
     return node.alwaysVisible === true || sphereInFrustum(branch.sphere, camera, aspect, extentScale);
   }
 
-  private targetCut(branch: Branch, visible: Branch[], threshold: number, camera: Camera64,
-    height: number, aspect: number, transform?: LayerState['transform']): readonly Branch[] {
+  private updatePriorities(branch: Branch, camera: Camera64, height: number, aspect: number,
+    transform?: LayerState['transform']): void {
+    branch.visible = this.inView(branch, camera, aspect, transform);
+    if (!branch.visible) return;
+    branch.sse = screenSpaceError(branch.node.error * (transform?.scale ?? 1), branch.sphere, camera.position,
+      camera.near, height, camera.fovYRad);
+    branch.ownPriority = refinementPriority(branch.sse, branch.sphere, camera);
+    // Reserve a path to focused descendants even when an ancestor's bounds are oversized.
+    branch.subtreePriority = branch.ownPriority;
+    // A coarse fallback below the refinement threshold needs no inactive descendants.
+    // Failed or oversized fallbacks still need priorities for their finer coverage.
+    if (!branch.activeBelow && branch.sse < fillCoarsenSse &&
+        !branch.failed && branch.node.pages <= this.availablePlannerPages) return;
+    for (const child of branch.children) {
+      this.updatePriorities(child, camera, height, aspect, transform);
+      if (child.visible && !child.failed) branch.subtreePriority = Math.max(branch.subtreePriority, child.subtreePriority);
+    }
+  }
+
+  private targetCut(branch: Branch, visible: Branch[], threshold: number): readonly Branch[] {
     let pages = visible.reduce((sum, child) => sum + child.node.pages, 0);
     const pageLimit = Math.min(this.headroom, this.availablePlannerPages - this.activeCount + branch.node.pages);
     if (branch.budgetBlocked || pages > pageLimit || visible.length > maxJumpBranches) return visible;
     const cut = visible.slice();
     const descend = (entry: Branch, depth: number) => {
       if (depth >= maxJumpLevels || entry.failed || !entry.children.length) return;
-      const sse = screenSpaceError(entry.node.error * (transform?.scale ?? 1), entry.sphere, camera.position,
-        camera.near, height, camera.fovYRad);
-      if (sse < threshold) return;
-      const children = entry.children.filter((child) => this.inView(child, camera, aspect, transform));
+      if (entry.sse < threshold) return;
+      const children = entry.children.filter((child) => child.visible);
       if (!children.length || children.some((child) => child.failed) || cut.length - 1 + children.length > maxJumpBranches) return;
       const nextPages = pages - entry.node.pages + children.reduce((sum, child) => sum + child.node.pages, 0);
       if (nextPages > pageLimit) return;
@@ -314,7 +349,7 @@ export class SplatStreaming {
     return cut;
   }
 
-  private visit(branch: Branch, camera: Camera64, height: number, aspect: number, layer?: LayerState,
+  private visit(branch: Branch, camera: Camera64, aspect: number, layer?: LayerState,
     retainGuard = true): CutCost | undefined {
     const { node, selected, children, activeBelow } = branch;
     const transform = layer?.transform;
@@ -322,7 +357,7 @@ export class SplatStreaming {
       if (activeBelow) this.consider(branch, emptyCut, 1e12, true);
       return;
     }
-    if (!this.inView(branch, camera, aspect, transform)) {
+    if (!branch.visible) {
       if (!activeBelow || (retainGuard && this.inView(branch, camera, aspect, transform, frustumGuard))) return;
       if (!branch.parent && this.keepCoarseRoots && !branch.failed) {
         if (!selected) this.consider(branch, branch.selfCut, -1);
@@ -335,33 +370,33 @@ export class SplatStreaming {
     if (!selected && !activeBelow && (branch.failed || !selfFits)) {
       this.remainingDetail = true;
       if (!branch.failed) this.budgetCapped = true;
-      for (const child of children) this.visit(child, camera, height, aspect, layer, retainGuard);
+      for (const child of children) this.visit(child, camera, aspect, layer, retainGuard);
       return;
     }
-    const sse = screenSpaceError(node.error * (transform?.scale ?? 1), branch.sphere, camera.position, camera.near, height, camera.fovYRad);
+    const { sse } = branch;
     const prior = this.admitted.find((entry) => entry.branch === branch);
     if (selected) {
       branch.used = this.frame;
-      const visible = children.filter((child) => this.inView(child, camera, aspect, transform));
+      const visible = children.filter((child) => child.visible);
       if (visible.length) {
         this.remainingDetail = true;
         const highPriority = sse >= (prior?.refinement && !prior.budgetFill ? coarsenSse : refineSse);
         if (highPriority || sse >= (prior?.refinement ? fillCoarsenSse : fillRefineSse)) {
           // Finish an admitted single-level step, including one used after a jump hit the budget limit.
           const cut = prior?.refinement && sameCut(prior.incoming, visible) ? visible
-            : this.targetCut(branch, visible, highPriority ? refineSse : fillRefineSse, camera, height, aspect, transform);
-          this.consider(branch, cut, refinementPriority(sse, branch.sphere, camera), !branch.parent && this.keepCoarseRoots,
+            : this.targetCut(branch, visible, highPriority ? refineSse : fillRefineSse);
+          this.consider(branch, cut, branch.subtreePriority, !branch.parent && this.keepCoarseRoots,
             !highPriority);
         }
       }
-      return { pages: node.pages, priority: 0, highPriority: false };
+      return { pages: node.pages, priority: visible.length ? branch.subtreePriority : branch.ownPriority, highPriority: false };
     }
     if (!activeBelow) {
       this.remainingDetail = true;
       this.consider(branch, branch.selfCut, 1e6 + sse);
       return;
     }
-    const visible = children.filter((child) => this.inView(child, camera, aspect, transform));
+    const visible = children.filter((child) => child.visible);
     const hasVisibleCut = visible.some((child) => child.activeBelow);
     const keepsEdgeCut = retainGuard && !visible.length && children.some((child) =>
       child.activeBelow && this.inView(child, camera, aspect, transform, frustumGuard));
@@ -379,10 +414,10 @@ export class SplatStreaming {
       }
     }
     let selectedChildren = 0, pages = 0, stable = true;
-    let priority = refinementPriority(sse, branch.sphere, camera);
+    let priority = branch.ownPriority;
     let highPriority = sse >= coarsenSse;
     for (const child of children) {
-      const cut = this.visit(child, camera, height, aspect, layer, retainGuard && !needsCoverage);
+      const cut = this.visit(child, camera, aspect, layer, retainGuard && !needsCoverage);
       if (cut) {
         pages += cut.pages;
         priority = Math.max(priority, cut.priority);

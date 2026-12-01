@@ -46,14 +46,15 @@ describe('3DGS stream packing', () => {
     expect(encodeF16(1 + 2 ** -11)).toBe(0x3c00);
   });
 
-  it('uses the exact 24-byte ProjectedSplat offsets including cutoff in the former padding', () => {
+  it('packs independent axis cutoffs into word 4 of the 24-byte ProjectedSplat', () => {
     expect(PROJECTED_SPLAT).toEqual({
-      stride: 24, centerX: 0, centerY: 4, depth: 8, majorAxis: 12, minorRadius: 16, cutoff: 18, rgba: 20,
+      stride: 24, centerX: 0, centerY: 4, depth: 8, majorAxis: 12, minorRadius: 16, cutMajor: 18, cutMinor: 19, rgba: 20,
     });
     const view = new DataView(new ArrayBuffer(48));
-    writeProjectedSplat(view, 1, [0.25, -0.5, 0.125], [-12, 4], 2.5, 2.75, 0x11223344);
+    writeProjectedSplat(view, 1, [0.25, -0.5, 0.125], [-12, 4], 2.5, [0.9, 2.75], 0x11223344);
     expect([0, 4, 8].map((offset) => view.getFloat32(24 + offset, true))).toEqual([0.25, -0.5, 0.125]);
-    expect([12, 14, 16, 18].map((offset) => decodeF16(view.getUint16(24 + offset, true)))).toEqual([-12, 4, 2.5, 2.75]);
+    expect([12, 14, 16].map((offset) => decodeF16(view.getUint16(24 + offset, true)))).toEqual([-12, 4, 2.5]);
+    expect(view.getUint32(40, true)).toBe(0xd2454100);
     expect(view.getUint32(44, true)).toBe(0x11223344);
   });
 });

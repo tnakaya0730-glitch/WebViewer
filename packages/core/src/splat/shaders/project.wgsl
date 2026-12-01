@@ -80,7 +80,8 @@ struct Footprint {
   center: vec2<f32>,
   major: vec2<f32>,
   minor: f32,
-  cutoff: f32,
+  cutMajor: f32,
+  cutMinor: f32,
   alpha: f32,
   depth: f32,
 }
@@ -118,17 +119,19 @@ fn makeFootprint(a: vec4<u32>, b: vec4<u32>, linear: mat3x3<f32>, world: vec3<f3
   var opacity = alpha;
   if ((b.w & 1u) != 0u) { opacity *= sqrt(detRaw / max(detFiltered, 1e-12)); }
   if (opacity < 1.0 / 255.0) { return result; }
-  let cutoff = min(3.0, sqrt(max(0.0, 2.0 * log(255.0 * opacity))));
+  let cutoff = sqrt(max(0.0, 2.0 * log(255.0 * opacity)));
   let delta = 0.5*(covX - covY);
   let mid = 0.5*(covX + covY);
   let spread = length(vec2(delta, crossXY));
   let eigenMajor = mid + spread;
   let sigmaMajor = sqrt(eigenMajor);
-  // Clip the quad and its sigma coordinates together to preserve Gaussian falloff and aspect ratio.
-  let cutoffEff = min(cutoff, uSplat.maxRadius / sigmaMajor);
-  let major = cutoffEff * sigmaMajor;
+  let sigmaMinor = sqrt(max(0.3, detFiltered / eigenMajor));
+  // Bound each quad axis independently and preserve its Gaussian coordinates.
+  let major = min(cutoff * sigmaMajor, uSplat.maxRadius);
   if (major < 0.5) { return result; }
-  let minor = cutoffEff * sqrt(max(0.3, detFiltered / eigenMajor));
+  let minor = min(cutoff * sigmaMinor, uSplat.maxRadius);
+  let cutMajor = major / sigmaMajor;
+  let cutMinor = minor / sigmaMinor;
   // Half-angle eigenvector of the symmetric screen covariance.
   var angle = 0.0;
   if (spread > 0.0) { angle = 0.5 * atan2(2.0*crossXY, covX - covY); }
@@ -136,7 +139,7 @@ fn makeFootprint(a: vec4<u32>, b: vec4<u32>, linear: mat3x3<f32>, world: vec3<f3
   let center = q * uFrame.focal * 2.0 / uFrame.viewport;
   let extent = (abs(direction) * major + abs(direction.yx) * minor) * 2.0 / uFrame.viewport;
   if (any(abs(center) > vec2(1.0) + extent)) { return result; }
-  return Footprint(center, direction * major, minor, cutoffEff, min(0.99, opacity), uFrame.near / z);
+  return Footprint(center, direction * major, minor, cutMajor, cutMinor, min(0.99, opacity), uFrame.near / z);
 }
 
 fn writeFootprint(i: u32, footprint: Footprint, rgb: vec3<f32>) {
@@ -145,7 +148,9 @@ fn writeFootprint(i: u32, footprint: Footprint, rgb: vec3<f32>) {
   projectedOut[start + 1u] = bitcast<u32>(footprint.center.y);
   projectedOut[start + 2u] = bitcast<u32>(footprint.depth);
   projectedOut[start + 3u] = pack2x16float(footprint.major);
-  projectedOut[start + 4u] = pack2x16float(vec2(footprint.minor, footprint.cutoff));
+  let cmaj = u32(ceil(clamp(footprint.cutMajor / MAX_SPLAT_CUTOFF, 0.0, 1.0) * 255.0));
+  let cmin = u32(ceil(clamp(footprint.cutMinor / MAX_SPLAT_CUTOFF, 0.0, 1.0) * 255.0));
+  projectedOut[start + 4u] = (pack2x16float(vec2(footprint.minor, 0.0)) & 0xffffu) | (cmaj << 16u) | (cmin << 24u);
   projectedOut[start + 5u] = pack4x8unorm(vec4(max(rgb, vec3(0.0)), footprint.alpha));
   if (footprint.alpha > 0.0) {
     atomicAdd(&statsVisible, 1u);
