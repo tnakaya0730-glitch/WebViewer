@@ -49,18 +49,19 @@ export async function createStreamedSplatSource(raw: unknown, base: string, name
 const invalid = (message: string): never => { throw new SceneAssetError('bad_header', message); };
 const validVec = (value: unknown): value is Vec3 => Array.isArray(value) && value.length === 3 && value.every(Number.isFinite);
 const absolute = (name: string, base: string) => new URL(name, base).href;
+const maxMergedSplats = 32_768;
 
 export function parseStreamedSog(raw: unknown, base: string): StreamedSog {
   if (!raw || typeof raw !== 'object') return invalid('Missing Streamed SOG index.');
   const { version, lodLevels, filenames, tree, environment, model, hierarchical } = raw as {
-    version?: number; lodLevels: number; filenames: string[]; environment?: string; model?: string; tree: RawNode; hierarchical?: boolean;
+    version?: number; lodLevels: number; filenames: string[]; environment?: string | null; model?: string; tree: RawNode; hierarchical?: boolean;
   };
   if ((version !== undefined && version !== 1) || model === '2dgs') {
     throw new SceneAssetError('unsupported_format', 'Only Streamed SOG v1 Gaussian models are supported.');
   }
   if (!Number.isInteger(lodLevels) || lodLevels < 1 || lodLevels > 256 || !Array.isArray(filenames) ||
       !filenames.every((name) => typeof name === 'string' && name.length > 0) ||
-      (environment !== undefined && (typeof environment !== 'string' || !environment))) return invalid('Invalid Streamed SOG index.');
+      (environment != null && (typeof environment !== 'string' || !environment))) return invalid('Invalid Streamed SOG index.');
   const urls = filenames.map((name) => absolute(name, base));
   const orient = ({ min, max }: Bounds): Bounds => ({ min: [min[0], -max[1], -max[2]], max: [max[0], -min[1], -min[2]] });
   let seen = 0, nextId = 0, total = 0;
@@ -68,6 +69,7 @@ export function parseStreamedSog(raw: unknown, base: string): StreamedSog {
     if (nextId >= 200_000) throw new SceneAssetError('too_large', 'Normalized Streamed SOG tree exceeds 200,000 nodes.');
     const sphere = boundingSphere(orient(bounds));
     const count = range?.count ?? 0;
+    // Volume spacing gives a conservative error for tiles that also contain surface detail.
     return { id: nextId++, level, sphere, error: sphere.radius * 2 / Math.cbrt(Math.max(1, count)),
       url: range && urls[range.file], range, pages: Math.ceil(count / SUB_PAGE_ELEMENTS), children };
   };
@@ -144,7 +146,7 @@ export function parseStreamedSog(raw: unknown, base: string): StreamedSog {
     let finest = coarsest + 1;
     while (finest > 0) {
       const range = node.merged.get(finest - 1);
-      if (node.children.length && range && (range.file < 0 || range.count > 4096)) break;
+      if (node.children.length && range && (range.file < 0 || range.count > maxMergedSplats)) break;
       finest--;
     }
     let children = node.children.flatMap((child) => emit(child, finest - 1));
@@ -157,6 +159,6 @@ export function parseStreamedSog(raw: unknown, base: string): StreamedSog {
   const roots = hierarchical ? [direct(entry)] : emit(entry, lodLevels - 1);
   if (!Number.isSafeInteger(total)) return invalid('Invalid total Streamed SOG splat count.');
   return { filenames: urls, model, roots, count: total,
-    environment: environment && absolute(environment, base),
+    environment: environment == null ? undefined : absolute(environment, base),
     bounds: orient(entry.bound) };
 }

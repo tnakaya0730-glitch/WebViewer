@@ -290,7 +290,7 @@ async function runInBrowser(mode) {
   }
 }
 
-async function runPhase0b() {
+async function runPhase0b(mode) {
   const { createViewer } = await import('/src/index.ts');
   const { GpuResourceTracker } = await import('/src/gpu/resourceTracker.ts');
   const { GpuRadixSort, makeArguments } = await import('/src/splat/gpuRadixSort.ts');
@@ -309,6 +309,11 @@ async function runPhase0b() {
   const verified = [];
   let pixelChecks;
   try {
+    if (mode === 'splatPixels') {
+      const result = await verifySplatPixels(device, tracker, diagnostics);
+      expect(errors.length === 0 && diagnostics.length === 0, [...errors, ...diagnostics].join('\n'));
+      return { ...result, uncapturedErrors: errors.length };
+    }
     const radix = await GpuRadixSort.create(device, tracker, diagnostics);
     expect(diagnostics.length === 0, diagnostics.join('\n'));
     const make = (label, size, usage) => tracker.createBuffer({ label, size, usage }, 'splat-work');
@@ -702,7 +707,7 @@ async function main() {
           : benchmarkBaselines ? "import('/test/browser/phase1a.mjs').then((module) => module.benchmarkPhase1a(" +
             JSON.stringify(benchmarkBaselines) + '))'
           : mode === 'phase1a' ? "import('/test/browser/phase1a.mjs').then((module) => module.runPhase1a())"
-          : '(' + (mode === 'phase0b' ? runPhase0b : runInBrowser).toString() + ')(' + JSON.stringify(mode) + ')',
+          : '(' + (mode === 'phase0b' || mode === 'splatPixels' ? runPhase0b : runInBrowser).toString() + ')(' + JSON.stringify(mode) + ')',
         awaitPromise: true, returnByValue: true,
       });
       if (evaluation.exceptionDetails) {

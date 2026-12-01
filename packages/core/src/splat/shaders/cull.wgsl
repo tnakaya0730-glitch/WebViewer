@@ -1,3 +1,4 @@
+@group(0) @binding(3) var<uniform> uActivePages: array<vec4<u32>, ACTIVE_PAGE_CAPACITY>;
 @group(0) @binding(4) var<storage, read> streamA: array<vec4<u32>>;
 @group(0) @binding(5) var<storage, read> streamB: array<vec4<u32>>;
 @group(0) @binding(6) var<storage, read> chunkTable: array<Chunk>;
@@ -10,6 +11,9 @@
 @group(0) @binding(13) var<storage, read_write> refsA: array<u32>;
 
 var<workgroup> votes: array<atomic<u32>, 8>;
+
+fn activePage(i: u32) -> u32 { return uActivePages[i].x; }
+fn activeBlock(i: u32) -> u32 { return uActivePages[i].y; }
 
 fn chunkLinearMaxScale(chunk: Chunk) -> f32 {
   // The max absolute row sum of A^T A bounds its largest eigenvalue, including under shear.

@@ -29,7 +29,7 @@
   - フラット形式（葉のみに `lods` を持つ形式）は PlayCanvas Engine `buildLodTree()` と同等に **階層 REPLACE 木（1 ノード = 1 レベル、子範囲が同一ファイル内で連続する場合に親範囲を生成、葉の `lods` 各レベルを親子チェーン化）へ正規化**する。
 - **排他不変条件**：
   - 「**いかなるノードも、自身の祖先または子孫と同時に `uActivePages` でアクティブになってはならない**」（旧「同一ノードの 2 LOD 排他」を階層 REPLACE 一般形へ拡張）。
-  - 親は全子ノードが常駐完了するまで描画を維持し、完了した瞬間に単一フレームで親子を原子置換する（穴ゼロ・二重描画ゼロ）。
+  - 親は視錐台内にある子のデータがすべて常駐するまで描画を維持し、単一フレームで親子を原子置換する。データを持つ子が視錐台内にいない場合は親を維持する。
 
 ### 2.2 `SplatPipeline` 2 層 API & 固定容量ストリーミングモード（C1, C2, I2, #2, #3, #6）
 - **2 層 API 分離（C1）**：
@@ -38,29 +38,28 @@
   - `LayerManager` に不変参照の **`StreamedSplatSource` ハンドル** を導入し、ストリーミング中の LOD 切替で `structureRevision` が増えず `prepareStatic()` が発火しないようにする。
 - **固定容量ストリーミングモード & `arenaReallocationCount`（C2, I2）**：
   - Streamed SOG レイヤーが 1 つ以上存在する場合は、ユーザーレイヤーでも **固定容量ストリーミングモード** を有効化する。
-  - 容量は `vramBudgetMb` から既存の `fixedCount` 式（`512 MB → 1,000,000` スプラット、`1024 MB → 2,500,000` スプラット）で導出し、物理 `65,536` 要素ページ単位へ切り上げ確保する（`512 MB → 16 物理ページ = 128 サブページ`、`1024 MB → 39 物理ページ = 312 サブページ`）。
-  - **ワークバッファの事前確保はストリーミングモード時のみ（I2）**：非ストリーミング（Phase 0-C プリセット／レガシー／静的単体レイヤー）では既存のサイズ計算を 1 バイトも変えず、Phase 0-C 条件 3 の VRAM 回帰を 0 に保つ。ストリーミングモード時は `mask / counts / offsets / supers` を `32 blocks × 1024 entries = 32,768 blocks`（`mask = 1 MiB`）へ事前確保し、`chunkTable` も上限チャンク数へ事前確保する。
-  - **デフォルト limits 制約（I14）**：`csProjectSh3Split` はすでに 8 storage buffer（上限ぴったり）を使用しているため、プロジェクションパスへ新規 storage buffer を追加しない。`uPageTable` は `65,536 B`（4,096 エントリ）、`uActivePages` は `16,384 B`（1,024 エントリ）に収める。
+  - 容量は `vramBudgetMb` から既存の `fixedCount` 式（`512 MB → 1,000,000` スプラット、`1024 MB → 2,500,000` スプラット）で導出し、物理 `65,536` 要素ページ単位へ切り上げ確保する（`512 MB → 16 物理ページ = 256 サブページ`、`1024 MB → 39 物理ページ = 624 サブページ`）。
+  - **ワークバッファの事前確保はストリーミングモード時のみ（I2）**。非ストリーミング（Phase 0-C プリセット／レガシー／静的単体レイヤー）では既存のサイズ計算を維持する。ストリーミングモード時は `mask / counts / offsets / supers` を `16 blocks × 2,048 entries = 32,768 blocks`（`mask = 1 MiB`）へ事前確保し、`chunkTable` も上限チャンク数へ事前確保する。
+  - **デフォルト limits 制約（I14）**。`csProjectSh3Split` はデフォルト上限の 8 storage buffer を使用する。`uPageTable` は両モードで `65,536 B`（4,096 エントリ）の uniform buffer 1 本を使う。`uActivePages` はストリーミング時に `32,768 B`（2,048 エントリ）、非ストリーミング時に `16,384 B`（1,024 エントリ）を確保する。
   - **テレメトリ計上（C2）**：`ArenaPageAllocator.grow()` および `SplatPipeline` の再生成回数を `BudgetTelemetry.arenaReallocationCount` に合算する。構造イベント（レイヤー追加/削除、VRAM 予算変更、`0→3` SH 再ストリーミング）のみ再確保を許容し、**定常ストリーミング（カメラ移動・LOD 切替・LRU 退避）中は `arenaReallocationCount` 増分 === 0** を厳格な不変条件とする。
 
-### 2.3 物理 `65,536` ページ維持 + `8,192` サブページ割当 & デッドロック防止（C5, I1, #4）
+### 2.3 物理 `65,536` ページ維持 + `4,096` サブページ割当 & デッドロック防止（C5, I1, #4）
 - **`ArenaLayoutConstants.pageSizeElements = 65_536` は絶対に変更しない（I1）**（Phase 0-C 合成シーン・Stream C `splitPage` 境界・既存テスト互換を 100% 維持）。
-- ストリーミング用物理ページを **`8 × 8,192` サブスロット** へ分割管理する **`SubPageAllocator`** を導入する（各サブスロットは 256B アライン、Stream C `splitPage` 境界を絶対に跨がない）。
-- Streamed SOG が存在する場合、共存する静的レイヤーの論理エントリも `<= 8,192` 要素単位に論理分割し、`(maxBlocks, activePages)` ディスパッチの `maxBlocks` を `32`（`8,192 / 256`）に揃えて空ワークグループ浪費を防ぐ。
-- **ページ＆エントリ単位の容量・ヘッドルーム会計（C5）**：
-  - プランナ予算はスプラット数ではなく **サブページ数と論理エントリ数** で計算する：
-    `plannerBudgetSubPages = capacitySubPages - headroomSubPages`
-    （`headroomSubPages = max(ceil(capacitySubPages * 0.125), maxRefinableChildSubPages)`、かつ静的レイヤー消費分＋退職待ちページ分を差し引く）。
-  - 精細化（refine）は **`freeSubPages + evictableSubPages >= requiredChildSubPages`** かつ **空き論理スロット数（`4096 - active - retiring`）>= 必要子エントリ数** を満たす場合のみ実行（REPLACE 二重常駐デッドロックを完全防止）。
-  - 親／祖先保護（ADR-0001）：アクティブな子を持つ親や現在精細化待機中の親は退避対象から除外する。
-  - ハード上限：`activeEntries <= 1,024`、`totalLogicalSlots <= 4,096`、`activeElements <= MAX_SCAN_ELEMENTS (4,194,304)`。
+- `SubPageAllocator` はストリーミング用物理ページを **`16 × 4,096` 要素のサブページ** に分割する。各サブページは 256 B アラインで、Stream C の `splitPage` 境界内に収まる。
+- Streamed SOG と共存する静的レイヤーの論理エントリも最大 `4,096` 要素に分割し、`(maxBlocks, activePages)` ディスパッチの `maxBlocks` を `16`（`4,096 / 256`）に揃える。
+- **ページと論理エントリの予算管理（C5）**
+  - 定常予算は `plannerBudgetSubPages = capacitySubPages - headroomSubPages` とする。`headroomSubPages = max(ceil(capacitySubPages * 0.125), maxRefinableChildSubPages)` を転送用に残す。定常予算には静的レイヤーとアクティブなストリーミングページを計上し、切替候補の増加分を予約する。
+  - プランナは未常駐の転送分が空き・退避可能・退職待ちの物理サブページ数に収まり、必要な論理スロット数が空き・退職待ちの論理スロット数に収まることを確認する。精細化の子グループは転送用ヘッドルームに収める。
+  - 予算不足で精細化や視錐台内の未描画領域の読み込みが止まった場合は、優先度の低い独立したサブツリーを粗い LOD に切り替えて空きを作る。要求元と祖先・子孫関係にあるサブツリーは対象外とし、切替が完了するまで削減分を定常予算に繰り入れない。
+  - 親／祖先保護（ADR-0001）。アクティブな子を持つ親や現在精細化待機中の親は LRU 退避の対象外とする。
+  - ハード上限は `MAX_ACTIVE_PAGES = 2,048`、`MAX_LOGICAL_PAGES = 4,096`、`MAX_SCAN_ELEMENTS = 4,194,304`。スキャン上限から物理サブページは最大 `1,024` 枚であり、静的エントリと合わせて 1 本のページテーブルに収まる。
 
 ### 2.4 論理スロット寿命・原子切替・遅延退職プロトコル（C3, I3, I4, #5, #7, #8）
 - **4 つの必須不変条件（C3）**：
   1. **1 論理スロット = 1 物理サブページ寿命**：新しい LOD / ノードには必ず未使用の論理スロット（`uPageTable` インデックス）を新規割当し、退職完了するまで既存スロットを上書き・再利用しない。
   2. **ソート実行フレーム限定切替**：切替（`uActivePages` 更新）は **GPU ソートを記録するフレームでのみ適用**する（切替準備完了時はソートを強制実行するか、次回のソート実行フレームまで切替を遅延する）。これにより、古い `sortedRefs` が上書き済みの `uPageTable` を参照してゴミを描画するハザードを 100% 根絶する。
   3. **全解放に対するエポック退職**：`SubPageAllocator` のすべての解放を `ArenaPageAllocator` と同じエポックキューに載せ、**そのスロットを除外した最初の GPU ソート提出の `queue.onSubmittedWorkDone()` 完了後**に物理サブページと論理スロットを同時にフリーリストへ返却する（旧 `spareSlots` 限定の `completeSort` 条件を撤廃）。
-  4. **退職待ちスロットのスロットリング**：`retiringLogicalSlots` が多く空き論理スロットが不足しているフレームでは新規切替を次フレームへ保留する。
+  4. **退職待ちスロットの扱い**。退職待ちスロットは転送の計画に見込める。割当とアップロードには、除外ソートの完了後にフリーリストへ戻ったスロットを使用する。
 - **SH 次数切替ポリシー（I3, #7）**：
   - `degree === 3` 要求時はすべてのストリーミングページアップロード時に Stream C も書き込む（`shN` 無しノードは `0x80` 埋め）。
   - `3 → 0` 切替はパイプライン切替のみ（再アップロード 0）。
@@ -139,13 +138,13 @@ export interface BudgetTelemetry {
 export interface SplatTelemetry {
   // 既存フィールド維持 +
   datasetTotalSplats?: number;          // Streamed SOG 総スプラット数（例: 12,000,000）
-  residentPages?: number;               // 常駐ストリーミング 8,192 要素サブページ数
+  residentPages?: number;               // 常駐ストリーミング 4,096 要素サブページ数
   activePages?: number;                 // uActivePages エントリ総数（静的＋ストリーミング）
   streamingEvictionsTotal?: number;     // Splat LRU 退避累計（サブページ単位）
   splatUploadBytesThisFrame?: number;   // 直近フレームの Splat アップロードバイト数
   cutoversTotal?: number;               // 原子 LOD 切替累計回数
   pendingRetirePages?: number;          // GPU ソート完了待ちの退職サブページ数
-  logicalSlotsInUse?: number;           // uPageTable 使用中エントリ数（active + retiring <= 4096）
+  logicalSlotsInUse?: number;           // 静的・常駐（アクティブとキャッシュ）・退職待ちの論理スロット数（上限 4,096）
   refineBlockedByBudget?: number;       // 予算/ヘッドルーム不足で保留した精細化回数
 }
 ```

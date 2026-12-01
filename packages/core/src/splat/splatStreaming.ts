@@ -15,7 +15,6 @@ interface Branch {
   readonly layer: StreamedSplatLayer;
   readonly parent?: Branch;
   readonly children: Branch[];
-  readonly childrenCut: Branch[];
   readonly selfCut: Branch[];
   transform?: LayerState['transform'];
   sphere: Sphere;
@@ -44,15 +43,44 @@ interface Transition {
   outgoing: Branch[];
   retained: boolean;
 }
-const maxTransitions = 4;
+interface CutCost {
+  priority: number;
+  pages: number;
+}
+interface BudgetDonor extends CutCost {
+  branch: Branch;
+  direct: boolean;
+}
+interface BudgetPressure {
+  branch: Branch;
+  priority: number;
+  deficit: number;
+}
+const maxTransitions = 12;
+const refineSse = 1.8;
+const coarsenSse = 1.2;
 const maxDecodeAttempts = MAX_RETRIES;
 const emptyCut: readonly Branch[] = [];
+
+function refinementPriority(sse: number, sphere: Sphere, camera: Camera64): number {
+  const forward = camera.forwardDepth(sphere.center);
+  const distance = Math.hypot(sphere.center[0] - camera.position[0]!, sphere.center[1] - camera.position[1]!,
+    sphere.center[2] - camera.position[2]!);
+  const lateral = Math.sqrt(Math.max(0, (distance - forward) * (distance + forward)));
+  const angle = Math.max(0, lateral - sphere.radius * 0.5) / Math.max(forward, camera.near);
+  const focus = Math.max(0, Math.hypot(sphere.center[0] - camera.target[0]!, sphere.center[1] - camera.target[1]!,
+    sphere.center[2] - camera.target[2]!) - sphere.radius) / camera.orbitDistance;
+  // SSE controls eligibility. Prefer detail near the center of the view and the orbit target when space is limited.
+  const errorWeight = 1 + Math.min(1, sse / (4 * refineSse)) * 0.25;
+  return errorWeight / (1 + 48 * angle ** 2 + 8 * focus ** 2);
+}
 
 export class SplatStreaming {
   readonly allocator: SubPageAllocator;
   private readonly roots: Branch[] = [];
   private readonly incoming: Branch[] = [];
   private readonly proposals: Transition[] = [];
+  private readonly budgetDonors: BudgetDonor[] = [];
   private readonly admitted: Transition[] = [];
   private readonly resident = new Set<Branch>();
   private readonly active = new Set<Branch>();
@@ -82,31 +110,33 @@ export class SplatStreaming {
     private readonly staticEntries: number, private readonly staticElements: number, private readonly decoder: DecodePool,
     private readonly wake: () => void, private readonly error: (layer: StreamedSplatLayer, error: unknown) => void) {
     this.allocator = new SubPageAllocator(capacity, staticSubPages, staticEntries);
-    for (const layer of layers) for (const node of layer.dataset.roots) this.roots.push(this.build(node, layer));
+    for (const layer of layers) this.build(layer.dataset.roots, layer, this.roots);
     this.updateBudget();
   }
 
-  private build(node: SogNode, layer: StreamedSplatLayer, parent?: Branch): Branch {
-    const branch: Branch = { node, layer, parent, children: [], childrenCut: [], selected: false,
-      selfCut: [], sphere: node.sphere, activeBelow: 0, used: 0, failed: false, failures: 0,
-      lastRefineFrame: -Infinity, budgetBlocked: false, pages: [] };
-    branch.selfCut.push(branch);
-    for (const child of node.children) {
-      const entry = this.build(child, layer, branch);
-      branch.children.push(entry);
-      if (child.level < 0 && !child.pages) branch.childrenCut.push(...entry.childrenCut);
-      else branch.childrenCut.push(entry);
+  private build(nodes: readonly SogNode[], layer: StreamedSplatLayer, branches: Branch[], parent?: Branch): void {
+    for (const node of nodes) {
+      // Missing LOD ranges provide no fallback coverage. Traverse through them to data-bearing nodes.
+      if (!node.pages) {
+        this.build(node.children, layer, branches, parent);
+        continue;
+      }
+      const branch: Branch = { node, layer, parent, children: [], selected: false,
+        selfCut: [], sphere: node.sphere, activeBelow: 0, used: 0, failed: false, failures: 0,
+        lastRefineFrame: -Infinity, budgetBlocked: false, pages: [] };
+      branch.selfCut.push(branch);
+      branches.push(branch);
+      this.build(node.children, layer, branch.children, branch);
     }
-    return branch;
   }
 
   private updateBudget(): void {
     const available = this.allocator.capacity - this.staticSubPages;
     let maxChildren = 0;
     const branches = [...this.roots];
-    for (const { node, children, childrenCut } of branches) {
+    for (const { node, children } of branches) {
       for (const child of children) branches.push(child);
-      const pages = childrenCut.reduce((sum, entry) => sum + entry.node.pages, 0);
+      const pages = children.reduce((sum, entry) => sum + entry.node.pages, 0);
       // Child groups must fit both the steady-state budget and the transfer headroom.
       if (node.level >= 0 && pages <= Math.floor(available / 2) && node.pages + pages <= available) {
         maxChildren = Math.max(maxChildren, pages);
@@ -120,8 +150,14 @@ export class SplatStreaming {
   plan(camera: Camera64, height: number, aspect: number, layers: ReadonlyMap<number, LayerState> | undefined): void {
     this.frame++;
     this.proposals.length = 0;
+    this.budgetDonors.length = 0;
     for (const root of this.roots) this.visit(root, camera, height, aspect, layers?.get(root.layer.layerSlot));
-    const needed = this.admitTransitions();
+    // Keep viable admissions in flight, then fill the remaining slots in priority order.
+    this.proposals.sort((a, b) => Number(b.retained) - Number(a.retained) || b.priority - a.priority);
+    let { needed, budgetPressure } = this.admitTransitions();
+    if (!this.admitted.length && budgetPressure && this.proposeBudgetCoarsening(budgetPressure)) {
+      needed = this.admitTransitions().needed;
+    }
     for (const branch of this.previousDemand) {
       if (this.demand.has(branch)) continue;
       this.cancelDemand(branch);
@@ -206,36 +242,61 @@ export class SplatStreaming {
     this.canceledBatches.clear();
   }
 
-  private visit(branch: Branch, camera: Camera64, height: number, aspect: number, layer?: LayerState): void {
-    const { node, selected, children, childrenCut, activeBelow } = branch;
-    const transform = layer?.transform;
+  private inView(branch: Branch, camera: Camera64, aspect: number, transform?: LayerState['transform']): boolean {
+    const { node } = branch;
     if (branch.transform !== transform) {
       branch.transform = transform;
       branch.sphere = transform
         ? { center: worldPosition(transform, node.sphere.center), radius: node.sphere.radius * transform.scale }
         : node.sphere;
     }
-    const sphere = branch.sphere;
-    if (layer?.visible === false || (!node.alwaysVisible && !sphereInFrustum(sphere, camera, aspect))) {
+    return node.alwaysVisible === true || sphereInFrustum(branch.sphere, camera, aspect);
+  }
+
+  private visit(branch: Branch, camera: Camera64, height: number, aspect: number, layer?: LayerState): CutCost | undefined {
+    const { node, selected, children, activeBelow } = branch;
+    const transform = layer?.transform;
+    if (layer?.visible === false || !this.inView(branch, camera, aspect, transform)) {
       if (activeBelow) this.consider(branch, emptyCut, 1e12, true);
       return;
     }
-    const structural = node.level < 0 && !node.pages;
-    if (structural || (!selected && !activeBelow && (branch.failed || node.pages > this.plannerBudgetSubPages - this.staticSubPages))) {
+    if (!selected && !activeBelow && (branch.failed || node.pages > this.plannerBudgetSubPages - this.staticSubPages)) {
       for (const child of children) this.visit(child, camera, height, aspect, layer);
       return;
     }
-    const sse = screenSpaceError(node.error * (transform?.scale ?? 1), sphere, camera.position, camera.near, height, camera.fovYRad);
+    const sse = screenSpaceError(node.error * (transform?.scale ?? 1), branch.sphere, camera.position, camera.near, height, camera.fovYRad);
     const prior = this.admitted.find((entry) => entry.branch === branch);
     if (selected) {
       branch.used = this.frame;
-      const threshold = prior?.refinement ? 1.2 : 1.8;
-      if (sse > threshold && childrenCut.length) this.consider(branch, childrenCut, sse);
-    } else if (!activeBelow || (sse < (prior?.incoming === branch.selfCut ? 1.8 : 1.2) && !branch.failed)) {
-      this.consider(branch, branch.selfCut, activeBelow ? 1e7 : 1e6 + sse);
-    } else {
-      for (const child of children) this.visit(child, camera, height, aspect, layer);
+      const threshold = prior?.refinement ? coarsenSse : refineSse;
+      if (sse > threshold && children.length) {
+        const visible = children.filter((child) => this.inView(child, camera, aspect, transform));
+        // Keep the parent when its sphere intersects the view but none of its children do.
+        if (visible.length) this.consider(branch, visible, refinementPriority(sse, branch.sphere, camera));
+      }
+      return { pages: node.pages, priority: 0 };
     }
+    if (!activeBelow || (sse < (prior?.incoming === branch.selfCut ? refineSse : coarsenSse) && !branch.failed)) {
+      this.consider(branch, branch.selfCut, activeBelow ? 1e7 : 1e6 + sse);
+      return;
+    }
+    let selectedChildren = 0, pages = 0, stable = true;
+    let priority = refinementPriority(sse, branch.sphere, camera);
+    for (const child of children) {
+      const cut = this.visit(child, camera, height, aspect, layer);
+      if (cut) {
+        pages += cut.pages;
+        priority = Math.max(priority, cut.priority);
+      } else if (child.activeBelow) {
+        stable = false;
+      }
+      selectedChildren += Number(child.selected);
+    }
+    if (!stable) return;
+    if (!branch.failed && pages > node.pages) {
+      this.budgetDonors.push({ branch, priority, pages: pages - node.pages, direct: activeBelow === selectedChildren });
+    }
+    return { pages, priority };
   }
 
   private get plannerBudgetSubPages(): number {
@@ -310,22 +371,20 @@ export class SplatStreaming {
 
   private consider(branch: Branch, incoming: readonly Branch[], priority: number, cacheOutgoing = false): void {
     if (incoming.some((entry) => entry.failed)) return;
-    const refinement = branch.selected && incoming === branch.childrenCut;
+    const refinement = branch.selected && incoming.length > 0;
     if (refinement) {
       if (branch.lastRefineFrame !== this.frame - 1) branch.budgetBlocked = false;
       branch.lastRefineFrame = this.frame;
     }
-    const previous = this.admitted.find((entry) => entry.branch === branch && entry.incoming === incoming);
+    const previous = this.admitted.find((entry) => entry.branch === branch && entry.incoming.length === incoming.length &&
+      entry.incoming.every((child, i) => child === incoming[i]));
     const candidate = previous ?? { branch, incoming, priority, cacheOutgoing, refinement, outgoing: [], retained: false };
     candidate.priority = priority;
     candidate.retained = previous !== undefined;
     this.proposals.push(candidate);
   }
 
-  private admitTransitions(): number {
-    // Traversal proposes a frontier of disjoint subtrees. Preserve viable admissions
-    // when SSE changes and prioritize visibility and LOD among the remaining candidates.
-    this.proposals.sort((a, b) => Number(b.retained) - Number(a.retained) || b.priority - a.priority);
+  private admitTransitions(): { needed: number; budgetPressure?: BudgetPressure } {
     this.admitted.length = this.incoming.length = 0;
     this.demand.clear();
     let evictable = 0;
@@ -334,9 +393,10 @@ export class SplatStreaming {
     }
     const { free, logicalFreeCount, retiring } = this.allocator;
     let needed = 0, reservedPages = 0, reservedElements = 0;
+    let budgetPressure: BudgetPressure | undefined;
     for (const candidate of this.proposals) {
       if (this.admitted.length === maxTransitions) break;
-      const { branch, incoming, outgoing, refinement, retained } = candidate;
+      const { branch, incoming, outgoing, refinement } = candidate;
       let pages = 0, elements = 0, cached = 0, removableCache = 0;
       for (const entry of incoming) {
         pages += entry.node.pages;
@@ -358,13 +418,19 @@ export class SplatStreaming {
       const elementGrowth = Math.max(0, elements - removedElements);
       const required = needed + pages - cached;
       const activePages = this.activeCount + reservedPages + pageGrowth;
+      const deficit = this.staticSubPages + this.activeCount + pageGrowth - this.plannerBudgetSubPages;
       if (incoming.length && ((refinement && pages > this.headroom) ||
-          this.staticSubPages + activePages + (retained ? 0 : retiring) > this.plannerBudgetSubPages ||
+          this.staticSubPages + activePages > this.plannerBudgetSubPages ||
           activePages + this.staticEntries > MAX_ACTIVE_PAGES ||
           this.activeElements + reservedElements + elementGrowth + this.staticElements > MAX_SCAN_ELEMENTS ||
           required > free + retiring + evictable - removableCache || required > logicalFreeCount + retiring)) {
         if (refinement && !branch.budgetBlocked) this.blocked++;
         if (refinement) branch.budgetBlocked = true;
+        const fillsHole = !branch.activeBelow && incoming === branch.selfCut;
+        if (deficit > 0 && (fillsHole || (refinement && pages <= this.headroom)) &&
+            (!budgetPressure || candidate.priority > budgetPressure.priority)) {
+          budgetPressure = { branch, priority: candidate.priority, deficit };
+        }
         continue;
       }
       branch.budgetBlocked = false;
@@ -378,7 +444,31 @@ export class SplatStreaming {
         this.incoming.push(entry);
       }
     }
-    return needed;
+    return { needed, budgetPressure };
+  }
+
+  private proposeBudgetCoarsening({ branch: pressured, priority, deficit }: BudgetPressure): boolean {
+    // Preserve the requesting subtree and displace only refinements with a lower priority by a margin.
+    const eligible = this.budgetDonors.filter(({ branch, priority: donorPriority }) =>
+      donorPriority * (refineSse / coarsenSse) < priority && !this.under(pressured, branch) && !this.under(branch, pressured));
+    let donors = eligible.filter(({ direct }) => direct);
+    if (donors.reduce((sum, { pages }) => sum + pages, 0) < deficit) {
+      // If one step cannot make enough room, use the disjoint outermost eligible cuts.
+      const branches = new Set(eligible.map(({ branch }) => branch));
+      donors = eligible.filter(({ branch }) => {
+        for (let parent = branch.parent; parent; parent = parent.parent) if (branches.has(parent)) return false;
+        return true;
+      });
+      if (donors.reduce((sum, { pages }) => sum + pages, 0) < deficit) return false;
+    }
+    donors.sort((a, b) => a.priority - b.priority);
+    this.proposals.length = 0;
+    for (const { branch, priority, pages } of donors) {
+      this.consider(branch, branch.selfCut, -priority);
+      deficit -= pages;
+      if (deficit <= 0) break;
+    }
+    return true;
   }
 
   private under(entry: Branch, ancestor: Branch): boolean {
@@ -500,7 +590,9 @@ export class SplatStreaming {
       this.admitted.length = this.proposals.length = this.incoming.length = 0;
       this.updateBudget();
     };
-    transition(oldLayer, layer.dataset.roots.map((node) => this.build(node, layer)));
+    const newRoots: Branch[] = [];
+    this.build(layer.dataset.roots, layer, newRoots);
+    transition(oldLayer, newRoots);
     const finish = (committed: boolean) => {
       if (!committed) {
         for (const branch of this.active) if (branch.layer === layer) this.setSelected(branch, false, select);

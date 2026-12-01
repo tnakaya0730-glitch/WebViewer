@@ -7,6 +7,7 @@ import { FeatureIds } from '/src/mesh/featureState.ts';
 import { decodeGlb } from '/src/mesh/glbLoader.ts';
 import { loadCopc } from '/src/pointcloud/copcLoader.ts';
 import { boundingSphere } from '/src/scene/streamingGeometry.ts';
+import { MAX_ACTIVE_PAGES, MAX_LOGICAL_PAGES, SUB_PAGE_ELEMENTS } from '/src/splat/subPageAllocator.ts';
 import { DecodePool } from '/src/workers/decode.ts';
 import { regression } from './phase1b.mjs';
 
@@ -53,7 +54,7 @@ async function workerChecks() {
       maxOverlaps = Math.max(maxOverlaps, splat.ancestorDescendantOverlaps ?? Infinity);
     }
     if (t.uncapturedErrorCount || t.shaderDiagnostics.length || t.lastError) lastError = JSON.stringify(t);
-    if ((splat?.logicalSlotsInUse ?? 0) > 4096 || maxPages > 1024 || maxUpload > pageBudget ||
+    if ((splat?.logicalSlotsInUse ?? 0) > MAX_LOGICAL_PAGES || maxPages > MAX_ACTIVE_PAGES || maxUpload > pageBudget ||
         (splat?.totalSplats ?? 0) > 4_194_304) lastError = 'Exceeded an upload or streaming capacity.';
   });
   const frame = (test, name) => until(() => {
@@ -127,8 +128,9 @@ async function workerChecks() {
     await until(() => events.get('static-splats')?.ok, 'static splat layer');
     const point = await add('points-6.copc.laz', 'points', '/test/fixtures/phase1b/points-6.copc.laz');
     const mixed = await add('hierarchical-lod-meta.json', 'splats');
-    const composite = await frame((t) => t.splat?.activePages === 17 && t.splat.totalSplats === 100_009 &&
-      t.splat.pendingRetirePages === 0 && t.budget.renderedPoints === 3, '13 static subpages plus four streamed pages');
+    const composite = await frame((t) => t.splat?.activePages === Math.ceil(100_000 / SUB_PAGE_ELEMENTS) + 4 &&
+      t.splat.totalSplats === 100_009 && t.splat.pendingRetirePages === 0 && t.budget.renderedPoints === 3,
+      'static subpages plus four streamed pages');
     viewer.dispatch({ type: 'setSettings', patch: { splatShDegree: 0 } });
     const compositeSh0 = await frame((t) => t.timestamp > composite.timestamp && t.splat?.actualShDegree === 0 &&
       t.splat.splatUploadBytesThisFrame === 0, 'mixed static streaming SH0');

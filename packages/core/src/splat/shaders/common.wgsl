@@ -27,10 +27,7 @@ struct Chunk {
 @group(0) @binding(0) var<uniform> uFrame: Frame;
 @group(0) @binding(1) var<uniform> uSplat: SplatSettings;
 @group(0) @binding(2) var<uniform> uPageTable: array<vec4<u32>, 4096>;
-@group(0) @binding(3) var<uniform> uActivePages: array<vec4<u32>, 1024>;
 
-fn activePage(i: u32) -> u32 { return uActivePages[i].x; }
-fn activeBlock(i: u32) -> u32 { return uActivePages[i].y; }
 fn stageIndex(group: vec3<u32>) -> u32 { return group.y * 65535u + group.x; }
 fn totalGroups(n: u32, tile: u32) -> u32 { return (n + tile - 1u) / tile; }
 

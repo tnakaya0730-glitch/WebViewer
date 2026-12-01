@@ -1,8 +1,9 @@
 import { MAX_SCAN_ELEMENTS, PAGE_ELEMENTS } from '../gpu/arenaAllocator';
 
-export const SUB_PAGE_ELEMENTS = 8192;
+export const SUB_PAGE_ELEMENTS = 4096;
 export const SUB_PAGES_PER_PAGE = PAGE_ELEMENTS / SUB_PAGE_ELEMENTS;
-export const MAX_ACTIVE_PAGES = 1024;
+export const MAX_ACTIVE_PAGES = 2048;
+// Static entries plus the scan-limited arena's live and retiring subpages fit in one 64 KiB table.
 export const MAX_LOGICAL_PAGES = 4096;
 
 export function fixedSplatCount(budgetMb: number): number {

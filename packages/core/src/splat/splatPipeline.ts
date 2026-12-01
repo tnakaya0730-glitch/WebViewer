@@ -15,7 +15,10 @@ import {
 import { PROJECTED_SPLAT } from './splatPacking';
 import { createSyntheticSplats, type SplatDataset } from './syntheticSplats';
 import { SplatStreaming } from './splatStreaming';
-import { fixedSplatCount, MAX_ACTIVE_PAGES, SUB_PAGE_ELEMENTS, SUB_PAGES_PER_PAGE, type SubPage } from './subPageAllocator';
+import {
+  fixedSplatCount, MAX_ACTIVE_PAGES, MAX_LOGICAL_PAGES,
+  SUB_PAGE_ELEMENTS, SUB_PAGES_PER_PAGE, type SubPage,
+} from './subPageAllocator';
 import type { DecodePool } from '../workers/decode';
 import type { SogSlice } from './sogFileCache';
 import blockScan from './shaders/blockScan.wgsl?raw';
@@ -28,6 +31,7 @@ import scan from './shaders/scan.wgsl?raw';
 const prepassEntries = ['csCullCount', 'csScanBlocks', 'csScanSuper', 'csAddSuper', 'csCompact'] as const;
 const projectEntries = ['csProjectSh0', 'csProjectSh3', 'csProjectSh3Split'] as const;
 const readbackCount = 3;
+const staticActivePageCapacity = 1024;
 let nextGeneration = 0;
 
 export function splatBlockLayout(pageCounts: readonly number[]) {
@@ -177,8 +181,8 @@ export class SplatPipeline {
   ) {
     this.fixedCount = residentCountLimit ?? (arenaBudgetMb === null ? null : fixedSplatCount(arenaBudgetMb));
     this.shNeutral = streamingMode ? new Uint8Array(SUB_PAGE_ELEMENTS * 48).fill(0x80) : null;
-    this.streamingActive = streamingMode ? new Uint8Array(4096) : null;
-    this.streamingTable = streamingMode ? new Uint32Array(4096 * 4) : null;
+    this.streamingActive = streamingMode ? new Uint8Array(MAX_LOGICAL_PAGES) : null;
+    this.streamingTable = streamingMode ? new Uint32Array(MAX_LOGICAL_PAGES * 4) : null;
     this.streamingActiveTable = streamingMode ? new Uint32Array(MAX_ACTIVE_PAGES * 4) : null;
     const options = { fixed: this.fixedCount !== null, reallocated };
     this.a = new ArenaPageAllocator(device, tracker, 'Splat Stream A', layout.streamABytes, options);
@@ -195,9 +199,11 @@ export class SplatPipeline {
     streamingMode = false, decode?: DecodePool, streamingError?: (layer: StreamedSplatLayer, error: unknown) => void,
     reallocated?: () => void, streamingCount?: number,
   ): Promise<SplatPipeline> {
+    const activePageCapacity = streamingMode ? MAX_ACTIVE_PAGES : staticActivePageCapacity;
+    const cullShader = `const ACTIVE_PAGE_CAPACITY = ${activePageCapacity}u;\n` + common + cull;
     const [radix, cullPipelines, scans, projection, rasterModule] = await Promise.all([
       GpuRadixSort.create(device, tracker, diagnostics),
-      computePipelines(device, common + cull, ['csCullCount', 'csCompact'], diagnostics),
+      computePipelines(device, cullShader, ['csCullCount', 'csCompact'], diagnostics),
       computePipelines(device, common + scan + blockScan, ['csScanBlocks', 'csScanSuper', 'csAddSuper'], diagnostics),
       computePipelines(device, common + project, projectEntries, diagnostics),
       shaderModule(device, 'splatRaster', common + raster, diagnostics),
@@ -218,8 +224,8 @@ export class SplatPipeline {
       make('Splat dispatch arguments', 32, usage.INDIRECT | usage.COPY_DST),
       uniform('Splat frame uniforms', 96),
       uniform('Splat settings uniforms', 32),
-      make('Splat page table', 65536, usage.UNIFORM | usage.COPY_DST | usage.COPY_SRC),
-      uniform('Splat active pages', 16384),
+      make('Splat page table', MAX_LOGICAL_PAGES * 16, usage.UNIFORM | usage.COPY_DST | usage.COPY_SRC),
+      uniform('Splat active pages', activePageCapacity * 16),
       uniform('Splat layers', 256 * 16),
       Promise.all(Array.from({ length: readbackCount }, async (_, slot) => ({
         buffer: await make('Splat stats readback ' + slot, CONTROL_BYTES, usage.COPY_DST | usage.MAP_READ),
@@ -374,9 +380,11 @@ export class SplatPipeline {
     const capacity = this.streamingMode ? Math.min(MAX_SCAN_ELEMENTS / PAGE_ELEMENTS, Math.ceil(this.fixedCount! / PAGE_ELEMENTS)) : pageCount;
     const totalSlots = capacity * PAGE_ELEMENTS;
     const { blocks, maxBlocks, maskBytes, blockBytes, superBytes } = this.streamingMode
-      ? { ...splatBlockLayout(Array<number>(MAX_ACTIVE_PAGES).fill(SUB_PAGE_ELEMENTS)), maxBlocks: 32 } : splatBlockLayout(pageCounts);
+      ? splatBlockLayout(Array<number>(MAX_ACTIVE_PAGES).fill(SUB_PAGE_ELEMENTS)) : splatBlockLayout(pageCounts);
     // The radix domain is physical capacity. Culling rounds each logical page independently.
-    if (pageCounts.length > 1024 || pageCounts.some((count) => !Number.isInteger(count) || count <= 0 || count > PAGE_ELEMENTS) ||
+    const activePageCapacity = this.streamingMode ? MAX_ACTIVE_PAGES : staticActivePageCapacity;
+    if (pageCounts.length > activePageCapacity || pageCounts.some((count) => !Number.isInteger(count) || count <= 0 ||
+        count > (this.streamingMode ? SUB_PAGE_ELEMENTS : PAGE_ELEMENTS)) ||
         pageCounts.reduce((sum, count) => sum + count, 0) !== data.count || blocks === 0 || Math.ceil(blocks / SCAN_TILE) > SCAN_TILE) {
       throw new RangeError('Splat culling layout exceeds its page or scan capacity.');
     }
