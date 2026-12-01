@@ -8,13 +8,13 @@
 
 mod interrupt;
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use optimizer_core::copc::CopcOptions;
+use optimizer_core::copc::{self, CopcOptions, DEFAULT_MEMORY_BUDGET_MB, MIN_MEMORY_BUDGET_MB};
 use optimizer_core::sog::{SogMode, SogOptions};
 use optimizer_core::tiles::TilesOptions;
 use optimizer_core::{
@@ -38,6 +38,9 @@ struct Common {
     /// Replace an existing output file or directory.
     #[arg(long, global = true)]
     force: bool,
+    /// Include extended details in the JSON report.
+    #[arg(long = "json", global = true)]
+    json: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -59,9 +62,19 @@ enum Command {
         input: PathBuf,
         #[arg(short, long)]
         output: PathBuf,
-        /// In-memory point limit.
-        #[arg(long, default_value_t = optimizer_core::copc::DEFAULT_MAX_POINTS)]
-        max_points: u64,
+        /// Refuse an input above this many points (unlimited by default).
+        #[arg(long)]
+        max_points: Option<u64>,
+        /// COPC conversion memory budget in MiB.
+        #[arg(long, default_value_t = DEFAULT_MEMORY_BUDGET_MB,
+            value_parser = clap::value_parser!(u64).range(MIN_MEMORY_BUDGET_MB..=u64::MAX / (1024 * 1024)))]
+        memory_budget_mb: u64,
+        /// Parent directory for the temporary COPC scratch storage.
+        #[arg(long)]
+        temp_dir: Option<PathBuf>,
+        /// Target maximum number of hierarchy entries in a page.
+        #[arg(long, value_parser = clap::value_parser!(u32).range(8..=i32::MAX as i64 / 32))]
+        hierarchy_page_limit: Option<u32>,
         /// Points kept in a node before it is split.
         #[arg(long, default_value_t = 100_000)]
         leaf_points: usize,
@@ -158,10 +171,19 @@ fn extension(path: &Path) -> String {
 }
 
 fn run(command: Command, cancel: CancelToken) -> Result<Value> {
-    let report: OptimizeReport = match command {
-        Command::Copc { input, output, max_points, leaf_points, common } => {
-            let options = CopcOptions { max_points, leaf_capacity: leaf_points };
-            optimizer_core::copc::convert(&input, &output, &options, &context(Pipeline::Copc, &common, cancel))?
+    let legacy_copc_report = matches!(&command,
+        Command::Copc { common, .. } | Command::Auto { common, .. } if !common.json);
+    let mut report: OptimizeReport = match command {
+        Command::Copc { input, output, max_points, memory_budget_mb, temp_dir, hierarchy_page_limit, leaf_points, common } => {
+            let options = CopcOptions {
+                max_points,
+                memory_budget_bytes: memory_budget_mb * 1024 * 1024,
+                temp_dir,
+                hierarchy_page_limit: hierarchy_page_limit.map(|limit| limit as usize),
+                leaf_capacity: leaf_points,
+                ..Default::default()
+            };
+            copc::convert(&input, &output, &options, &context(Pipeline::Copc, &common, cancel))?
         }
         Command::Sog { input, output, mode, min_node_splats, max_file_splats, sh_palette, common } => {
             let mode = if mode == ModeArg::Bundle { SogMode::Bundle } else { SogMode::Streamed };
@@ -219,6 +241,15 @@ fn run(command: Command, cancel: CancelToken) -> Result<Value> {
         }
         Command::Inspect { path, header_only: false } => return inspect(&path),
     };
+    // Preserve the original v1 CLI report for in-memory runs unless extended
+    // details were requested. Core callers and out-of-core reports always have mode.
+    if legacy_copc_report
+        && report.pipeline == Pipeline::Copc
+        && report.details["mode"] == "in-memory"
+        && let Some(details) = report.details.as_object_mut()
+    {
+        details.remove("mode");
+    }
     serde_json::to_value(report).map_err(|e| OptimizerError::Encode(e.to_string()))
 }
 
@@ -252,20 +283,27 @@ fn inspect(path: &Path) -> Result<Value> {
         }
         return inspect(&path.join("tileset.json"));
     }
-    let bytes = read(path)?;
-    if bytes.starts_with(b"LASF") {
-        if bytes.len() > 393 && &bytes[377..381] == b"copc" {
-            let (info, nodes) = optimizer_core::copc::decode_copc(&bytes)?;
-            let decoded: u64 = nodes.iter().map(|(entry, _)| entry.point_count as u64).sum();
+    let file = std::fs::File::open(path).map_err(|error| OptimizerError::io(path, error))?;
+    let mut prefix = Vec::new();
+    file.take(copc::COPC_INFO_END as u64).read_to_end(&mut prefix).map_err(|error| OptimizerError::io(path, error))?;
+    if prefix.starts_with(b"LASF") {
+        if prefix.len() > 393 && &prefix[377..381] == b"copc" {
+            let mut decoded = 0u64;
+            let mut info = copc::decode_copc_from_file(path, |entry, _| {
+                decoded += entry.point_count as u64;
+                Ok(())
+            })?;
             let max_depth = info.entries.iter().map(|e| e.key.d).max().unwrap_or(0);
+            let entries = info.entries.len();
+            info.entries.clear();
             let mut body = serde_json::to_value(&info).map_err(|e| OptimizerError::Encode(e.to_string()))?;
-            body["entries"] = json!(info.entries.len());
+            body["entries"] = json!(entries);
             body["maxDepth"] = json!(max_depth);
             body["decodedPoints"] = json!(decoded);
             body["countsMatch"] = json!(decoded == info.point_count);
             return Ok(summary("copc", body));
         }
-        let cloud = optimizer_core::copc::read_point_cloud(&bytes, u64::MAX)?;
+        let cloud = copc::read_las_metadata(path)?;
         return Ok(summary(
             "las",
             json!({
@@ -275,6 +313,7 @@ fn inspect(path: &Path) -> Result<Value> {
             }),
         ));
     }
+    let bytes = read(path)?;
     if bytes.starts_with(b"ply") {
         let (splats, dropped) = optimizer_core::sog::read_ply(&bytes)?;
         return Ok(summary("ply", json!({ "splats": splats.len(), "droppedNonFinite": dropped, "shBands": splats.bands() })));

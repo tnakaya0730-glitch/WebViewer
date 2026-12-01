@@ -393,7 +393,7 @@ impl Drop for Jobs {
 fn work(cache: &Path, mounts: &Mounts, state: &(Mutex<Queue>, Condvar), pool: &rayon::ThreadPool) {
     let (mutex, wake) = state;
     if !mutex.lock().unwrap().stopping {
-        sweep_partials(cache);
+        sweep_partials(cache, SystemTime::now());
     }
     if !mutex.lock().unwrap().stopping {
         trim_cache(cache, mounts, CACHE_CAP);
@@ -551,13 +551,12 @@ fn optimize(
     let (report, relative) = match job.pipeline {
         Pipeline::Copc => {
             let name = "optimized.copc.laz";
+            let options = copc::CopcOptions {
+                temp_dir: Some(key.clone()),
+                ..Default::default()
+            };
             (
-                copc::convert(
-                    path,
-                    &staging.path().join(name),
-                    &copc::CopcOptions::default(),
-                    &context,
-                )?,
+                copc::convert(path, &staging.path().join(name), &options, &context)?,
                 name,
             )
         }
@@ -629,17 +628,30 @@ fn hash_dirs(cache: &Path) -> impl Iterator<Item = fs::DirEntry> {
     })
 }
 
-fn sweep_partials(cache: &Path) {
+fn sweep_partials(cache: &Path, now: SystemTime) {
     for key in hash_dirs(cache) {
+        let mut removed_scratch = false;
         for entry in directories(&key.path()) {
-            if entry.file_name().to_string_lossy().contains(".partial-")
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let is_scratch = name.contains(".scratch-");
+            if (is_scratch || name.contains(".partial-"))
                 && entry
                     .metadata()
                     .and_then(|meta| meta.modified())
-                    .is_ok_and(|time| time.elapsed().is_ok_and(|age| age >= STALE_AGE))
+                    .is_ok_and(|time| now.duration_since(time).is_ok_and(|age| age >= STALE_AGE))
             {
-                let _ = fs::remove_dir_all(entry.path());
+                if is_scratch {
+                    // The OS reclaims the bucket files. Only remove empty scratch directories.
+                    removed_scratch |= fs::remove_dir(entry.path()).is_ok();
+                } else {
+                    let _ = fs::remove_dir_all(entry.path());
+                }
             }
+        }
+        if removed_scratch {
+            // The last version may already have been evicted while scratch was still present.
+            let _ = fs::remove_dir(key.path());
         }
     }
 }
@@ -740,6 +752,27 @@ mod tests {
             header.format = kind;
             assert_eq!(preview(&header), (true, false));
         }
+    }
+
+    #[test]
+    fn sweep_removes_stale_empty_scratch_and_preserves_nonempty_scratch() {
+        let cache = tempfile::tempdir().unwrap();
+        let empty_key = cache.path().join("a".repeat(64));
+        let occupied_key = cache.path().join("b".repeat(64));
+        let empty_scratch = empty_key.join("webviewer-opt.scratch-123-0");
+        let occupied_scratch = occupied_key.join("webviewer-opt.scratch-123-1");
+        fs::create_dir_all(&empty_scratch).unwrap();
+        fs::create_dir_all(&occupied_scratch).unwrap();
+        let bucket = occupied_scratch.join("0");
+        fs::write(&bucket, b"point data").unwrap();
+
+        let now = SystemTime::now();
+        sweep_partials(cache.path(), now);
+        assert!(empty_scratch.is_dir());
+
+        sweep_partials(cache.path(), now + STALE_AGE + Duration::from_secs(1));
+        assert!(!empty_key.exists());
+        assert_eq!(fs::read(&bucket).unwrap(), b"point data");
     }
 
     #[test]

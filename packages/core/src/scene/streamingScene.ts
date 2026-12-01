@@ -10,7 +10,7 @@ import { MeshPipeline } from '../mesh/meshPipeline';
 import { MeshTextures, type TextureKind } from '../mesh/meshTextures';
 import { createSyntheticCityHlod } from '../mesh/syntheticCityHlod';
 import { MAX_TILE_NODES, type MeshChunk, type MeshNode } from '../mesh/tilesetLoader';
-import { copcBounds, decodeCopcChunk, type LazChunkDecoder } from '../pointcloud/copcLoader';
+import { copcBounds, decodeCopcChunk, materializeCopcPage, MAX_COPC_NODES, type LazChunkDecoder } from '../pointcloud/copcLoader';
 import type { PointChunk, PointOctree } from '../pointcloud/pointOctree';
 import { pointTransform } from '../pointcloud/pointPacking';
 import { PointPipeline, type PointBatch } from '../pointcloud/pointPipeline';
@@ -48,6 +48,7 @@ export interface StreamServices {
 }
 
 interface TilesetMetrics { nodes: number; expanded: number; maxDepth: number; failures: number }
+interface CopcMetrics { nodes: number; expanded: Map<LodNode<Content>, number> }
 
 export class StreamingScene {
   private readonly manager: GlobalBudgetManager<Content, Decoded, Resident>;
@@ -69,6 +70,7 @@ export class StreamingScene {
   private readonly preparedMeshes = new WeakMap<DecodedMesh, MeshPage[]>();
   private readonly textureHolds = new WeakMap<DecodedMesh, () => void>();
   private readonly externalMetrics = new WeakMap<LodNode<Content>, TilesetMetrics>();
+  private readonly copcMetrics = new WeakMap<LodNode<Content>, CopcMetrics>();
 
   private constructor(
     private readonly device: GPUDevice,
@@ -81,6 +83,7 @@ export class StreamingScene {
     private readonly textures: MeshTextures,
     private readonly services: StreamServices,
     readonly budgetMb: number,
+    private readonly maxCopcNodes = MAX_COPC_NODES,
   ) {
     const backend: StreamBackend<Content, Decoded, Resident> = {
       geometry: (node) => {
@@ -95,7 +98,10 @@ export class StreamingScene {
         return next;
       },
       load: (node, signal) => this.decode(node, signal),
-      expand: (node, signal) => this.expand(node, signal),
+      expand: (node, signal) => this.expand(node, signal, this.manager),
+      visitCopcPage: (node, now) => {
+        if (node.externalState === 'expanded') this.copcMetrics.get(node)?.expanded.set(node, now);
+      },
       discard: (data) => {
         if (data instanceof Uint32Array) return;
         this.releaseTextureHold(data);
@@ -114,13 +120,19 @@ export class StreamingScene {
       },
       ready: services.ready,
       error: (node, error) => {
-        if (node.externalState === 'failed') services.error(node.externalUri!, error, this.owners.get(node));
-        else if (node.content) services.error(node.content, error, this.owners.get(node));
+        const owner = this.owners.get(node);
+        if (node.externalState === 'failed' && node.copcPage) {
+          const { source } = node.copcPage;
+          const name = source.kind === 'url' ? source.url : 'Local COPC';
+          services.error(`${name} (COPC hierarchy page ${node.id})`, error, owner);
+        } else if (node.externalState === 'failed' && node.externalUri) services.error(node.externalUri, error, owner);
+        else if (node.content) services.error(node.content, error, owner);
       },
     };
     this.manager = new GlobalBudgetManager(backend);
     this.staging = new GlobalBudgetManager({
       ...backend,
+      expand: (node, signal) => this.expand(node, signal, this.staging),
       // Use free slots in the existing arenas. The staging manager cannot evict live content.
       reserve: (node, data) => backend.occupancy(data instanceof Uint32Array ? 'point' : 'mesh') < HIGH_WATERMARK
         ? this.reserve(node, data) : null,
@@ -185,7 +197,72 @@ export class StreamingScene {
     metrics.nodes = this.registerTileset(node, metrics);
   }
 
-  private async expand(node: LodNode<Content>, signal: AbortSignal): Promise<void> {
+  private registerCopcNodes(nodes: readonly LodNode<Content>[], metrics: CopcMetrics, owner?: StreamLayer): void {
+    for (const node of nodes) {
+      metrics.nodes++;
+      if (node.copcPage) {
+        // Structured cloning preserves the descriptor's references and drops its property attributes.
+        Object.freeze(node.copcPage);
+        this.copcMetrics.set(node, metrics);
+        if (node.externalState === 'expanded') metrics.expanded.set(node, -Infinity);
+      }
+      if (owner) this.owners.set(node, owner);
+      this.registerCopcNodes(node.children, metrics, owner);
+    }
+  }
+
+  private initCopc(root: LodNode<Content>): void {
+    if (this.copcMetrics.has(root)) return;
+    const metrics: CopcMetrics = { nodes: 0, expanded: new Map() };
+    this.registerCopcNodes([root], metrics);
+    this.copcMetrics.set(root, metrics);
+  }
+
+  private makeCopcRoom(metrics: CopcMetrics, incoming: number, manager: GlobalBudgetManager<Content, Decoded, Resident>): boolean {
+    if (!incoming || metrics.nodes + incoming <= this.maxCopcNodes) return true;
+    const protectedPages = manager.protectedCopcPages();
+    const idle = [...metrics.expanded].filter(([node]) => node.children.length && !protectedPages.has(node));
+    idle.sort(([, first], [, second]) => first === second ? 0 : first - second);
+    const forget = (node: LodNode<Content>) => {
+      manager.clearFailedNode(node);
+      this.owners.delete(node);
+      this.geometry.delete(node);
+      this.copcMetrics.delete(node);
+      metrics.expanded.delete(node);
+      metrics.nodes--;
+      for (const child of node.children) forget(child);
+    };
+    for (const [node] of idle) {
+      // A previous collapse may already have removed this nested page.
+      if (!metrics.expanded.delete(node)) continue;
+      manager.clearFailedNode(node);
+      for (const child of node.children) forget(child);
+      node.children = [];
+      node.content = null;
+      node.externalState = 'unexpanded';
+      if (metrics.nodes + incoming <= this.maxCopcNodes) return true;
+    }
+    return false;
+  }
+
+  private async expand(node: LodNode<Content>, signal: AbortSignal,
+    manager: GlobalBudgetManager<Content, Decoded, Resident>): Promise<void | 'deferred'> {
+    const page = node.copcPage;
+    if (page) {
+      const metrics = this.copcMetrics.get(node)!;
+      const entries = await this.services.decoder.decode({ type: 'copc-hierarchy-page', page }, signal);
+      signal.throwIfAborted();
+      // The temporary root stands for the existing stub and does not increase the node count.
+      const { root, nodeCount } = materializeCopcPage(page, entries);
+      if (!this.makeCopcRoom(metrics, nodeCount - 1, manager)) return 'deferred';
+      this.registerCopcNodes(root.children, metrics, this.owners.get(node));
+      node.content = root.content;
+      node.children = root.children;
+      // Commit the state with the children before a cancellation can release the expansion entry.
+      node.externalState = 'expanded';
+      metrics.expanded.set(node, performance.now());
+      return;
+    }
     const context = node.externalContext!;
     const metrics = this.externalMetrics.get(node)!;
     try {
@@ -348,7 +425,9 @@ export class StreamingScene {
       return cloned;
     };
     const root = copy('root' in entry.dataset ? entry.dataset.root : entry.dataset);
-    this.initTileset(root);
+    if ('root' in entry.dataset) {
+      if (entry.dataset.copcHeader) this.initCopc(root);
+    } else this.initTileset(root);
     return root;
   }
 
@@ -472,15 +551,16 @@ export class StreamingScene {
     else {
       this.layerStates = undefined;
       const cloud = assets.point ?? (settings.scene === 'point_octree' || settings.scene === 'integrated'
-      ? this.pointTree ??= createSyntheticPointOctree() : null);
-    const city = assets.mesh ?? (settings.scene === 'city_hlod' || settings.scene === 'integrated'
-      ? this.cityTree ??= createSyntheticCityHlod() : null);
-    this.pointTotal = cloud?.count ?? 0;
+        ? this.pointTree ??= createSyntheticPointOctree() : null);
+      const city = assets.mesh ?? (settings.scene === 'city_hlod' || settings.scene === 'integrated'
+        ? this.cityTree ??= createSyntheticCityHlod() : null);
+      this.pointTotal = cloud?.count ?? 0;
+      if (cloud?.copcHeader) this.initCopc(cloud.root);
       if (city) this.initTileset(city);
-    this.manager.setRoots([
-      ...(cloud ? [{ kind: 'point' as const, node: cloud.root }] : []),
-      ...(city ? [{ kind: 'mesh' as const, node: city }] : []),
-    ]);
+      this.manager.setRoots([
+        ...(cloud ? [{ kind: 'point' as const, node: cloud.root }] : []),
+        ...(city ? [{ kind: 'mesh' as const, node: city }] : []),
+      ]);
     }
     this.features.setFeatureHighlight(highlight);
     const selected = this.manager.update({ camera, width, height, now, pointThreshold: settings.pointSsePx,

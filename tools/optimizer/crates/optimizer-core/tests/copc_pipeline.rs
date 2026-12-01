@@ -1,10 +1,11 @@
 mod common;
 
 use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
 
 use common::*;
 use optimizer_core::copc::{self, CopcOptions, NodeKey, copc_from_bytes, decode_copc, read_copc};
-use optimizer_core::{CancelToken, OptimizeContext, OptimizerError, Pipeline};
+use optimizer_core::{CancelToken, OptimizeContext, OptimizeProgress, OptimizerError, Pipeline, ProgressReporter, Stage};
 
 const WKT: &str = "PROJCS[\"WGS 84 / UTM zone 54N\",GEOGCS[\"WGS 84\"],UNIT[\"metre\",1]]";
 
@@ -253,7 +254,7 @@ fn unsupported_formats_and_limits_are_rejected_cleanly() {
     }
     let records = records_14(6, 0, 100, 3, true);
     let input = las_file(4, 6, &records, 0, &[]);
-    let error = copc_from_bytes(&input, &CopcOptions { max_points: 99, ..Default::default() }, &ctx()).unwrap_err();
+    let error = copc_from_bytes(&input, &CopcOptions { max_points: Some(99), ..Default::default() }, &ctx()).unwrap_err();
     assert!(matches!(error, OptimizerError::TooLarge(_)));
     assert!(matches!(
         copc_from_bytes(b"not a las file at all", &CopcOptions::default(), &ctx()),
@@ -271,6 +272,181 @@ fn coincident_points_stop_at_depth_31_without_losing_points() {
     let (out, stats, _) = copc_from_bytes(&input, &CopcOptions { leaf_capacity: 10, ..Default::default() }, &ctx()).unwrap();
     assert_eq!(stats.max_depth, 31);
     validate(&out, &records, 6, 30);
+    let out_of_core = CopcOptions { force_out_of_core: true, leaf_capacity: 10, ..Default::default() };
+    let (disk, stats, _) = copc_from_bytes(&input, &out_of_core, &ctx()).unwrap();
+    assert_eq!(stats.max_depth, 31);
+    assert_same_nodes(&out, &disk);
+    let capped = CopcOptions { bucket_cap_override: Some(600), ..out_of_core };
+    let error = copc_from_bytes(&input, &capped, &ctx()).unwrap_err();
+    assert!(matches!(error, OptimizerError::TooLarge(_)) && error.to_string().contains("cannot make progress"), "{error}");
+}
+
+fn assert_same_nodes(fast: &[u8], spilled: &[u8]) {
+    let (a_info, a) = decode_copc(fast).unwrap();
+    let (b_info, b) = decode_copc(spilled).unwrap();
+    assert_eq!(a_info.point_count, b_info.point_count);
+    assert_eq!(a_info.gps_range, b_info.gps_range);
+    assert_eq!(a_info.min, b_info.min);
+    assert_eq!(a_info.max, b_info.max);
+    assert_eq!(&fast[255..375], &spilled[255..375], "return histogram");
+    let as_map = |nodes: Vec<copc::DecodedNode>| -> BTreeMap<_, _> {
+        nodes.into_iter().map(|(entry, records)| (entry.key, records)).collect()
+    };
+    let a = as_map(a);
+    let b = as_map(b);
+    assert_eq!(a.keys().collect::<Vec<_>>(), b.keys().collect::<Vec<_>>());
+    for (key, records) in &a {
+        assert_eq!(records, &b[key], "record sequence in {key:?}");
+    }
+    let checksum = |nodes: &BTreeMap<NodeKey, Vec<u8>>| {
+        nodes
+            .values()
+            .flat_map(|bytes| bytes.chunks_exact(a_info.record_length as usize))
+            .map(|record| u64::from(crc32fast::hash(record)))
+            .fold(0, u64::wrapping_add)
+    };
+    assert_eq!(checksum(&a), checksum(&b), "global multiset checksum");
+}
+
+#[test]
+fn out_of_core_is_node_identical_for_las_and_laz_with_global_color_scaling() {
+    let dir = scratch("out-of-core-equivalence");
+    let fast = CopcOptions { leaf_capacity: 18, ..Default::default() };
+    let disk = CopcOptions { force_out_of_core: true, temp_dir: Some(dir.clone()), ..fast.clone() };
+    for (format, wide) in [(2, false), (3, false), (7, false), (8, false), (8, true)] {
+        let extra = 2;
+        let mut records = if format >= 6 {
+            records_14(format, extra, 5_000, u64::from(format), false)
+        } else {
+            records_legacy(format, extra, 5_000, u64::from(format))
+        };
+        if wide {
+            // NIR alone on the last record vetoes scaling for the entire input.
+            let nir = records.len() - extra - 2;
+            records[nir..nir + 2].copy_from_slice(&1024u16.to_le_bytes());
+        }
+        for (suffix, input) in [("las", las_file(4, format, &records, extra, &[])), ("laz", laz_file(format, &records, extra))] {
+            let input_path = dir.join(format!("in-{format}-{wide}.{suffix}"));
+            let fast_path = dir.join("fast.copc.laz");
+            let disk_path = dir.join("disk.copc.laz");
+            std::fs::write(&input_path, input).unwrap();
+            let a = copc::convert(&input_path, &fast_path, &fast, &ctx()).unwrap();
+            let b = copc::convert(&input_path, &disk_path, &disk, &ctx()).unwrap();
+            assert_eq!(a.details["mode"], "in-memory");
+            assert_eq!(b.details["mode"], "out-of-core");
+            assert_eq!(b.details["rgbScaled8To16"], !wide);
+            assert_same_nodes(&std::fs::read(&fast_path).unwrap(), &std::fs::read(&disk_path).unwrap());
+            std::fs::remove_file(fast_path).unwrap();
+            std::fs::remove_file(disk_path).unwrap();
+        }
+    }
+    assert!(!std::fs::read_dir(&dir).unwrap().any(|entry| entry.unwrap().file_name().to_string_lossy().contains("scratch")));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+fn clustered_las() -> Vec<u8> {
+    let mut records = records_14(7, 0, 5_002, 73, false);
+    for (i, record) in records.chunks_exact_mut(36).enumerate() {
+        let point = match i {
+            0 => [-1_000_000; 3],
+            1 => [1_000_000; 3],
+            _ => [-990_000 + (i % 79) as i32 * 33, -990_000 + (i / 79) as i32 * 41, -989_000 + (i % 11) as i32 * 71],
+        };
+        for (axis, value) in point.into_iter().enumerate() {
+            record[axis * 4..axis * 4 + 4].copy_from_slice(&value.to_le_bytes());
+        }
+    }
+    las_file(4, 7, &records, 0, &[])
+}
+
+#[test]
+fn recursive_spill_preserves_nodes_and_writes_closed_hierarchy_pages() {
+    let input = clustered_las();
+    let fast = CopcOptions { leaf_capacity: 12, ..Default::default() };
+    let disk = CopcOptions { bucket_cap_override: Some(1_800), hierarchy_page_limit: Some(8), ..fast.clone() };
+    let (a, _, _) = copc_from_bytes(&input, &fast, &ctx()).unwrap();
+    let (b, stats, _) = copc_from_bytes(&input, &disk, &ctx()).unwrap();
+    assert_eq!(stats.mode, "out-of-core");
+    assert!(stats.max_depth > 3);
+    assert_same_nodes(&a, &b);
+    let info = read_copc(&b).unwrap();
+    let evlr_len = u64_at(&b, info.evlr_start as usize + 20);
+    assert_eq!(info.root_hier_offset, info.evlr_start + 60);
+    assert!(info.root_hier_size < evlr_len);
+    assert_eq!(info.root_hier_offset + evlr_len, b.len() as u64);
+    let parse_key = |entry: &[u8]| [0, 4, 8, 12].map(|at| u32_at(entry, at) as i32);
+    let mut pending = vec![([0; 4], info.root_hier_offset, info.root_hier_size)];
+    let mut data = HashSet::new();
+    let mut ranges = Vec::new();
+    while let Some((root, offset, size)) = pending.pop() {
+        assert!(offset >= info.root_hier_offset && offset + size <= b.len() as u64);
+        ranges.push(offset..offset + size);
+        let page = &b[offset as usize..(offset + size) as usize];
+        assert_eq!(parse_key(page), root, "page root is first");
+        assert!(u32_at(page, 28) as i32 > 0);
+        for entry in page.chunks_exact(32) {
+            let key = parse_key(entry);
+            let delta = key[0] - root[0];
+            assert!(delta >= 0 && (1..4).all(|axis| key[axis] >> delta == root[axis]), "subtree closure");
+            let address = u64_at(entry, 16);
+            let size = u64::from(u32_at(entry, 24));
+            let count = u32_at(entry, 28) as i32;
+            if count == -1 {
+                assert!(delta > 0);
+                pending.push((key, address, size));
+            } else {
+                assert!(data.insert(key), "duplicate data key");
+                assert!(address >= u64::from(info.point_offset) + 8 && address + size <= info.evlr_start);
+            }
+        }
+    }
+    ranges.sort_unstable_by_key(|range| range.start);
+    assert!(ranges.windows(2).all(|pair| pair[0].end == pair[1].start));
+    assert_eq!(data.len(), info.entries.len());
+    let dir = scratch("ranged-hierarchy");
+    let path = dir.join("hierarchy.copc.laz");
+    std::fs::write(&path, &b).unwrap();
+    let mut decoded_count = 0;
+    let ranged = copc::decode_copc_from_file(&path, |entry, bytes| {
+        assert_eq!(bytes.len(), entry.point_count as usize * 36);
+        decoded_count += entry.point_count as u64;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(copc::read_copc_from_file(&path).unwrap().root_hier_size, info.root_hier_size);
+    assert_eq!(decoded_count, ranged.point_count);
+    let mut large_count = b;
+    let billion_count = u64::from(u32::MAX) + 1;
+    large_count[247..255].copy_from_slice(&billion_count.to_le_bytes());
+    assert_eq!(read_copc(&large_count).unwrap().point_count, billion_count);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn cancellation_during_each_out_of_core_pass_removes_scratch_and_partial() {
+    let dir = scratch("out-of-core-cancel");
+    let temp = dir.join("scratch-parent");
+    let input = dir.join("in.las");
+    let output = dir.join("out.copc.laz");
+    std::fs::write(&input, las_file(4, 7, &records_14(7, 0, 131_079, 23, false), 0, &[])).unwrap();
+    let options = CopcOptions { force_out_of_core: true, leaf_capacity: 500, temp_dir: Some(temp.clone()), ..Default::default() };
+    for stage in [Stage::Read, Stage::Index, Stage::Encode] {
+        let cancel = CancelToken::new();
+        let token = cancel.clone();
+        let progress = ProgressReporter::new(
+            Pipeline::Copc,
+            Arc::new(move |event: &OptimizeProgress| {
+                if event.stage == stage && event.done > 0 {
+                    token.cancel();
+                }
+            }),
+        );
+        let context = OptimizeContext { cancel, progress, force: false };
+        assert!(matches!(copc::convert(&input, &output, &options, &context), Err(OptimizerError::Cancelled)));
+        assert_eq!(std::fs::read_dir(&temp).unwrap().count(), 0, "{stage:?}");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2, "{stage:?}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

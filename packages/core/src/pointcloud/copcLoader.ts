@@ -38,6 +38,18 @@ export interface CopcEntry {
 
 export type CopcSource = { kind: 'url'; url: string } | { kind: 'blob'; blob: Blob };
 
+type CopcKey = Pick<CopcEntry, 'depth' | 'x' | 'y' | 'z'>;
+
+export interface CopcPage extends Readonly<CopcKey> {
+  readonly offset: number;
+  readonly size: number;
+  readonly source: CopcSource;
+  readonly header: CopcHeader;
+}
+
+export const MAX_COPC_NODES = 250_000;
+const MAX_ROOT_PAGE_ENTRIES = 1_000_000;
+
 export interface CopcChunk {
   kind: 'copc';
   source: CopcSource;
@@ -116,7 +128,7 @@ export function parseCopcHierarchy(bytes: Uint8Array): CopcEntry[] {
   return entries;
 }
 
-export function copcBounds(header: CopcHeader, entry: Pick<CopcEntry, 'depth' | 'x' | 'y' | 'z'>): Bounds {
+export function copcBounds(header: CopcHeader, entry: CopcKey): Bounds {
   const size = 2 * header.halfSize / 2 ** entry.depth;
   const min: Vec3 = [
     header.center[0] - header.halfSize + entry.x * size,
@@ -185,6 +197,78 @@ function sourceReader(source: CopcSource): RangeReader {
   return source.kind === 'url' ? httpRangeReader(source.url) : blobRangeReader(source.blob);
 }
 
+const nodeId = (depth: number, x: number, y: number, z: number) => `${depth}-${x}-${y}-${z}`;
+
+export async function readCopcPage(page: CopcPage, signal?: AbortSignal, read = sourceReader(page.source)): Promise<CopcEntry[]> {
+  if (page.offset < page.header.pointOffset || page.size < 32 || page.size % 32 !== 0) {
+    throw new SceneAssetError('bad_header', 'Invalid COPC hierarchy page range.');
+  }
+  const entryLimit = page.depth === 0 ? MAX_ROOT_PAGE_ENTRIES : MAX_COPC_NODES;
+  if (page.size > 32 * entryLimit) throw new SceneAssetError('too_large', 'COPC hierarchy page is too large.');
+  const bytes = await read(page.offset, page.size, signal);
+  signal?.throwIfAborted();
+  if (bytes.byteLength !== page.size) throw new SceneAssetError('truncated', 'Incomplete COPC hierarchy page.');
+  const entries = parseCopcHierarchy(bytes);
+  const keys = new Set<string>(), stubs = new Set<string>();
+  for (const { depth, x, y, z, pointCount, offset, byteSize } of entries) {
+    const dd = depth - page.depth;
+    if (dd < 0 || (x >>> dd) !== page.x || (y >>> dd) !== page.y || (z >>> dd) !== page.z) {
+      throw new SceneAssetError('bad_header', 'COPC hierarchy entry is outside its page subtree.');
+    }
+    const id = nodeId(depth, x, y, z);
+    if (keys.has(id)) throw new SceneAssetError('bad_header', 'Duplicate COPC hierarchy node.');
+    keys.add(id);
+    if (pointCount === -1) {
+      if (!dd || offset < page.header.pointOffset || offset === page.offset || byteSize < 32 || byteSize % 32 !== 0) {
+        throw new SceneAssetError('bad_header', 'Invalid COPC hierarchy page reference.');
+      }
+      stubs.add(id);
+    }
+  }
+  if (stubs.size) {
+    for (const { depth, x, y, z } of entries) {
+      for (let dd = 1; dd <= depth - page.depth; dd++) {
+        if (stubs.has(nodeId(depth - dd, x >>> dd, y >>> dd, z >>> dd))) {
+          throw new SceneAssetError('bad_header', 'COPC hierarchy entry belongs in a child page.');
+        }
+      }
+    }
+  }
+  return entries;
+}
+
+export function materializeCopcPage(page: CopcPage, entries: readonly CopcEntry[]) {
+  const { source, header } = page;
+  // The root page is already bounded by its entry limit. Only lazy descendants count against the expansion limit.
+  const nodeLimit = page.depth === 0 ? Infinity : MAX_COPC_NODES + 1;
+  const nodes = new Map<string, PointNode>();
+  function node(depth: number, x: number, y: number, z: number): PointNode {
+    const id = nodeId(depth, x, y, z);
+    const existing = nodes.get(id);
+    if (existing) return existing;
+    if (nodes.size >= nodeLimit) throw new SceneAssetError('too_large', `COPC hierarchy exceeds ${MAX_COPC_NODES} nodes.`);
+    const bounds = boundsFromZUp(copcBounds(header, { depth, x, y, z }));
+    const result: PointNode = { id, lodLevel: depth, bounds, sphere: boundingSphere(bounds),
+      error: header.spacing / 2 ** depth, content: null, children: [] };
+    nodes.set(id, result);
+    if (depth > page.depth) node(depth - 1, x >>> 1, y >>> 1, z >>> 1).children.push(result);
+    return result;
+  }
+
+  const root = node(page.depth, page.x, page.y, page.z);
+  for (const entry of entries) {
+    const { depth, x, y, z, offset, byteSize: size, pointCount } = entry;
+    const current = node(depth, x, y, z);
+    if (pointCount === -1) {
+      current.externalState = 'unexpanded';
+      current.copcPage = Object.freeze({ source, header, offset, size, depth, x, y, z });
+    } else if (pointCount > 0) {
+      current.content = { kind: 'copc', header, entry, source };
+    }
+  }
+  return { root, nodeCount: nodes.size };
+}
+
 export async function loadCopc(input: string | CopcSource, signal?: AbortSignal, reader?: RangeReader): Promise<PointOctree> {
   const source: CopcSource = typeof input === 'string' ? { kind: 'url', url: input } : input;
   const read = reader ?? sourceReader(source);
@@ -206,51 +290,9 @@ export async function loadCopc(input: string | CopcSource, signal?: AbortSignal,
     position += size;
   }
 
-  const nodes = new Map<string, PointNode>();
-  const key = (d: number, x: number, y: number, z: number) => [d, x, y, z].join('-');
-  function node(d: number, x: number, y: number, z: number): PointNode {
-    const id = key(d, x, y, z);
-    const existing = nodes.get(id);
-    if (existing) return existing;
-    const bounds = boundsFromZUp(copcBounds(header, { depth: d, x, y, z }));
-    const result: PointNode = { id, lodLevel: d, bounds, sphere: boundingSphere(bounds),
-      error: header.spacing / 2 ** d, content: null, children: [] };
-    nodes.set(id, result);
-    if (d) node(d - 1, x >>> 1, y >>> 1, z >>> 1).children.push(result);
-    return result;
-  }
-
-  const seenPages = new Set<number>();
-  const seenEntries = new Set<string>();
-  const pending: { offset: number; size: number }[] = [];
-  function enqueue(offset: number, size: number): void {
-    if (seenPages.has(offset) || offset < header.pointOffset || size % 32 !== 0) {
-      throw new SceneAssetError('bad_header', 'Invalid or repeated COPC hierarchy page.');
-    }
-    if (size > 32 * 1_000_000) throw new SceneAssetError('too_large', 'COPC hierarchy page is too large.');
-    seenPages.add(offset);
-    pending.push({ offset, size });
-  }
-  enqueue(header.rootOffset, header.rootSize);
-  for (let i = 0; i < pending.length;) {
-    const batch = pending.slice(i, i + 6);
-    i += batch.length;
-    const pages = await Promise.all(batch.map(({ offset, size }) => read(offset, size, signal)));
-    for (const bytes of pages) {
-      for (const entry of parseCopcHierarchy(bytes)) {
-        if (entry.pointCount === -1) {
-          enqueue(entry.offset, entry.byteSize);
-        } else {
-          const current = node(entry.depth, entry.x, entry.y, entry.z);
-          if (seenEntries.has(current.id)) throw new SceneAssetError('bad_header', 'Duplicate COPC hierarchy node.');
-          seenEntries.add(current.id);
-          if (entry.pointCount) current.content = { kind: 'copc', header, entry, source };
-        }
-      }
-    }
-  }
-
-  return { root: node(0, 0, 0, 0), count: header.count, copcHeader: header };
+  const page = { offset: header.rootOffset, size: header.rootSize, source, header, depth: 0, x: 0, y: 0, z: 0 };
+  const { root } = materializeCopcPage(page, await readCopcPage(page, signal, read));
+  return { root, count: header.count, copcHeader: header };
 }
 
 async function decodeRecords(chunk: CopcChunk, laz: LazChunkDecoder, signal?: AbortSignal): Promise<DataView> {
@@ -279,7 +321,7 @@ export async function resolveCopcColorShift(tree: PointOctree, laz: LazChunkDeco
   let rootRecords: DataView | undefined;
   header.colorShift = 0;
   for (const node of [tree.root, ...tree.root.children.slice(0, 8)]) {
-    if (node.content?.kind !== 'copc') continue;
+    if (node.copcPage || node.content?.kind !== 'copc') continue;
     const chunk = node.content;
     const records = await decodeRecords(chunk, laz, signal);
     if (node === tree.root) rootRecords = records;

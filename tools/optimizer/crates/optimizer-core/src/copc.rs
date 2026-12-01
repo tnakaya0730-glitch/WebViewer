@@ -8,8 +8,10 @@
 //! * Variable-size LAZ chunk table, then the `copc`/1000 hierarchy EVLR (32 B entries).
 
 use std::collections::BTreeMap;
-use std::io::{Cursor, Seek, SeekFrom};
-use std::path::Path;
+use std::fs::File;
+use std::io::{self, BufReader, BufWriter, Cursor, Read, Seek, SeekFrom, Write};
+use std::ops::Range;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
@@ -20,7 +22,7 @@ use laz::{LasZipDecompressor, LazItem, LazItemRecordBuilder, LazItemType, LazVlr
 use rayon::prelude::*;
 use serde::Serialize;
 
-use crate::atomic::PartialFile;
+use crate::atomic::{PartialFile, ScratchDir};
 use crate::{CancelToken, OptimizeContext, OptimizeReport, OptimizerError, Pipeline, Result, Stage};
 
 /// LAS 1.4 public header size.
@@ -33,26 +35,48 @@ pub const VOXEL_GRID: u32 = 128;
 pub const MAX_DEPTH: u32 = 31;
 /// Maximum uncompressed bytes per node (`point_count * record_length`).
 pub const MAX_NODE_BYTES: u64 = 256 * 1024 * 1024;
-/// Default in-memory point limit.
-pub const DEFAULT_MAX_POINTS: u64 = 50_000_000;
+const MIB: u64 = 1024 * 1024;
+pub const DEFAULT_MEMORY_BUDGET_MB: u64 = 2048;
+pub const MIN_MEMORY_BUDGET_MB: u64 = 768;
+pub const HIERARCHY_PAGE_LIMIT: usize = 16_384;
 const COPC_USER: &str = "copc";
 const PROJECTION_USER: &str = "LASF_Projection";
 const SPEC_USER: &str = "LASF_Spec";
 /// Records decompressed or normalized between two cancellation checks.
 const CANCEL_BLOCK: usize = 1 << 16;
+const GRID: usize = VOXEL_GRID as usize;
+const VOXEL_WORDS: usize = GRID * GRID * GRID / 64;
+
+mod hierarchy;
+mod out_of_core;
 
 /// Tunables for the COPC pipeline.
 #[derive(Clone, Debug)]
 pub struct CopcOptions {
-    /// Refuse inputs with more points than this (in-memory processing).
-    pub max_points: u64,
+    /// Optional caller-specified point count ceiling.
+    pub max_points: Option<u64>,
+    pub memory_budget_bytes: u64,
+    pub temp_dir: Option<PathBuf>,
+    pub hierarchy_page_limit: Option<usize>,
+    #[doc(hidden)]
+    pub force_out_of_core: bool,
+    #[doc(hidden)]
+    pub bucket_cap_override: Option<u64>,
     /// Nodes with at most this many remaining points become leaves.
     pub leaf_capacity: usize,
 }
 
 impl Default for CopcOptions {
     fn default() -> Self {
-        Self { max_points: DEFAULT_MAX_POINTS, leaf_capacity: 100_000 }
+        Self {
+            max_points: None,
+            memory_budget_bytes: DEFAULT_MEMORY_BUDGET_MB * MIB,
+            temp_dir: None,
+            hierarchy_page_limit: None,
+            force_out_of_core: false,
+            bucket_cap_override: None,
+            leaf_capacity: 100_000,
+        }
     }
 }
 
@@ -100,10 +124,15 @@ pub fn compress_chunk(items: &Vec<LazItem>, records: &[u8]) -> Result<Vec<u8>> {
 
 /// Decompresses one independent LAZ v3 layered chunk.
 pub fn decompress_chunk(items: &Vec<LazItem>, chunk: &[u8], count: usize) -> Result<Vec<u8>> {
-    let mut decompressor = LayeredPointRecordDecompressor::new(Cursor::new(chunk));
+    decompress_records(items, Cursor::new(chunk), count)
+}
+
+fn decompress_records(items: &Vec<LazItem>, input: impl Read + Seek, count: usize) -> Result<Vec<u8>> {
+    let mut decompressor = LayeredPointRecordDecompressor::new(input);
     decompressor.set_fields_from(items)?;
     let size = decompressor.record_size();
-    let mut out = vec![0u8; size * count];
+    let bytes = size.checked_mul(count).filter(|&size| size > 0).ok_or_else(|| bad("invalid LAZ chunk record count"))?;
+    let mut out = vec![0u8; bytes];
     for record in out.chunks_exact_mut(size) {
         decompressor.decompress_next(record).map_err(|e| OptimizerError::Laz(e.to_string()))?;
     }
@@ -177,7 +206,7 @@ pub struct PointCloud {
     pub pdrf: u8,
     pub record_length: u16,
     pub extra_bytes: u16,
-    pub count: usize,
+    pub count: u64,
     pub scale: [f64; 3],
     pub offset: [f64; 3],
     pub file_source_id: u16,
@@ -192,63 +221,253 @@ pub struct PointCloud {
     pub warnings: Vec<String>,
 }
 
-fn read_vlrs(bytes: &[u8], mut at: usize, count: u32, limit: usize) -> Result<Vec<Vlr>> {
+fn read_las_vlrs(
+    reader: &mut (impl Read + Seek),
+    range: Range<u64>,
+    count: u32,
+    extended: bool,
+    io_error: impl Fn(io::Error) -> OptimizerError + Copy,
+) -> Result<Vec<Vlr>> {
     let mut vlrs = Vec::new();
+    let mut at = range.start;
+    let header_len = if extended { 60 } else { 54 };
     for _ in 0..count {
-        if at + 54 > limit {
-            return Err(bad("VLR exceeds the point data offset"));
+        if range.end.saturating_sub(at) < header_len as u64 {
+            return Err(bad(if extended { "EVLR header is truncated" } else { "VLR exceeds the point data offset" }));
         }
-        let len = rd_u16(bytes, at + 20)? as usize;
-        vlrs.push(Vlr {
-            user_id: rd_text(bytes, at + 2, 16)?,
-            record_id: rd_u16(bytes, at + 18)?,
-            description: rd_text(bytes, at + 22, 32)?,
-            data: slice(bytes, at + 54, len)?.to_vec(),
-        });
-        at += 54 + len;
+        reader.seek(SeekFrom::Start(at)).map_err(io_error)?;
+        let mut header = [0u8; 60];
+        reader.read_exact(&mut header[..header_len]).map_err(io_error)?;
+        let user_id = rd_text(&header, 2, 16)?;
+        let record_id = rd_u16(&header, 18)?;
+        let len = if extended { rd_u64(&header, 20)? } else { u64::from(rd_u16(&header, 20)?) };
+        at += header_len as u64;
+        if len > range.end - at {
+            return Err(bad(if extended { "EVLR data is truncated" } else { "VLR exceeds the point data offset" }));
+        }
+        at += len;
+
+        // Retain the metadata used by normalization. Oversized WKT and extra bytes
+        // descriptors are discarded later, so only a sentinel length is needed.
+        let retained = match (user_id.as_str(), record_id) {
+            (PROJECTION_USER, 2112) | (SPEC_USER, 4) => len.min(u16::MAX as u64 + 1),
+            (PROJECTION_USER, 34735..=34737) => 0,
+            (LazVlr::USER_ID, LazVlr::RECORD_ID) => len.min(34 + 6 * u16::MAX as u64),
+            _ => continue,
+        };
+        let mut data = vec![0; retained as usize];
+        if retained == len || user_id == LazVlr::USER_ID {
+            reader.read_exact(&mut data).map_err(io_error)?;
+        }
+        vlrs.push(Vlr { user_id, record_id, description: String::new(), data });
     }
     Ok(vlrs)
 }
 
-fn read_evlrs(bytes: &[u8], mut at: usize, count: u32) -> Result<Vec<Vlr>> {
-    let mut vlrs = Vec::new();
-    for _ in 0..count {
-        let len = usize::try_from(rd_u64(bytes, at + 20)?).map_err(|_| bad("EVLR too large"))?;
-        vlrs.push(Vlr {
-            user_id: rd_text(bytes, at + 2, 16)?,
-            record_id: rd_u16(bytes, at + 18)?,
-            description: rd_text(bytes, at + 28, 32)?,
-            data: slice(bytes, at + 60, len)?.to_vec(),
-        });
-        at += 60 + len;
-    }
-    Ok(vlrs)
-}
+type IoError<'a> = &'a dyn Fn(io::Error) -> OptimizerError;
 
 /// Reads LAS/LAZ bytes and normalizes them to PDRF 6/7/8 records.
 pub fn read_point_cloud(bytes: &[u8], max_points: u64) -> Result<PointCloud> {
     read_point_cloud_cancellable(bytes, max_points, &CancelToken::new())
 }
 
-/// [`read_point_cloud`] observing `cancel` every 65 536 records while decompressing and normalizing.
+/// Reads in cancellable blocks. This compatibility API materializes the records.
 pub fn read_point_cloud_cancellable(bytes: &[u8], max_points: u64, cancel: &CancelToken) -> Result<PointCloud> {
-    if bytes.len() < 227 || &bytes[0..4] != b"LASF" {
+    let io_error = |error: io::Error| bad(error.to_string());
+    let mut reader = Cursor::new(bytes);
+    let layout = read_las_layout(&mut reader, bytes.len() as u64, &io_error)?;
+    check_point_limit(layout.cloud.count, Some(max_points))?;
+    layout.read_all(&mut reader, cancel, &io_error)
+}
+
+/// Reads and normalizes a file-backed LAS or LAZ into memory.
+pub fn read_point_cloud_from_file(path: &Path, max_points: u64, cancel: &CancelToken) -> Result<PointCloud> {
+    let io_error = |error| OptimizerError::io(path, error);
+    let (mut reader, layout) = open_las(path, &io_error)?;
+    check_point_limit(layout.cloud.count, Some(max_points))?;
+    layout.read_all(&mut reader, cancel, &io_error)
+}
+
+/// Reads LAS/LAZ metadata without allocating or decoding its point records.
+pub fn read_las_metadata(path: &Path) -> Result<PointCloud> {
+    let (_, layout) = open_las(path, &|error| OptimizerError::io(path, error))?;
+    Ok(layout.cloud)
+}
+
+fn open_las(path: &Path, io_error: IoError<'_>) -> Result<(BufReader<File>, LasInput)> {
+    let file = File::open(path).map_err(io_error)?;
+    let size = file.metadata().map_err(io_error)?.len();
+    let mut reader = BufReader::new(file);
+    let layout = read_las_layout(&mut reader, size, io_error)?;
+    Ok((reader, layout))
+}
+
+struct LasInput {
+    cloud: PointCloud,
+    point_offset: u64,
+    record_length: u16,
+    base_in: u16,
+    laz: Option<LazVlr>,
+}
+
+impl LasInput {
+    fn blocks(
+        &self,
+        reader: &mut (impl Read + Seek + Send + Sync),
+        cancel: &CancelToken,
+        io_error: IoError<'_>,
+        mut visit: impl FnMut(&mut [u8], u64) -> Result<()>,
+    ) -> Result<()> {
+        cancel.check()?;
+        reader.seek(SeekFrom::Start(self.point_offset)).map_err(io_error)?;
+        if let Some(laz) = &self.laz {
+            #[cfg(feature = "parallel-laz")]
+            {
+                // A parallel read can buffer whole compressed chunks. Only
+                // opt in for modest fixed-size chunks that fit a read block.
+                let chunk_size = laz.chunk_size() as usize;
+                let record_len = self.record_length as usize;
+                if (1..block_records(record_len)).contains(&chunk_size) && record_len <= 512 {
+                    if let Ok(mut decompressor) = laz::ParLasZipDecompressor::new(&mut *reader, laz.clone()) {
+                        return self.read_blocks(
+                            cancel,
+                            |block| decompressor.decompress_many(block).map_err(Into::into),
+                            &mut visit,
+                        );
+                    }
+                    reader.seek(SeekFrom::Start(self.point_offset)).map_err(io_error)?;
+                }
+            }
+            let mut decompressor = LasZipDecompressor::new(reader, laz.clone())?;
+            self.read_blocks(
+                cancel,
+                |block| decompressor.decompress_many(block).map_err(|error| OptimizerError::Laz(error.to_string())),
+                &mut visit,
+            )
+        } else {
+            self.read_blocks(cancel, |block| reader.read_exact(block).map_err(io_error), &mut visit)
+        }
+    }
+
+    fn read_blocks(
+        &self,
+        cancel: &CancelToken,
+        mut read: impl FnMut(&mut [u8]) -> Result<()>,
+        mut visit: impl FnMut(&mut [u8], u64) -> Result<()>,
+    ) -> Result<()> {
+        let in_len = self.record_length as usize;
+        let out_len = self.cloud.record_length as usize;
+        // Unusually wide Extra Bytes records must fit the same fixed memory budget.
+        let capacity = (block_records(in_len.max(out_len)) as u64).min(self.cloud.count) as usize;
+        let mut raw = vec![0; capacity * in_len];
+        let mut normalized = if self.cloud.source_format >= 6 { Vec::new() } else { vec![0; capacity * out_len] };
+        let mut done = 0;
+        while done < self.cloud.count {
+            cancel.check()?;
+            let count = (self.cloud.count - done).min(capacity as u64) as usize;
+            let src = &mut raw[..count * in_len];
+            read(src)?;
+            let records = if self.cloud.source_format >= 6 {
+                src
+            } else {
+                let dst = &mut normalized[..count * out_len];
+                for (src, dst) in src.chunks_exact(in_len).zip(dst.chunks_exact_mut(out_len)) {
+                    normalize_record(self.cloud.source_format, src, dst, self.base_in as usize, self.cloud.extra_bytes as usize);
+                }
+                dst
+            };
+            done += count as u64;
+            visit(records, done)?;
+        }
+        cancel.check()
+    }
+
+    fn read_all(
+        mut self,
+        reader: &mut (impl Read + Seek + Send + Sync),
+        cancel: &CancelToken,
+        io_error: IoError<'_>,
+    ) -> Result<PointCloud> {
+        let len = usize::try_from(self.cloud.count)
+            .ok()
+            .and_then(|count| count.checked_mul(self.cloud.record_length as usize))
+            .ok_or_else(|| OptimizerError::TooLarge("point data exceeds address space".into()))?;
+        let mut records = Vec::new();
+        records.try_reserve_exact(len).map_err(|_| OptimizerError::TooLarge("point records do not fit in memory".into()))?;
+        self.blocks(reader, cancel, io_error, |block, _| {
+            records.extend_from_slice(block);
+            Ok(())
+        })?;
+        let len = self.cloud.record_length as usize;
+        let channels = color_channels(self.cloud.pdrf);
+        if channels > 0 && records.par_chunks_exact(len).map(|r| color_max(r, channels)).max().unwrap_or(0) <= 255 {
+            self.cloud.rgb_scaled = true;
+            records.par_chunks_mut(len * block_records(len)).try_for_each(|block| -> Result<()> {
+                cancel.check()?;
+                scale_colors(block, len, channels);
+                Ok(())
+            })?;
+        }
+        self.cloud.records = records;
+        Ok(self.cloud)
+    }
+}
+
+fn block_records(record_length: usize) -> usize {
+    CANCEL_BLOCK.min(8 * MIB as usize / record_length)
+}
+
+fn color_channels(pdrf: u8) -> usize {
+    match pdrf {
+        7 => 3,
+        8 => 4,
+        _ => 0,
+    }
+}
+
+fn color_max(record: &[u8], channels: usize) -> u16 {
+    (0..channels).map(|i| le16(record, 30 + 2 * i)).max().unwrap_or(0)
+}
+
+fn scale_colors(block: &mut [u8], len: usize, channels: usize) {
+    for record in block.chunks_exact_mut(len) {
+        for i in 0..channels {
+            let at = 30 + 2 * i;
+            let value = le16(record, at) * 257;
+            record[at..at + 2].copy_from_slice(&value.to_le_bytes());
+        }
+    }
+}
+
+fn read_las_layout(reader: &mut (impl Read + Seek), size: u64, io_error: IoError<'_>) -> Result<LasInput> {
+    const LEGACY_HEADER_SIZE: usize = 227;
+    if size < LEGACY_HEADER_SIZE as u64 {
         return Err(bad("not a LAS/LAZ file (missing LASF signature)"));
     }
-    let version = (rd_u8(bytes, 24)?, rd_u8(bytes, 25)?);
+    let mut header = [0; HEADER_SIZE];
+    reader.read_exact(&mut header[..LEGACY_HEADER_SIZE]).map_err(io_error)?;
+    if &header[0..4] != b"LASF" {
+        return Err(bad("not a LAS/LAZ file (missing LASF signature)"));
+    }
+    let version = (rd_u8(&header, 24)?, rd_u8(&header, 25)?);
     if version.0 != 1 || !(2..=4).contains(&version.1) {
         return Err(OptimizerError::UnsupportedInput(format!("LAS version {}.{} (1.2-1.4 supported)", version.0, version.1)));
     }
-    let header_size = rd_u16(bytes, 94)? as usize;
-    let point_offset = rd_u32(bytes, 96)? as usize;
-    let vlr_count = rd_u32(bytes, 100)?;
-    let raw_format = rd_u8(bytes, 104)?;
+    let header_size = u64::from(rd_u16(&header, 94)?);
+    let point_offset = u64::from(rd_u32(&header, 96)?);
+    let vlr_count = rd_u32(&header, 100)?;
+    let raw_format = rd_u8(&header, 104)?;
     let compressed = raw_format & 0xC0 != 0;
     let format = raw_format & 0x3F;
-    let record_length = rd_u16(bytes, 105)?;
-    let legacy_count = rd_u32(bytes, 107)? as u64;
-    let count = if version.1 >= 4 && header_size >= 375 {
-        match rd_u64(bytes, 247)? {
+    let record_length = rd_u16(&header, 105)?;
+    let legacy_count = u64::from(rd_u32(&header, 107)?);
+    let extended = version.1 >= 4 && header_size >= HEADER_SIZE as u64;
+    let count = if extended {
+        if size < HEADER_SIZE as u64 {
+            return Err(bad("LAS 1.4 header is truncated"));
+        }
+        reader.read_exact(&mut header[LEGACY_HEADER_SIZE..]).map_err(io_error)?;
+        match rd_u64(&header, 247)? {
             0 => legacy_count,
             n => n,
         }
@@ -276,56 +495,39 @@ pub fn read_point_cloud_cancellable(bytes: &[u8], max_points: u64, cancel: &Canc
     if count == 0 {
         return Err(bad("the input contains no points"));
     }
-    if count > u32::MAX as u64 {
-        // Octree point indices are `u32`.
-        return Err(OptimizerError::TooLarge(format!("{count} points exceed the {} point limit", u32::MAX)));
-    }
-    if count > max_points {
-        return Err(OptimizerError::TooLarge(format!(
-            "{count} points exceed the in-memory limit of {max_points} (about {} MiB of RAM would be needed); \
-             split the input or raise --max-points",
-            count * (record_length as u64 * 3 + 16) / (1024 * 1024)
-        )));
-    }
-    let count = count as usize;
     let extra_bytes = record_length - base_in;
-    let scale = [rd_f64(bytes, 131)?, rd_f64(bytes, 139)?, rd_f64(bytes, 147)?];
-    let offset = [rd_f64(bytes, 155)?, rd_f64(bytes, 163)?, rd_f64(bytes, 171)?];
+    let scale = [rd_f64(&header, 131)?, rd_f64(&header, 139)?, rd_f64(&header, 147)?];
+    let offset = [rd_f64(&header, 155)?, rd_f64(&header, 163)?, rd_f64(&header, 171)?];
     if !scale.iter().all(|s| s.is_finite() && *s > 0.0) || !offset.iter().all(|o| o.is_finite()) {
         return Err(bad("invalid scale or offset"));
     }
-    if point_offset < header_size || point_offset > bytes.len() {
+    if point_offset < header_size || point_offset > size {
         return Err(bad("invalid offset to point data"));
     }
-    let mut vlrs = read_vlrs(bytes, header_size, vlr_count, point_offset)?;
-    if version.1 >= 4 && header_size >= 375 {
-        let evlr_start = rd_u64(bytes, 235)? as usize;
-        let evlr_count = rd_u32(bytes, 243)?;
+    let mut vlrs = read_las_vlrs(reader, header_size..point_offset, vlr_count, false, io_error)?;
+    if extended {
+        let evlr_start = rd_u64(&header, 235)?;
+        let evlr_count = rd_u32(&header, 243)?;
         if evlr_count > 0 && evlr_start >= point_offset {
-            vlrs.extend(read_evlrs(bytes, evlr_start, evlr_count)?);
+            vlrs.extend(read_las_vlrs(reader, evlr_start..size, evlr_count, true, io_error)?);
         }
     }
 
-    let raw = if compressed {
+    let laz = if compressed {
         let vlr = vlrs
             .iter()
             .find(|v| v.user_id == LazVlr::USER_ID && v.record_id == LazVlr::RECORD_ID)
             .ok_or_else(|| bad("compressed point format without a LASzip VLR"))?;
-        let laz_vlr = LazVlr::from_buffer(&vlr.data)?;
-        if laz_vlr.items_size() != record_length as u64 {
+        let laz = LazVlr::from_buffer(&vlr.data)?;
+        if laz.items_size() != record_length as u64 {
             return Err(bad("LASzip items do not match the record length"));
         }
-        let mut cursor = Cursor::new(bytes);
-        cursor.seek(SeekFrom::Start(point_offset as u64)).map_err(|e| OptimizerError::Laz(e.to_string()))?;
-        let mut decompressor = LasZipDecompressor::new(cursor, laz_vlr)?;
-        let mut out = vec![0u8; count * record_length as usize];
-        for block in out.chunks_mut(CANCEL_BLOCK * record_length as usize) {
-            cancel.check()?;
-            decompressor.decompress_many(block).map_err(|e| OptimizerError::Laz(e.to_string()))?;
-        }
-        out
+        Some(laz)
     } else {
-        slice(bytes, point_offset, count * record_length as usize).map_err(|_| bad("point data is truncated"))?.to_vec()
+        if count > (size - point_offset) / u64::from(record_length) {
+            return Err(bad("point data is truncated"));
+        }
+        None
     };
 
     let mut warnings = Vec::new();
@@ -351,46 +553,12 @@ pub fn read_point_cloud_cancellable(bytes: &[u8], max_points: u64, cancel: &Canc
         2 | 3 | 7 => 7,
         _ => 8,
     };
-    let out_length = base_record_length(pdrf).unwrap_or(30) + extra_bytes;
-    let in_len = record_length as usize;
-    let out_len = out_length as usize;
-    cancel.check()?;
-    let mut records = vec![0u8; count * out_len];
-    records.par_chunks_mut(out_len * CANCEL_BLOCK).zip(raw.par_chunks(in_len * CANCEL_BLOCK)).try_for_each(|(out, src)| {
-        cancel.check()?;
-        for (out, src) in out.chunks_exact_mut(out_len).zip(src.chunks_exact(in_len)) {
-            normalize_record(format, src, out, base_in as usize, extra_bytes as usize);
-        }
-        Ok::<(), OptimizerError>(())
-    })?;
-    drop(raw);
-    cancel.check()?;
-    let mut rgb_scaled = false;
-    if pdrf != 6 {
-        let max = records
-            .par_chunks(out_len)
-            .map(|r| {
-                let rgb = (0..3).map(|i| le16(r, 30 + 2 * i)).max().unwrap_or(0);
-                if pdrf == 8 { rgb.max(le16(r, 36)) } else { rgb }
-            })
-            .max()
-            .unwrap_or(0);
-        if max <= 255 {
-            rgb_scaled = true;
-            let fields = if pdrf == 8 { 4 } else { 3 };
-            records.par_chunks_mut(out_len).for_each(|r| {
-                for i in 0..fields {
-                    let at = 30 + 2 * i;
-                    let value = le16(r, at) * 257;
-                    r[at..at + 2].copy_from_slice(&value.to_le_bytes());
-                }
-            });
-        }
-    }
-
+    let out_length = base_record_length(pdrf)
+        .and_then(|length| length.checked_add(extra_bytes))
+        .ok_or_else(|| bad("normalized LAS record exceeds the LAS 1.4 record-size limit"))?;
     let mut guid = [0u8; 16];
-    guid.copy_from_slice(slice(bytes, 8, 16)?);
-    Ok(PointCloud {
+    guid.copy_from_slice(slice(&header, 8, 16)?);
+    let cloud = PointCloud {
         source_version: version,
         source_format: format,
         pdrf,
@@ -399,24 +567,21 @@ pub fn read_point_cloud_cancellable(bytes: &[u8], max_points: u64, cancel: &Canc
         count,
         scale,
         offset,
-        file_source_id: rd_u16(bytes, 4)?,
-        gps_standard_time: rd_u16(bytes, 6)? & 1 != 0,
+        file_source_id: rd_u16(&header, 4)?,
+        gps_standard_time: rd_u16(&header, 6)? & 1 != 0,
         guid,
-        creation: (rd_u16(bytes, 90)?, rd_u16(bytes, 92)?),
-        records,
+        creation: (rd_u16(&header, 90)?, rd_u16(&header, 92)?),
+        records: Vec::new(),
         wkt,
         extra_bytes_vlr,
-        rgb_scaled,
+        rgb_scaled: false,
         warnings,
-    })
+    };
+    Ok(LasInput { cloud, point_offset, record_length, base_in, laz })
 }
 
 /// Converts one record of `format` to PDRF 6/7/8 layout (extra bytes appended).
 fn normalize_record(format: u8, src: &[u8], out: &mut [u8], base_in: usize, extra: usize) {
-    if format >= 6 {
-        out.copy_from_slice(src);
-        return;
-    }
     out[0..14].copy_from_slice(&src[0..14]); // X, Y, Z, intensity
     let bits = src[14];
     let return_number = bits & 0x07;
@@ -469,6 +634,18 @@ impl NodeKey {
             z: self.z * 2 + (octant >> 2 & 1) as i32,
         }
     }
+
+    fn contains(self, key: Self) -> bool {
+        let depth = key.d - self.d;
+        depth >= 0 && key.x >> depth == self.x && key.y >> depth == self.y && key.z >> depth == self.z
+    }
+
+    fn is_valid(self) -> bool {
+        if !(0..=MAX_DEPTH as i32).contains(&self.d) {
+            return false;
+        }
+        [self.x, self.y, self.z].iter().all(|&axis| axis >= 0 && u64::from(axis as u32) < (1 << self.d))
+    }
 }
 
 /// Root cube of the octree.
@@ -490,33 +667,70 @@ impl Cube {
         (min, [min[0] + size, min[1] + size, min[2] + size])
     }
 
-    fn enclosing(min: [f64; 3], max: [f64; 3], scale: [f64; 3]) -> Cube {
+    fn enclosing(min: [f64; 3], max: [f64; 3], scale: [f64; 3]) -> Result<Cube> {
         let center = [(min[0] + max[0]) / 2.0, (min[1] + max[1]) / 2.0, (min[2] + max[2]) / 2.0];
         let extent = (0..3).map(|i| (max[i] - min[i]) / 2.0).fold(0.0f64, f64::max);
         let floor = scale.iter().copied().fold(0.0f64, f64::max);
         let mut halfsize = extent.max(floor) * (1.0 + 1e-9) + floor * 1e-3;
-        loop {
+        while halfsize.is_finite() && center.iter().all(|value| value.is_finite()) {
             let cube = Cube { center, halfsize };
             let (lo, hi) = cube.bounds(NodeKey::ROOT);
-            if (0..3).all(|i| lo[i] <= min[i] && max[i] <= hi[i]) {
-                return cube;
+            if (0..3).all(|i| lo[i].is_finite() && hi[i].is_finite() && lo[i] <= min[i] && max[i] <= hi[i]) {
+                return Ok(cube);
             }
             halfsize *= 1.0 + 1e-6;
         }
+        Err(bad("point coordinates exceed a finite COPC cube"))
     }
 }
 
 /// Octree nodes with the indices of the points they store.
 type NodeList = Vec<(NodeKey, Vec<u32>)>;
 
+fn position(cloud: &PointCloud, record: &[u8]) -> [f64; 3] {
+    std::array::from_fn(|i| le32i(record, 4 * i) as f64 * cloud.scale[i] + cloud.offset[i])
+}
+
+/// Cached cube arithmetic for repeated applications of the same node classifier.
+struct Classifier {
+    min: [f64; 3],
+    voxel: f64,
+    child_min: [f64; 3],
+}
+
+impl Classifier {
+    fn new(cube: Cube, key: NodeKey) -> Self {
+        let (min, max) = cube.bounds(key);
+        Self { min, voxel: (max[0] - min[0]) / VOXEL_GRID as f64, child_min: cube.bounds(key.child(7)).0 }
+    }
+
+    fn classify(&self, point: [f64; 3]) -> (usize, usize) {
+        let cell = |axis: usize| (((point[axis] - self.min[axis]) / self.voxel).floor().max(0.0) as usize).min(GRID - 1);
+        let voxel = cell(0) + GRID * (cell(1) + GRID * cell(2));
+        let octant = usize::from(point[0] >= self.child_min[0])
+            | usize::from(point[1] >= self.child_min[1]) << 1
+            | usize::from(point[2] >= self.child_min[2]) << 2;
+        (voxel, octant)
+    }
+}
+
+fn occupy(occupied: &mut [u64], id: usize) -> bool {
+    let (word, bit) = (&mut occupied[id / 64], 1u64 << (id % 64));
+    let vacant = *word & bit == 0;
+    *word |= bit;
+    vacant
+}
+
 struct Builder<'a> {
-    positions: &'a [[f64; 3]],
+    cloud: &'a PointCloud,
+    records: &'a [u8],
     cube: Cube,
     leaf_capacity: usize,
     record_length: u64,
     ctx: &'a OptimizeContext,
     assigned: AtomicU64,
     total: u64,
+    report_index: bool,
 }
 
 impl Builder<'_> {
@@ -526,27 +740,23 @@ impl Builder<'_> {
         if points.len() <= self.leaf_capacity || depth >= MAX_DEPTH {
             return self.finish(key, points);
         }
-        let (min, max) = self.cube.bounds(key);
-        let voxel = (max[0] - min[0]) / VOXEL_GRID as f64;
-        let child = self.cube.bounds(key.child(7)).0; // midpoint planes (upper child minimum)
-        let grid = VOXEL_GRID as usize;
-        let mut occupied = vec![0u64; grid * grid * grid / 64];
+        let classifier = Classifier::new(self.cube, key);
+        let mut occupied = vec![0u64; VOXEL_WORDS];
         let mut kept = Vec::new();
         let mut children: [Vec<u32>; 8] = Default::default();
-        for &index in &points {
-            let p = self.positions[index as usize];
-            let cell = |axis: usize| (((p[axis] - min[axis]) / voxel).floor().max(0.0) as usize).min(grid - 1);
-            let id = cell(0) + grid * (cell(1) + grid * cell(2));
-            let (word, bit) = (id / 64, 1u64 << (id % 64));
-            if occupied[word] & bit == 0 {
-                occupied[word] |= bit;
+        for (i, &index) in points.iter().enumerate() {
+            if i % CANCEL_BLOCK == 0 {
+                self.ctx.cancel.check()?;
+            }
+            let at = index as usize * self.record_length as usize;
+            let (id, octant) = classifier.classify(position(self.cloud, &self.records[at..]));
+            if occupy(&mut occupied, id) {
                 kept.push(index);
             } else {
-                let octant =
-                    usize::from(p[0] >= child[0]) | usize::from(p[1] >= child[1]) << 1 | usize::from(p[2] >= child[2]) << 2;
                 children[octant].push(index);
             }
         }
+        drop(occupied);
         drop(points);
         let mut nodes = self.finish(key, kept)?;
         let subtrees: Vec<Result<NodeList>> = children
@@ -562,17 +772,22 @@ impl Builder<'_> {
     }
 
     fn finish(&self, key: NodeKey, points: Vec<u32>) -> Result<NodeList> {
-        if points.len() as u64 * self.record_length > MAX_NODE_BYTES || points.len() > i32::MAX as usize {
-            return Err(OptimizerError::TooLarge(format!(
-                "octree node {key:?} holds {} points (more than 256 MiB) at the depth limit; \
-                 the input has too many duplicate points",
-                points.len()
-            )));
+        check_node_size(key, points.len() as u64, self.record_length)?;
+        if self.report_index {
+            let done = self.assigned.fetch_add(points.len() as u64, Ordering::Relaxed) + points.len() as u64;
+            self.ctx.progress.report(Stage::Index, done, self.total);
         }
-        let done = self.assigned.fetch_add(points.len() as u64, Ordering::Relaxed) + points.len() as u64;
-        self.ctx.progress.report(Stage::Index, done, self.total);
         Ok(vec![(key, points)])
     }
+}
+
+fn check_node_size(key: NodeKey, points: u64, len: u64) -> Result<()> {
+    if points > MAX_NODE_BYTES / len || points > i32::MAX as u64 {
+        return Err(OptimizerError::TooLarge(format!(
+            "octree node {key:?} holds {points} points and exceeds the 256 MiB or signed 32-bit node limit"
+        )));
+    }
+    Ok(())
 }
 
 /// Built octree: per-node point indices in key order.
@@ -584,14 +799,13 @@ pub struct Octree {
 
 /// Builds the ADD octree: every point is stored in exactly one node.
 pub fn build_octree(cloud: &PointCloud, options: &CopcOptions, ctx: &OptimizeContext) -> Result<(Octree, [f64; 3], [f64; 3])> {
+    let count =
+        u32::try_from(cloud.count).map_err(|_| OptimizerError::TooLarge("in-memory octree exceeds u32 indices".into()))?;
     let len = cloud.record_length as usize;
-    let positions: Vec<[f64; 3]> = cloud
+    let (min, max) = cloud
         .records
         .par_chunks(len)
-        .map(|r| std::array::from_fn(|i| le32i(r, 4 * i) as f64 * cloud.scale[i] + cloud.offset[i]))
-        .collect();
-    let (min, max) = positions
-        .par_iter()
+        .map(|record| position(cloud, record))
         .fold(
             || ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]),
             |(mut lo, mut hi), p| {
@@ -609,17 +823,19 @@ pub fn build_octree(cloud: &PointCloud, options: &CopcOptions, ctx: &OptimizeCon
     if !min.iter().chain(&max).all(|v| v.is_finite()) {
         return Err(bad("non-finite point coordinates"));
     }
-    let cube = Cube::enclosing(min, max, cloud.scale);
+    let cube = Cube::enclosing(min, max, cloud.scale)?;
     let builder = Builder {
-        positions: &positions,
+        cloud,
+        records: &cloud.records,
         cube,
         leaf_capacity: options.leaf_capacity.max(1),
         record_length: len as u64,
         ctx,
         assigned: AtomicU64::new(0),
-        total: cloud.count as u64,
+        total: cloud.count,
+        report_index: true,
     };
-    let nodes = builder.build(NodeKey::ROOT, (0..cloud.count as u32).collect())?;
+    let nodes = builder.build(NodeKey::ROOT, (0..count).collect())?;
     let nodes: BTreeMap<_, _> = nodes.into_iter().collect();
     let spacing = 2.0 * cube.halfsize / VOXEL_GRID as f64;
     Ok((Octree { cube, spacing, nodes }, min, max))
@@ -641,6 +857,7 @@ fn vlr_header(out: &mut Vec<u8>, user: &str, record_id: u16, length: u16, descri
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CopcStats {
+    pub mode: &'static str,
     pub points: u64,
     pub nodes: u64,
     pub max_depth: u32,
@@ -655,201 +872,433 @@ pub struct CopcStats {
     pub has_wkt: bool,
 }
 
-/// Converts LAS/LAZ bytes into COPC bytes.
+/// Converts LAS/LAZ bytes into COPC bytes. File callers should use [`convert`].
 pub fn copc_from_bytes(bytes: &[u8], options: &CopcOptions, ctx: &OptimizeContext) -> Result<(Vec<u8>, CopcStats, Vec<String>)> {
+    let io_error = |error: io::Error| bad(error.to_string());
+    let mut reader = Cursor::new(bytes);
+    let mut writer = Cursor::new(Vec::new());
     ctx.progress.report(Stage::Read, 0, 1);
-    let cloud = read_point_cloud_cancellable(bytes, options.max_points, &ctx.cancel)?;
-    ctx.cancel.check()?;
-    ctx.progress.report(Stage::Normalize, 1, 1);
-    let (tree, min, max) = build_octree(&cloud, options, ctx)?;
-    ctx.cancel.check()?;
-    let items = laz_items(cloud.pdrf, cloud.extra_bytes)?;
-    let len = cloud.record_length as usize;
-    let total = tree.nodes.len() as u64;
-    let encoded = AtomicU64::new(0);
-    let chunks: Vec<Result<Vec<u8>>> = tree
-        .nodes
-        .par_iter()
-        .map(|(_, points)| {
-            ctx.cancel.check()?;
-            let mut records = Vec::with_capacity(points.len() * len);
-            for &index in points {
-                let at = index as usize * len;
-                records.extend_from_slice(&cloud.records[at..at + len]);
-            }
-            let chunk = compress_chunk(&items, &records)?;
-            ctx.progress.report(Stage::Encode, encoded.fetch_add(1, Ordering::Relaxed) + 1, total);
-            Ok(chunk)
+    let input = read_las_layout(&mut reader, bytes.len() as u64, &io_error)?;
+    let temp = std::env::temp_dir();
+    let (stats, warnings, _) = encode_input(input, &mut reader, &mut writer, &temp.join("copc"), options, ctx, [&io_error; 2])?;
+    Ok((writer.into_inner(), stats, warnings))
+}
+
+const FIXED_OVERHEAD: u64 = 96 * MIB;
+const SMALL_NODE_BYTES: u64 = 75 * MIB;
+const TYPICAL_ENCODE_SCRATCH: u64 = 192 * MIB;
+const MAX_NODE_COMPRESS_SCRATCH: u64 = 384 * MIB;
+
+struct MemoryPlan {
+    fast: bool,
+    slots: usize,
+    bucket_cap: u64,
+}
+
+impl MemoryPlan {
+    fn new(input: &LasInput, options: &CopcOptions) -> Result<Self> {
+        let budget = options.memory_budget_bytes;
+        if budget < MIN_MEMORY_BUDGET_MB * MIB {
+            return Err(bad(format!("COPC memory budget must be at least {MIN_MEMORY_BUDGET_MB} MiB")));
+        }
+        let threads = rayon::current_num_threads().max(1) as u64;
+        let output_len = u64::from(input.cloud.record_length);
+        let input_len = if input.cloud.source_format >= 6 { 0 } else { u64::from(input.record_length) };
+        let count = input.cloud.count;
+        let voxel_bytes = threads * (VOXEL_WORDS as u64 * 8);
+        let encoder = (threads * MAX_NODE_COMPRESS_SCRATCH).min(count.saturating_mul(output_len * 3));
+        let fast_peak = count
+            .saturating_mul(input_len + output_len + 24)
+            .saturating_add(encoder)
+            .saturating_add(FIXED_OVERHEAD + voxel_bytes);
+        let encode_budget = (budget / 3).min(budget.saturating_sub(FIXED_OVERHEAD + MAX_NODE_BYTES + voxel_bytes));
+        let slots = (encode_budget / TYPICAL_ENCODE_SCRATCH).clamp(1, threads);
+        let encode_scratch = (slots * TYPICAL_ENCODE_SCRATCH).max(MAX_NODE_COMPRESS_SCRATCH);
+        let available = budget.saturating_sub(FIXED_OVERHEAD + encode_scratch + voxel_bytes);
+        let bucket_cap =
+            ((u128::from(available) * u128::from(output_len) / u128::from(output_len + 8)) as u64).max(MAX_NODE_BYTES);
+        Ok(Self {
+            fast: count <= u32::MAX as u64
+                && fast_peak <= budget
+                && !options.force_out_of_core
+                && options.bucket_cap_override.is_none(),
+            slots: slots as usize,
+            bucket_cap: options.bucket_cap_override.unwrap_or(bucket_cap),
         })
-        .collect();
-    let chunks = chunks.into_iter().collect::<Result<Vec<_>>>()?;
-    ctx.cancel.check()?;
-    ctx.progress.report(Stage::Write, 0, 1);
+    }
+}
 
-    // GPS range and return histogram.
-    let (gps_min, gps_max, by_return) = cloud
-        .records
-        .par_chunks(len)
-        .fold(
-            || (f64::INFINITY, f64::NEG_INFINITY, [0u64; 15]),
-            |(lo, hi, mut returns), r| {
-                let gps = le64f(r, 22);
-                let n = (r[14] & 0x0F) as usize;
-                if (1..=15).contains(&n) {
-                    returns[n - 1] += 1;
-                }
-                (lo.min(gps), hi.max(gps), returns)
-            },
-        )
-        .reduce(
-            || (f64::INFINITY, f64::NEG_INFINITY, [0u64; 15]),
-            |a, b| (a.0.min(b.0), a.1.max(b.1), std::array::from_fn(|i| a.2[i] + b.2[i])),
-        );
-    let (gps_min, gps_max) = if gps_min.is_finite() { (gps_min, gps_max) } else { (0.0, 0.0) };
+fn check_point_limit(count: u64, ceiling: Option<u64>) -> Result<()> {
+    if let Some(limit) = ceiling
+        && count > limit
+    {
+        return Err(OptimizerError::TooLarge(format!("{count} points exceed the --max-points limit of {limit}")));
+    }
+    Ok(())
+}
 
-    // VLRs.
-    let laz_vlr = LazVlrBuilder::new(items).with_variable_chunk_size().build();
-    let mut laz_payload = Vec::new();
-    laz_vlr.write_to(&mut laz_payload).map_err(|e| OptimizerError::Laz(e.to_string()))?;
-    let mut extra_vlrs = Vec::new();
-    let mut vlr_count = 2u32;
-    if let Some(wkt) = &cloud.wkt {
-        vlr_header(&mut extra_vlrs, PROJECTION_USER, 2112, wkt.len() as u16, "OGC WKT");
-        extra_vlrs.extend_from_slice(wkt);
-        vlr_count += 1;
-    }
-    if let Some(eb) = &cloud.extra_bytes_vlr {
-        vlr_header(&mut extra_vlrs, SPEC_USER, 4, eb.len() as u16, "Extra Bytes");
-        extra_vlrs.extend_from_slice(eb);
-        vlr_count += 1;
-    }
-    let point_offset = COPC_INFO_END + 54 + laz_payload.len() + extra_vlrs.len();
+struct PointStats {
+    min: [f64; 3],
+    max: [f64; 3],
+    gps_min: f64,
+    gps_max: f64,
+    by_return: [u64; 15],
+}
 
-    // Chunk layout.
-    let mut chunk_offsets = Vec::with_capacity(chunks.len());
-    let mut at = point_offset as u64 + 8;
-    for chunk in &chunks {
-        chunk_offsets.push(at);
-        at += chunk.len() as u64;
+impl PointStats {
+    fn new() -> Self {
+        Self {
+            min: [f64::INFINITY; 3],
+            max: [f64::NEG_INFINITY; 3],
+            gps_min: f64::INFINITY,
+            gps_max: f64::NEG_INFINITY,
+            by_return: [0; 15],
+        }
     }
-    let chunk_table_offset = at;
-    let mut table = ChunkTable::default();
-    for (chunk, points) in chunks.iter().zip(tree.nodes.values()) {
-        table.push(ChunkTableEntry { point_count: points.len() as u64, byte_count: chunk.len() as u64 });
-    }
-    let mut table_bytes = Vec::new();
-    table.write_to(&mut table_bytes, &laz_vlr).map_err(|e| OptimizerError::Laz(e.to_string()))?;
-    let evlr_start = chunk_table_offset + table_bytes.len() as u64;
-    let hierarchy_size = tree.nodes.len() as u64 * 32;
 
-    // Header.
-    let mut out = Vec::with_capacity(evlr_start as usize + 60 + hierarchy_size as usize);
-    out.extend_from_slice(b"LASF");
-    out.extend_from_slice(&cloud.file_source_id.to_le_bytes());
-    out.extend_from_slice(&((1u16 << 4) | u16::from(cloud.gps_standard_time)).to_le_bytes());
-    out.extend_from_slice(&cloud.guid);
-    out.extend_from_slice(&[1, 4]);
-    put_text(&mut out, "WebViewer optimizer", 32);
-    put_text(&mut out, concat!("webviewer-opt ", env!("CARGO_PKG_VERSION")), 32);
-    out.extend_from_slice(&cloud.creation.0.to_le_bytes());
-    out.extend_from_slice(&cloud.creation.1.to_le_bytes());
-    out.extend_from_slice(&(HEADER_SIZE as u16).to_le_bytes());
-    out.extend_from_slice(&(point_offset as u32).to_le_bytes());
-    out.extend_from_slice(&vlr_count.to_le_bytes());
-    out.push(cloud.pdrf | 0x80);
-    out.extend_from_slice(&cloud.record_length.to_le_bytes());
-    out.extend_from_slice(&[0u8; 4 + 20]); // legacy point count and legacy by-return counts
-    for value in cloud.scale.iter().chain(&cloud.offset) {
-        out.extend_from_slice(&value.to_le_bytes());
+    fn add_return(&mut self, record: &[u8]) {
+        let gps = le64f(record, 22);
+        self.gps_min = self.gps_min.min(gps);
+        self.gps_max = self.gps_max.max(gps);
+        if let Some(count) = self.by_return.get_mut((record[14] & 15).wrapping_sub(1) as usize) {
+            *count += 1;
+        }
     }
-    for axis in 0..3 {
-        out.extend_from_slice(&max[axis].to_le_bytes());
-        out.extend_from_slice(&min[axis].to_le_bytes());
-    }
-    out.extend_from_slice(&0u64.to_le_bytes()); // waveform data
-    out.extend_from_slice(&evlr_start.to_le_bytes());
-    out.extend_from_slice(&1u32.to_le_bytes());
-    out.extend_from_slice(&(cloud.count as u64).to_le_bytes());
-    for value in by_return {
-        out.extend_from_slice(&value.to_le_bytes());
-    }
-    debug_assert_eq!(out.len(), HEADER_SIZE);
 
-    // VLR 1: COPC info.
-    vlr_header(&mut out, COPC_USER, 1, 160, "COPC info");
-    for value in tree.cube.center {
-        out.extend_from_slice(&value.to_le_bytes());
+    fn add_position(&mut self, p: [f64; 3]) {
+        for (axis, value) in p.into_iter().enumerate() {
+            self.min[axis] = self.min[axis].min(value);
+            self.max[axis] = self.max[axis].max(value);
+        }
     }
-    out.extend_from_slice(&tree.cube.halfsize.to_le_bytes());
-    out.extend_from_slice(&tree.spacing.to_le_bytes());
-    out.extend_from_slice(&(evlr_start + 60).to_le_bytes());
-    out.extend_from_slice(&hierarchy_size.to_le_bytes());
-    out.extend_from_slice(&gps_min.to_le_bytes());
-    out.extend_from_slice(&gps_max.to_le_bytes());
-    out.extend_from_slice(&[0u8; 88]);
-    debug_assert_eq!(out.len(), COPC_INFO_END);
 
-    // VLR 2: LASzip, then optional VLRs.
-    vlr_header(&mut out, LazVlr::USER_ID, LazVlr::RECORD_ID, laz_payload.len() as u16, "https://laszip.org");
-    out.extend_from_slice(&laz_payload);
-    out.extend_from_slice(&extra_vlrs);
-    debug_assert_eq!(out.len(), point_offset);
-
-    // Point data.
-    out.extend_from_slice(&(chunk_table_offset as i64).to_le_bytes());
-    for chunk in &chunks {
-        out.extend_from_slice(chunk);
+    fn cube(&self, scale: [f64; 3]) -> Result<Cube> {
+        if !self.min.iter().chain(&self.max).all(|v| v.is_finite()) {
+            return Err(bad("non-finite point coordinates"));
+        }
+        Cube::enclosing(self.min, self.max, scale)
     }
-    out.extend_from_slice(&table_bytes);
+}
 
-    // Hierarchy EVLR.
-    out.extend_from_slice(&0u16.to_le_bytes());
-    put_text(&mut out, COPC_USER, 16);
-    out.extend_from_slice(&1000u16.to_le_bytes());
-    out.extend_from_slice(&hierarchy_size.to_le_bytes());
-    put_text(&mut out, "EPT hierarchy", 32);
-    for ((key, points), (offset, chunk)) in tree.nodes.iter().zip(chunk_offsets.iter().zip(&chunks)) {
-        for value in [key.d, key.x, key.y, key.z] {
+struct OutputLayout {
+    items: Vec<LazItem>,
+    laz_vlr: LazVlr,
+    vlrs: Vec<u8>,
+    vlr_count: u32,
+    point_offset: u64,
+}
+
+impl OutputLayout {
+    fn new(cloud: &PointCloud) -> Result<Self> {
+        let items = laz_items(cloud.pdrf, cloud.extra_bytes)?;
+        let laz_vlr = LazVlrBuilder::new(items.clone()).with_variable_chunk_size().build();
+        let mut laz_payload = Vec::new();
+        laz_vlr.write_to(&mut laz_payload).map_err(laz_error)?;
+        let mut vlrs = Vec::new();
+        vlr_header(&mut vlrs, LazVlr::USER_ID, LazVlr::RECORD_ID, laz_payload.len() as u16, "https://laszip.org");
+        vlrs.extend(laz_payload);
+        let mut vlr_count = 2;
+        if let Some(wkt) = &cloud.wkt {
+            vlr_header(&mut vlrs, PROJECTION_USER, 2112, wkt.len() as u16, "OGC WKT");
+            vlrs.extend_from_slice(wkt);
+            vlr_count += 1;
+        }
+        if let Some(eb) = &cloud.extra_bytes_vlr {
+            vlr_header(&mut vlrs, SPEC_USER, 4, eb.len() as u16, "Extra Bytes");
+            vlrs.extend_from_slice(eb);
+            vlr_count += 1;
+        }
+        let point_offset = (COPC_INFO_END + vlrs.len()) as u64;
+        Ok(Self { items, laz_vlr, vlrs, vlr_count, point_offset })
+    }
+
+    fn header(&self, cloud: &PointCloud, points: &PointStats, cube: Cube, footer: Footer) -> Vec<u8> {
+        let mut out = Vec::with_capacity(COPC_INFO_END);
+        out.extend_from_slice(b"LASF");
+        out.extend_from_slice(&cloud.file_source_id.to_le_bytes());
+        out.extend_from_slice(&((1u16 << 4) | u16::from(cloud.gps_standard_time)).to_le_bytes());
+        out.extend_from_slice(&cloud.guid);
+        out.extend_from_slice(&[1, 4]);
+        put_text(&mut out, "WebViewer optimizer", 32);
+        put_text(&mut out, concat!("webviewer-opt ", env!("CARGO_PKG_VERSION")), 32);
+        out.extend_from_slice(&cloud.creation.0.to_le_bytes());
+        out.extend_from_slice(&cloud.creation.1.to_le_bytes());
+        out.extend_from_slice(&(HEADER_SIZE as u16).to_le_bytes());
+        out.extend_from_slice(&(self.point_offset as u32).to_le_bytes());
+        out.extend_from_slice(&self.vlr_count.to_le_bytes());
+        out.push(cloud.pdrf | 0x80);
+        out.extend_from_slice(&cloud.record_length.to_le_bytes());
+        out.extend_from_slice(&[0u8; 4 + 20]);
+        for value in cloud.scale.iter().chain(&cloud.offset) {
             out.extend_from_slice(&value.to_le_bytes());
         }
-        out.extend_from_slice(&offset.to_le_bytes());
-        out.extend_from_slice(&(chunk.len() as i32).to_le_bytes());
-        out.extend_from_slice(&(points.len() as i32).to_le_bytes());
+        for axis in 0..3 {
+            out.extend_from_slice(&points.max[axis].to_le_bytes());
+            out.extend_from_slice(&points.min[axis].to_le_bytes());
+        }
+        out.extend_from_slice(&0u64.to_le_bytes());
+        out.extend_from_slice(&footer.evlr_start.to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&cloud.count.to_le_bytes());
+        for value in points.by_return {
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+        debug_assert_eq!(out.len(), HEADER_SIZE);
+        vlr_header(&mut out, COPC_USER, 1, 160, "COPC info");
+        for value in cube.center {
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+        out.extend_from_slice(&cube.halfsize.to_le_bytes());
+        out.extend_from_slice(&(2.0 * cube.halfsize / VOXEL_GRID as f64).to_le_bytes());
+        out.extend_from_slice(&(footer.evlr_start + 60).to_le_bytes());
+        out.extend_from_slice(&footer.root_hier_size.to_le_bytes());
+        let gps = if points.gps_min.is_finite() { [points.gps_min, points.gps_max] } else { [0.0; 2] };
+        for value in gps {
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+        out.extend_from_slice(&[0u8; 88]);
+        debug_assert_eq!(out.len(), COPC_INFO_END);
+        out
     }
-    ctx.progress.report(Stage::Write, 1, 1);
+}
 
-    let stats = CopcStats {
-        points: cloud.count as u64,
-        nodes: tree.nodes.len() as u64,
-        max_depth: tree.nodes.keys().map(|k| k.d as u32).max().unwrap_or(0),
-        point_format: cloud.pdrf,
-        record_length: cloud.record_length,
-        source_format: cloud.source_format,
-        source_version: format!("{}.{}", cloud.source_version.0, cloud.source_version.1),
-        center: tree.cube.center,
-        halfsize: tree.cube.halfsize,
-        spacing: tree.spacing,
-        rgb_scaled_8_to_16: cloud.rgb_scaled,
-        has_wkt: cloud.wkt.is_some(),
-    };
-    Ok((out, stats, cloud.warnings))
+struct Footer {
+    evlr_start: u64,
+    root_hier_size: u64,
+}
+
+struct ChunkWriter<'a, W> {
+    writer: &'a mut W,
+    layout: OutputLayout,
+    table: ChunkTable,
+    entries: Vec<HierarchyEntry>,
+    at: u64,
+    ctx: &'a OptimizeContext,
+    io_error: IoError<'a>,
+    report_points: bool,
+    done: u64,
+    total: u64,
+}
+
+fn laz_error(error: io::Error) -> OptimizerError {
+    OptimizerError::Laz(error.to_string())
+}
+
+impl<'a, W: Write + Seek> ChunkWriter<'a, W> {
+    fn new(
+        writer: &'a mut W,
+        cloud: &PointCloud,
+        ctx: &'a OptimizeContext,
+        io_error: IoError<'a>,
+        report_points: bool,
+        total: u64,
+    ) -> Result<Self> {
+        let layout = OutputLayout::new(cloud)?;
+        writer.write_all(&[0; COPC_INFO_END]).map_err(io_error)?;
+        writer.write_all(&layout.vlrs).map_err(io_error)?;
+        writer.write_all(&[0; 8]).map_err(io_error)?;
+        let at = layout.point_offset + 8;
+        Ok(Self {
+            writer,
+            layout,
+            table: ChunkTable::default(),
+            entries: Vec::new(),
+            at,
+            ctx,
+            io_error,
+            report_points,
+            done: 0,
+            total,
+        })
+    }
+
+    fn record_chunk(&mut self, key: NodeKey, count: u64, bytes: u64) -> Result<()> {
+        let byte_size =
+            i32::try_from(bytes).map_err(|_| OptimizerError::TooLarge(format!("{key:?} compressed chunk exceeds i32")))?;
+        let point_count =
+            i32::try_from(count).map_err(|_| OptimizerError::TooLarge(format!("{key:?} point count exceeds i32")))?;
+        self.entries.push(HierarchyEntry { key, offset: self.at, byte_size, point_count });
+        self.table.push(ChunkTableEntry { point_count: count, byte_count: bytes });
+        self.at += bytes;
+        self.done += if self.report_points { count } else { 1 };
+        self.ctx.progress.report(Stage::Encode, self.done, self.total);
+        Ok(())
+    }
+
+    fn encode_nodes(&mut self, nodes: &NodeList, records: &[u8], len: usize, slots: usize) -> Result<()> {
+        let mut first = 0;
+        while first < nodes.len() {
+            self.ctx.cancel.check()?;
+            let batch: Vec<_> = nodes[first..]
+                .iter()
+                .take(slots)
+                .take_while(|(_, indices)| indices.len() as u64 * len as u64 <= SMALL_NODE_BYTES)
+                .collect();
+            if batch.is_empty() {
+                let (key, indices) = &nodes[first];
+                let mut encoder = LayeredPointRecordCompressor::new(&mut *self.writer);
+                encoder.set_fields_from(&self.layout.items)?;
+                encode_indexed(&mut encoder, records, indices, len, &self.ctx.cancel)?;
+                drop(encoder);
+                let end = self.writer.stream_position().map_err(self.io_error)?;
+                self.record_chunk(*key, indices.len() as u64, end - self.at)?;
+                first += 1;
+                continue;
+            }
+
+            // Only the current batch can publish. Its channel and reorder buffer
+            // hold at most one compressed chunk per reserved slot.
+            let (send, receive) = std::sync::mpsc::sync_channel(batch.len());
+            let items = &self.layout.items;
+            let cancel = &self.ctx.cancel;
+            batch.par_iter().enumerate().for_each_with(send, |send, (i, (_, indices))| {
+                let data: Result<Vec<u8>> = (|| {
+                    let mut encoder = LayeredPointRecordCompressor::new(Vec::new());
+                    encoder.set_fields_from(items)?;
+                    encode_indexed(&mut encoder, records, indices, len, cancel)?;
+                    Ok(encoder.into_inner())
+                })();
+                let _ = send.send((i, data));
+            });
+            let mut reorder: Vec<_> = receive.into_iter().collect();
+            reorder.sort_unstable_by_key(|(index, _)| *index);
+            for (index, data) in reorder {
+                self.ctx.cancel.check()?;
+                let data = data?;
+                let (key, indices) = batch[index];
+                self.writer.write_all(&data).map_err(self.io_error)?;
+                self.record_chunk(*key, indices.len() as u64, data.len() as u64)?;
+            }
+            first += batch.len();
+        }
+        Ok(())
+    }
+
+    fn finish(mut self, cloud: &PointCloud, points: &PointStats, cube: Cube, options: &CopcOptions) -> Result<(CopcStats, u64)> {
+        self.ctx.cancel.check()?;
+        self.ctx.progress.report(Stage::Write, 0, 1);
+        let chunk_table_offset =
+            i64::try_from(self.at).map_err(|_| OptimizerError::TooLarge("LAZ chunk-table offset exceeds i64".into()))?;
+        if self.entries.len() > u32::MAX as usize {
+            return Err(OptimizerError::TooLarge("LAZ chunk table exceeds u32 entries".into()));
+        }
+        self.table.write_to(&mut *self.writer, &self.layout.laz_vlr).map_err(self.io_error)?;
+        drop(self.table);
+        let evlr_start = self.writer.stream_position().map_err(self.io_error)?;
+        let page_limit = options.hierarchy_page_limit.unwrap_or(HIERARCHY_PAGE_LIMIT);
+        self.entries.sort_unstable_by_key(|entry| entry.key);
+        let (root_hier_size, total_bytes) =
+            hierarchy::write(self.writer, &self.entries, evlr_start, page_limit, self.ctx, self.io_error)?;
+        let header = self.layout.header(cloud, points, cube, Footer { evlr_start, root_hier_size });
+        self.writer.rewind().map_err(self.io_error)?;
+        self.writer.write_all(&header).map_err(self.io_error)?;
+        self.writer.seek(SeekFrom::Start(self.layout.point_offset)).map_err(self.io_error)?;
+        self.writer.write_all(&chunk_table_offset.to_le_bytes()).map_err(self.io_error)?;
+        self.writer.flush().map_err(self.io_error)?;
+        self.ctx.progress.report(Stage::Write, 1, 1);
+        let stats = CopcStats {
+            mode: if self.report_points { "out-of-core" } else { "in-memory" },
+            points: cloud.count,
+            nodes: self.entries.len() as u64,
+            max_depth: self.entries.last().map_or(0, |entry| entry.key.d as u32),
+            point_format: cloud.pdrf,
+            record_length: cloud.record_length,
+            source_format: cloud.source_format,
+            source_version: format!("{}.{}", cloud.source_version.0, cloud.source_version.1),
+            center: cube.center,
+            halfsize: cube.halfsize,
+            spacing: 2.0 * cube.halfsize / VOXEL_GRID as f64,
+            rgb_scaled_8_to_16: cloud.rgb_scaled,
+            has_wkt: cloud.wkt.is_some(),
+        };
+        Ok((stats, evlr_start + 60 + total_bytes))
+    }
+}
+
+fn encode_indexed<W>(
+    encoder: &mut impl RecordCompressor<W>,
+    records: &[u8],
+    indices: &[u32],
+    len: usize,
+    cancel: &CancelToken,
+) -> Result<()> {
+    for group in indices.chunks(CANCEL_BLOCK) {
+        cancel.check()?;
+        for &index in group {
+            let at = index as usize * len;
+            encoder.compress_next(&records[at..at + len]).map_err(laz_error)?;
+        }
+    }
+    encoder.done().map_err(laz_error)
+}
+
+struct EncodeSettings<'a> {
+    options: &'a CopcOptions,
+    plan: &'a MemoryPlan,
+    ctx: &'a OptimizeContext,
+    read_error: IoError<'a>,
+    write_error: IoError<'a>,
+}
+
+fn encode_input(
+    input: LasInput,
+    reader: &mut (impl Read + Seek + Send + Sync),
+    writer: &mut (impl Write + Seek),
+    output: &Path,
+    options: &CopcOptions,
+    ctx: &OptimizeContext,
+    [read_error, write_error]: [IoError<'_>; 2],
+) -> Result<(CopcStats, Vec<String>, u64)> {
+    check_point_limit(input.cloud.count, options.max_points)?;
+    if let Some(limit) = options.hierarchy_page_limit
+        && !(8..=i32::MAX as usize / 32).contains(&limit)
+    {
+        return Err(bad("COPC hierarchy page limit must be between 8 and i32::MAX / 32 entries"));
+    }
+    let plan = MemoryPlan::new(&input, options)?;
+    if !plan.fast {
+        let scratch = ScratchDir::new(output, options.temp_dir.as_deref())?;
+        let settings = EncodeSettings { options, plan: &plan, ctx, read_error, write_error };
+        return out_of_core::encode(input, reader, writer, &scratch, &settings);
+    }
+    let cloud = input.read_all(reader, &ctx.cancel, read_error)?;
+    ctx.progress.report(Stage::Normalize, 1, 1);
+    let (tree, min, max) = build_octree(&cloud, options, ctx)?;
+    let len = cloud.record_length as usize;
+    let mut points = PointStats { min, max, ..PointStats::new() };
+    for block in cloud.records.chunks(len * CANCEL_BLOCK) {
+        ctx.cancel.check()?;
+        for record in block.chunks_exact(len) {
+            points.add_return(record);
+        }
+    }
+    let mut chunks = ChunkWriter::new(writer, &cloud, ctx, write_error, false, tree.nodes.len() as u64)?;
+    chunks.encode_nodes(&tree.nodes.into_iter().collect(), &cloud.records, len, plan.slots)?;
+    let (stats, size) = chunks.finish(&cloud, &points, tree.cube, options)?;
+    Ok((stats, cloud.warnings, size))
 }
 
 /// Converts `input` (LAS/LAZ) into `output` (`.copc.laz`) atomically.
 pub fn convert(input: &Path, output: &Path, options: &CopcOptions, ctx: &OptimizeContext) -> Result<OptimizeReport> {
     let started = Instant::now();
     let partial = PartialFile::new(output, ctx.force)?;
-    let bytes = crate::read_input(input)?;
-    let (copc, stats, warnings) = copc_from_bytes(&bytes, options, ctx)?;
-    drop(bytes);
+    ctx.progress.report(Stage::Read, 0, 1);
+    let read_error = |error| OptimizerError::io(input, error);
+    let write_error = |error| OptimizerError::io(partial.path(), error);
+    let (mut reader, layout) = open_las(input, &read_error)?;
+    let mut writer = partial.create()?;
+    let (stats, warnings, size) =
+        encode_input(layout, &mut reader, &mut writer, output, options, ctx, [&read_error, &write_error])?;
+    drop(reader);
     ctx.cancel.check()?;
-    partial.write_all(&copc)?;
-    ctx.cancel.check()?;
+    writer.get_ref().sync_data().map_err(write_error)?;
+    drop(writer);
     ctx.progress.report(Stage::Finalize, 0, 1);
+    ctx.cancel.check()?;
     partial.commit()?;
     ctx.progress.report(Stage::Done, 1, 1);
     let mut report = OptimizeReport::new(Pipeline::Copc, input, output);
-    report.output_bytes = copc.len() as u64;
+    report.output_bytes = size;
     report.items = stats.points;
     report.nodes = stats.nodes;
     report.max_depth = stats.max_depth;
@@ -902,7 +1351,25 @@ pub struct CopcInfo {
 
 /// Parses and validates a COPC file the way `copcLoader.ts` does.
 pub fn read_copc(bytes: &[u8]) -> Result<CopcInfo> {
-    if bytes.len() < COPC_INFO_END || &bytes[0..4] != b"LASF" || bytes[24] != 1 || bytes[25] != 4 {
+    read_copc_metadata(&mut Cursor::new(bytes), bytes.len() as u64, &|error| bad(error.to_string()))
+}
+
+/// Reads COPC headers and hierarchy pages from a file without reading point chunks.
+pub fn read_copc_from_file(path: &Path) -> Result<CopcInfo> {
+    let io_error = |error| OptimizerError::io(path, error);
+    let file = File::open(path).map_err(io_error)?;
+    let size = file.metadata().map_err(io_error)?.len();
+    read_copc_metadata(&mut BufReader::new(file), size, &io_error)
+}
+
+fn read_copc_metadata(reader: &mut (impl Read + Seek), size: u64, io_error: IoError<'_>) -> Result<CopcInfo> {
+    if size < COPC_INFO_END as u64 {
+        return Err(bad("truncated COPC header"));
+    }
+    let mut header = [0u8; COPC_INFO_END];
+    reader.read_exact(&mut header).map_err(io_error)?;
+    let bytes = &header;
+    if &bytes[0..4] != b"LASF" || bytes[24] != 1 || bytes[25] != 4 {
         return Err(bad("not a LAS 1.4 file"));
     }
     if rd_u16(bytes, 94)? as usize != HEADER_SIZE
@@ -921,12 +1388,13 @@ pub fn read_copc(bytes: &[u8]) -> Result<CopcInfo> {
     if record_length < base {
         return Err(bad(format!("record length {record_length} is too short for point format {point_format}")));
     }
-    let point_count = rd_u64(bytes, 247)?;
-    if point_count > u32::MAX as u64 {
-        return Err(bad(format!("point count {point_count} exceeds {}", u32::MAX)));
+    let point_end = u64::from(point_offset);
+    if point_end < COPC_INFO_END as u64 || point_end > size {
+        return Err(bad("invalid COPC point offset"));
     }
+    let point_count = rd_u64(bytes, 247)?;
     let vec3 = |at: usize| -> Result<[f64; 3]> { Ok([rd_f64(bytes, at)?, rd_f64(bytes, at + 8)?, rd_f64(bytes, at + 16)?]) };
-    let vlrs = read_vlrs(bytes, COPC_INFO_END, other_vlrs, point_offset as usize)?;
+    let vlrs = read_las_vlrs(reader, COPC_INFO_END as u64..point_end, other_vlrs, false, io_error)?;
     let laz = vlrs
         .iter()
         .find(|v| v.user_id == LazVlr::USER_ID && v.record_id == LazVlr::RECORD_ID)
@@ -958,24 +1426,7 @@ pub fn read_copc(bytes: &[u8]) -> Result<CopcInfo> {
         laz_chunk_size: laz_vlr.chunk_size(),
         entries: Vec::new(),
     };
-    if !info.root_hier_size.is_multiple_of(32) || info.root_hier_offset < point_offset as u64 {
-        return Err(bad("invalid hierarchy page"));
-    }
-    let page = slice(bytes, info.root_hier_offset as usize, info.root_hier_size as usize)?;
-    for entry in page.chunks_exact(32) {
-        let key = NodeKey { d: le32i(entry, 0), x: le32i(entry, 4), y: le32i(entry, 8), z: le32i(entry, 12) };
-        let entry = HierarchyEntry {
-            key,
-            offset: u64::from_le_bytes(entry[16..24].try_into().unwrap_or_default()),
-            byte_size: le32i(entry, 24),
-            point_count: le32i(entry, 28),
-        };
-        // point_count -1 marks a child hierarchy page; anything else negative is corrupt.
-        if entry.point_count < -1 || entry.byte_size < 0 {
-            return Err(bad(format!("invalid hierarchy entry {:?}", entry.key)));
-        }
-        info.entries.push(entry);
-    }
+    hierarchy::read(reader, size, rd_u32(bytes, 243)?, &mut info, io_error)?;
     Ok(info)
 }
 
@@ -985,19 +1436,86 @@ pub type DecodedNode = (HierarchyEntry, Vec<u8>);
 /// Decodes every node of a COPC file: `(entry, records)` in hierarchy order.
 pub fn decode_copc(bytes: &[u8]) -> Result<(CopcInfo, Vec<DecodedNode>)> {
     let info = read_copc(bytes)?;
-    let base = base_record_length(info.point_format).ok_or_else(|| bad("point format"))?;
-    let extra = info.record_length.checked_sub(base).ok_or_else(|| bad("record length is too short"))?;
-    let items = laz_items(info.point_format, extra)?;
+    let items = decoder_items(&info)?;
     let nodes = info
         .entries
         .par_iter()
         .filter(|entry| entry.point_count > 0)
         .map(|entry| {
-            let chunk = slice(bytes, entry.offset as usize, entry.byte_size as usize)?;
-            Ok((*entry, decompress_chunk(&items, chunk, entry.point_count as usize)?))
+            let offset = usize::try_from(entry.offset).map_err(|_| bad("COPC chunk exceeds address space"))?;
+            let chunk = slice(bytes, offset, entry.byte_size as usize)?;
+            Ok((*entry, decompress_chunk(&items, chunk, checked_node_count(&info, entry)?)?))
         })
         .collect::<Result<Vec<_>>>()?;
     Ok((info, nodes))
+}
+
+/// Visits each decoded node using file ranges. Only one chunk's records are
+/// materialized at a time, regardless of the total file size or point count.
+pub fn decode_copc_from_file(path: &Path, mut visit: impl FnMut(HierarchyEntry, &[u8]) -> Result<()>) -> Result<CopcInfo> {
+    let io_error = |error| OptimizerError::io(path, error);
+    let file = File::open(path).map_err(io_error)?;
+    let size = file.metadata().map_err(io_error)?.len();
+    let mut reader = BufReader::new(file);
+    let info = read_copc_metadata(&mut reader, size, &io_error)?;
+    let items = decoder_items(&info)?;
+    for entry in info.entries.iter().filter(|entry| entry.point_count > 0) {
+        let count = checked_node_count(&info, entry)?;
+        let chunk = ChunkRange::new(&mut reader, entry.offset, entry.byte_size as u64).map_err(io_error)?;
+        let records = decompress_records(&items, chunk, count)?;
+        visit(*entry, &records)?;
+    }
+    Ok(info)
+}
+
+struct ChunkRange<'a, R> {
+    reader: &'a mut R,
+    start: u64,
+    size: u64,
+    position: u64,
+}
+
+impl<'a, R: Seek> ChunkRange<'a, R> {
+    fn new(reader: &'a mut R, start: u64, size: u64) -> io::Result<Self> {
+        reader.seek(SeekFrom::Start(start))?;
+        Ok(Self { reader, start, size, position: 0 })
+    }
+}
+
+impl<R: Read> Read for ChunkRange<'_, R> {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        let len = (bytes.len() as u64).min(self.size - self.position) as usize;
+        let read = self.reader.read(&mut bytes[..len])?;
+        self.position += read as u64;
+        Ok(read)
+    }
+}
+
+impl<R: Seek> Seek for ChunkRange<'_, R> {
+    fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
+        let position = match from {
+            SeekFrom::Start(position) => Some(position),
+            SeekFrom::Current(delta) => self.position.checked_add_signed(delta),
+            SeekFrom::End(delta) => self.size.checked_add_signed(delta),
+        };
+        let position = position
+            .filter(|&position| position <= self.size)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "seek outside COPC chunk"))?;
+        self.reader.seek(SeekFrom::Start(self.start + position))?;
+        self.position = position;
+        Ok(position)
+    }
+}
+
+fn decoder_items(info: &CopcInfo) -> Result<Vec<LazItem>> {
+    let base = base_record_length(info.point_format).ok_or_else(|| bad("point format"))?;
+    let extra = info.record_length.checked_sub(base).ok_or_else(|| bad("record length is too short"))?;
+    laz_items(info.point_format, extra)
+}
+
+fn checked_node_count(info: &CopcInfo, entry: &HierarchyEntry) -> Result<usize> {
+    check_node_size(entry.key, entry.point_count as u64, u64::from(info.record_length))?;
+    Ok(entry.point_count as usize)
 }
 
 #[cfg(test)]
@@ -1091,8 +1609,81 @@ mod tests {
     }
 
     #[test]
+    fn file_conversion_matches_bytes_for_las_and_laz() {
+        use crate::atomic::PartialDir;
+        use laz::LasZipCompressor;
+
+        let target = std::env::temp_dir().join(format!("webviewer-opt-copc-{}", std::process::id()));
+        let dir = PartialDir::new(&target, false).unwrap();
+        let ctx = OptimizeContext::new(Pipeline::Copc);
+        let options = CopcOptions { max_points: Some(200_000_001), leaf_capacity: 10_000, ..Default::default() };
+        let count = CANCEL_BLOCK as u64 + 24;
+        let mut records = Vec::new();
+        for i in 0..count as i32 {
+            let mut record = [0u8; 36];
+            record[..4].copy_from_slice(&(i * 13).to_le_bytes());
+            record[4..8].copy_from_slice(&(-i).to_le_bytes());
+            record[14] = 0x11;
+            record[22..30].copy_from_slice(&(i as f64).to_le_bytes());
+            record[30..32].copy_from_slice(&(i as u16).to_le_bytes());
+            records.extend_from_slice(&record);
+        }
+        for (suffix, compressed) in [("las", false), ("laz", true)] {
+            let mut input_bytes = vec![0u8; HEADER_SIZE];
+            input_bytes[..4].copy_from_slice(b"LASF");
+            input_bytes[24..26].copy_from_slice(&[1, 4]);
+            input_bytes[94..96].copy_from_slice(&(HEADER_SIZE as u16).to_le_bytes());
+            input_bytes[104] = if compressed { 7 | 0x80 } else { 7 };
+            input_bytes[105..107].copy_from_slice(&36u16.to_le_bytes());
+            input_bytes[247..255].copy_from_slice(&count.to_le_bytes());
+            for at in [131, 139, 147] {
+                input_bytes[at..at + 8].copy_from_slice(&0.001f64.to_le_bytes());
+            }
+            let laz_vlr = LazVlrBuilder::new(laz_items(7, 0).unwrap()).with_fixed_chunk_size(997).build();
+            if compressed {
+                let mut vlr_bytes = Vec::new();
+                laz_vlr.write_to(&mut vlr_bytes).unwrap();
+                vlr_header(&mut input_bytes, LazVlr::USER_ID, LazVlr::RECORD_ID, vlr_bytes.len() as u16, "LASzip");
+                input_bytes.extend(vlr_bytes);
+                input_bytes[100..104].copy_from_slice(&1u32.to_le_bytes());
+            }
+            let point_offset = input_bytes.len() as u32;
+            input_bytes[96..100].copy_from_slice(&point_offset.to_le_bytes());
+            if compressed {
+                let mut cursor = Cursor::new(input_bytes);
+                cursor.set_position(u64::from(point_offset));
+                let mut compressor = LasZipCompressor::new(cursor, laz_vlr).unwrap();
+                compressor.compress_many(&records).unwrap();
+                compressor.done().unwrap();
+                input_bytes = compressor.into_inner().into_inner();
+            } else {
+                input_bytes.extend_from_slice(&records);
+            }
+            let wkt = b"LOCAL_CS[\"Test\"]";
+            let evlr_offset = input_bytes.len() as u64;
+            input_bytes[235..243].copy_from_slice(&evlr_offset.to_le_bytes());
+            input_bytes[243..247].copy_from_slice(&1u32.to_le_bytes());
+            input_bytes.extend_from_slice(&0u16.to_le_bytes());
+            put_text(&mut input_bytes, PROJECTION_USER, 16);
+            input_bytes.extend_from_slice(&2112u16.to_le_bytes());
+            input_bytes.extend_from_slice(&(wkt.len() as u64).to_le_bytes());
+            put_text(&mut input_bytes, "WKT", 32);
+            input_bytes.extend_from_slice(wkt);
+
+            let input = dir.path().join(format!("input.{suffix}"));
+            let output = dir.path().join(format!("{suffix}.copc.laz"));
+            std::fs::write(&input, &input_bytes).unwrap();
+            let (expected, stats, _) = copc_from_bytes(&input_bytes, &options, &ctx).unwrap();
+            assert!(stats.has_wkt);
+            let report = convert(&input, &output, &options, &ctx).unwrap();
+            assert_eq!(report.output_bytes, expected.len() as u64);
+            assert_eq!(std::fs::read(output).unwrap(), expected, "{suffix}");
+        }
+    }
+
+    #[test]
     fn enclosing_cube_contains_extremes() {
-        let cube = Cube::enclosing([1e7, -3.0, 0.1], [1e7 + 123.4567, 9.0, 0.1], [0.001; 3]);
+        let cube = Cube::enclosing([1e7, -3.0, 0.1], [1e7 + 123.4567, 9.0, 0.1], [0.001; 3]).unwrap();
         let (lo, hi) = cube.bounds(NodeKey::ROOT);
         assert!(lo[0] <= 1e7 && hi[0] >= 1e7 + 123.4567 && lo[1] <= -3.0 && hi[1] >= 9.0);
         assert!(cube.halfsize > 0.0);

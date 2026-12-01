@@ -7,6 +7,9 @@ license.workspace = true
 publish.workspace = true
 description = "Pure-Rust WebViewer optimization pipeline (COPC, SOG, 3D Tiles)."
 
+[features]
+parallel-laz = ["laz/parallel"]
+
 [dependencies]
 laz.workspace = true
 image-webp.workspace = true

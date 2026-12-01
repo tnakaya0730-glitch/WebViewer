@@ -151,6 +151,16 @@ impl PartialFile {
         &self.partial
     }
 
+    /// Opens a new buffered output. The caller flushes and syncs it before commit.
+    pub fn create(&self) -> Result<io::BufWriter<fs::File>> {
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&self.partial)
+            .map(io::BufWriter::new)
+            .map_err(|error| OptimizerError::io(&self.partial, error))
+    }
+
     /// Writes the whole content to the partial file.
     pub fn write_all(&self, bytes: &[u8]) -> Result<()> {
         fs::write(&self.partial, bytes).map_err(|e| OptimizerError::io(&self.partial, e))
@@ -174,6 +184,56 @@ impl Drop for PartialFile {
         if !self.keep {
             let _ = remove_any(&self.partial);
         }
+    }
+}
+
+/// Owns a unique scratch directory without a commit operation.
+pub(crate) struct ScratchDir {
+    path: PathBuf,
+    files: AtomicU64,
+}
+
+impl ScratchDir {
+    pub(crate) fn new(output: &Path, temp_dir: Option<&Path>) -> Result<Self> {
+        let base = temp_dir.map_or_else(|| output.to_path_buf(), |dir| dir.join("webviewer-opt"));
+        ensure_parent(&base)?;
+        loop {
+            let path = staging_path(&base, "scratch");
+            match fs::create_dir(&path) {
+                Ok(()) => return Ok(Self { path, files: AtomicU64::new(0) }),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(OptimizerError::io(path, error)),
+            }
+        }
+    }
+
+    pub(crate) fn error(&self, error: io::Error) -> OptimizerError {
+        OptimizerError::io(&self.path, error)
+    }
+
+    pub(crate) fn file(&self, expected_bytes: u64) -> Result<fs::File> {
+        use io::Seek;
+
+        let path = self.path.join(self.files.fetch_add(1, Ordering::Relaxed).to_string());
+        let mut options = fs::OpenOptions::new();
+        options.read(true).write(true).create_new(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.custom_flags(0x0400_0000).attributes(0x0000_0100); // DELETE_ON_CLOSE, TEMPORARY
+        }
+        let mut file = options.open(&path).map_err(|error| OptimizerError::io(&path, error))?;
+        #[cfg(unix)]
+        fs::remove_file(&path).map_err(|error| OptimizerError::io(&path, error))?;
+        file.set_len(expected_bytes).map_err(|error| OptimizerError::io(&path, error))?;
+        file.rewind().map_err(|error| OptimizerError::io(&path, error))?;
+        Ok(file)
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = remove_any(&self.path);
     }
 }
 

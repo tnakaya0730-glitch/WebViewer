@@ -154,6 +154,7 @@ fn validates_host_origin_range_mount_scope_and_windows_paths() {
         "bytes=-0",
         "bytes=9999999999999999999999999-",
         "bytes=4-, 9-",
+        "bytes=x,5-3",
     ] {
         let (headers, _) = request(
             &mut conn,
@@ -166,13 +167,27 @@ fn validates_host_origin_range_mount_scope_and_windows_paths() {
             headers.starts_with("HTTP/1.1 416") && headers.contains("Content-Range: bytes */4")
         );
     }
-    for ignored in [
-        "other=0-1",
-        "bytes=abc-",
+    for ranges in [
         "bytes=0-0,2-2",
-        "bytes=3-2",
-        "bytes=-",
+        "bytes=9-,0-0",
+        "bytes=0-0,5-3",
+        "bytes=0-0,x",
+        "bytes=x,0-0",
+        "bytes=0-0\r\nRange: bytes=2-2",
     ] {
+        let (headers, body) = request(
+            &mut conn,
+            "GET",
+            &url,
+            host,
+            &format!("Range: {ranges}\r\n"),
+        );
+        assert!(
+            headers.starts_with("HTTP/1.1 206") && headers.contains("Content-Range: bytes 0-0/4")
+        );
+        assert_eq!(body, b"a");
+    }
+    for ignored in ["other=0-1", "bytes=abc-", "bytes=3-2", "bytes=-"] {
         let (headers, body) = request(
             &mut conn,
             "GET",

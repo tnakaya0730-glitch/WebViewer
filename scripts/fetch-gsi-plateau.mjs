@@ -19,9 +19,16 @@
 //   --center <lon,lat>   AOI centre (default 139.7640,35.6815 = Marunouchi / Otemachi / Tokyo Station west side)
 //   --half <m>           AOI half size in metres used to pick PLATEAU leaf tiles by their centre (default 600)
 //   --margin <m>         terrain margin around the selected tiles (default 150)
+//   --terrain-center <lon,lat>  terrain centre, independent of the PLATEAU selection (defaults to --center)
+//   --terrain-half <m>   terrain half size in metres (default extent is the PLATEAU bounds plus --margin)
+//   --copc-name <file>   COPC filename in samples/tokyo-real/ (default gsi-1m-tokyo.copc.laz)
+//   --memory-budget-mb <MB>    pass an optimizer memory budget in MiB
+//   --hierarchy-page-limit <N> pass an optimizer hierarchy page entry limit
+//   --skip-plateau       reuse the local tileset.json and its ENU frame
 //   --zoom <z>           GSI tile zoom for dem1a_png + seamlessphoto (default 17 = native ~1 m DEM1A grid; 15 is a ~3.9 m overview)
 //   --geoid <m>          GSIGEO2011 geoid height added to orthometric DEM heights (default 36.7, Tokyo)
-//   --concurrency <n>    parallel downloads (default 4, max 4)
+//   --concurrency <n>    parallel downloads (1..8, default 4)
+//   --no-preview        skip preview PNGs (also skipped above 16 million pixels)
 //   --keep-las           keep the intermediate LAS 1.4 file in .cache/
 //   --no-verify          skip the packages/core (vite SSR) load + alignment verification
 //   --strip-cesium-rtc   move CESIUM_RTC to RTC_CENTER instead of preserving the original tiles
@@ -29,12 +36,13 @@
 
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { createReadStream, existsSync } from 'node:fs';
-import { mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { createReadStream, createWriteStream, existsSync } from 'node:fs';
+import { mkdir, mkdtemp, open, readdir, readFile, rename, rm, rmdir, stat, writeFile } from 'node:fs/promises';
 import { createServer as createHttpServer } from 'node:http';
 import { dirname, extname, join, relative, resolve, sep } from 'node:path';
+import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
-import { deflateSync, inflateSync } from 'node:zlib';
+import { createDeflate, inflateSync } from 'node:zlib';
 
 const repoRoot = fileURLToPath(new URL('../', import.meta.url));
 const outDir = join(repoRoot, 'samples', 'tokyo-real');
@@ -50,20 +58,34 @@ const PLATEAU = {
   tilesetUrl: 'https://assets.cms.plateau.reearth.io/assets/28/07d0a1-b6be-46ef-bd87-4f0683b5ef6e/13101_chiyoda-ku_pref_2025_citygml_1_op_bldg_3dtiles_13101_chiyoda-ku_lod2/tileset.json',
 };
 const GSI = 'https://cyberjapandata.gsi.go.jp/xyz';
-const USER_AGENT = 'WebViewer-sample-builder/1.0 (local sample dataset; <=4 concurrent requests)';
+const USER_AGENT = 'WebViewer-sample-builder/1.0 (local sample dataset; <=8 concurrent requests)';
+const DEFAULT_COPC_NAME = 'gsi-1m-tokyo.copc.laz';
 
 // ---------------------------------------------------------------------------------------------------------------- CLI
 function parseArgs(argv) {
   const options = { center: [139.7640, 35.6815], half: 600, margin: 150, zoom: 17, geoid: 36.7, concurrency: 4,
-    keepLas: false, verify: true, keepCesiumRtc: true, serve: false, port: 8787 };
+    terrainCenter: null, terrainHalf: null, copcName: DEFAULT_COPC_NAME, skipPlateau: false, preview: true,
+    memoryBudgetMb: null, hierarchyPageLimit: null, keepLas: false, verify: true, keepCesiumRtc: true, serve: false, port: 8787 };
   for (let i = 0; i < argv.length; i++) {
-    const arg = argv[i], next = () => argv[++i];
+    const arg = argv[i];
+    const next = () => {
+      const value = argv[++i];
+      if (!value || value.startsWith('--')) throw new Error(arg + ' requires a value');
+      return value;
+    };
     if (arg === '--center') options.center = next().split(',').map(Number);
     else if (arg === '--half') options.half = +next();
     else if (arg === '--margin') options.margin = +next();
+    else if (arg === '--terrain-center') options.terrainCenter = next().split(',').map(Number);
+    else if (arg === '--terrain-half') options.terrainHalf = +next();
+    else if (arg === '--copc-name') options.copcName = next();
+    else if (arg === '--memory-budget-mb') options.memoryBudgetMb = +next();
+    else if (arg === '--hierarchy-page-limit') options.hierarchyPageLimit = +next();
+    else if (arg === '--skip-plateau') options.skipPlateau = true;
+    else if (arg === '--no-preview') options.preview = false;
     else if (arg === '--zoom') options.zoom = +next();
     else if (arg === '--geoid') options.geoid = +next();
-    else if (arg === '--concurrency') options.concurrency = Math.max(1, Math.min(4, +next()));
+    else if (arg === '--concurrency') options.concurrency = +next();
     else if (arg === '--keep-las') options.keepLas = true;
     else if (arg === '--no-verify') options.verify = false;
     else if (arg === '--keep-cesium-rtc') options.keepCesiumRtc = true;
@@ -72,8 +94,30 @@ function parseArgs(argv) {
     else if (arg === '--port') options.port = +next();
     else throw new Error('Unknown option ' + arg);
   }
-  if (options.center.length !== 2 || !options.center.every(Number.isFinite)) throw new Error('--center expects lon,lat');
-  if (!(options.zoom >= 15 && options.zoom <= 17)) throw new Error('--zoom must be 15..17 (dem1a_png range)');
+  for (const [name, center] of [['--center', options.center], ['--terrain-center', options.terrainCenter]]) {
+    if (center && (center.length !== 2 || !center.every(Number.isFinite))) throw new Error(name + ' expects lon,lat');
+  }
+  if (options.terrainHalf !== null && !(Number.isFinite(options.terrainHalf) && options.terrainHalf > 0)) {
+    throw new Error('--terrain-half must be a positive number of metres');
+  }
+  const reservedOutput = /^(?:\.cache|plateau|manifest\.json|preview-(?:ortho|dem)\.png)$/i;
+  const windowsDevice = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
+  if (/[/\\:*?"<>|]/.test(options.copcName) || /[. ]$/.test(options.copcName) ||
+      reservedOutput.test(options.copcName) || windowsDevice.test(options.copcName)) {
+    throw new Error('--copc-name expects a filename inside samples/tokyo-real/');
+  }
+  if (!(Number.isInteger(options.zoom) && options.zoom >= 15 && options.zoom <= 17)) throw new Error('--zoom must be 15..17 (dem1a_png range)');
+  if (!(Number.isInteger(options.concurrency) && options.concurrency >= 1 && options.concurrency <= 8)) {
+    throw new Error('--concurrency must be 1..8');
+  }
+  for (const [flag, value, min, max] of [
+    ['--memory-budget-mb', options.memoryBudgetMb, 768, 2 ** 44 - 1],
+    ['--hierarchy-page-limit', options.hierarchyPageLimit, 8, 2 ** 26 - 1],
+  ]) {
+    if (value !== null && !(Number.isInteger(value) && value >= min && value <= max)) {
+      throw new Error(`${flag} expects an integer from ${min} to ${max}`);
+    }
+  }
   return options;
 }
 
@@ -262,16 +306,19 @@ function decodePng(bytes) {
 const crcTable = Array.from({ length: 256 }, (_, n) => { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; return c >>> 0; });
 function crc32(buffer) { let c = 0xFFFFFFFF; for (const byte of buffer) c = crcTable[(c ^ byte) & 255] ^ (c >>> 8); return (c ^ 0xFFFFFFFF) >>> 0; }
 
-function encodePng(width, height, rgb) {
-  const raw = Buffer.alloc((width * 3 + 1) * height);
-  for (let y = 0; y < height; y++) Buffer.from(rgb.buffer, rgb.byteOffset + y * width * 3, width * 3).copy(raw, y * (width * 3 + 1) + 1);
+async function writePng(path, width, height, scanlines) {
   const chunk = (kind, data) => {
     const head = Buffer.alloc(8); head.writeUInt32BE(data.length, 0); head.write(kind, 4, 'latin1');
     const crc = Buffer.alloc(4); crc.writeUInt32BE(crc32(Buffer.concat([head.subarray(4), data])), 0);
     return Buffer.concat([head, data, crc]);
   };
   const ihdr = Buffer.alloc(13); ihdr.writeUInt32BE(width, 0); ihdr.writeUInt32BE(height, 4); ihdr[8] = 8; ihdr[9] = 2;
-  return Buffer.concat([PNG_SIGNATURE, chunk('IHDR', ihdr), chunk('IDAT', deflateSync(raw, { level: 9 })), chunk('IEND', Buffer.alloc(0))]);
+  await pipeline(scanlines, createDeflate(), async function* (compressed) {
+    yield PNG_SIGNATURE;
+    yield chunk('IHDR', ihdr);
+    for await (const data of compressed) yield chunk('IDAT', data);
+    yield chunk('IEND', Buffer.alloc(0));
+  }, createWriteStream(path));
 }
 
 // ------------------------------------------------------------------------------------- baseline JPEG decoder (JFIF)
@@ -553,133 +600,272 @@ function decodeDemTile(bytes) {
   return heights;
 }
 
-async function buildTerrain(bbox, options) {
-  const z = options.zoom;
+function terrainGrid(bbox, z) {
   const px0 = Math.floor(pixelX(bbox.west, z)), px1 = Math.ceil(pixelX(bbox.east, z)) - 1;
   const py0 = Math.floor(pixelY(bbox.north, z)), py1 = Math.ceil(pixelY(bbox.south, z)) - 1;
-  const tx0 = Math.floor(px0 / 256), tx1 = Math.floor(px1 / 256), ty0 = Math.floor(py0 / 256), ty1 = Math.floor(py1 / 256);
-  const tilesX = tx1 - tx0 + 1, tilesY = ty1 - ty0 + 1, width = tilesX * 256, height = tilesY * 256;
-  const elevation = new Float32Array(width * height).fill(NaN);
-  const source = new Uint8Array(width * height); // 1 = dem1a, 2 = dem5a fallback
-  const rgb = new Uint8Array(width * height * 3).fill(128);
-  const tiles = [];
-  for (let ty = ty0; ty <= ty1; ty++) for (let tx = tx0; tx <= tx1; tx++) tiles.push([tx, ty]);
-  console.log(`GSI z${z}: ${tilesX}x${tilesY} = ${tiles.length} tiles (dem1a_png + seamlessphoto), concurrency ${options.concurrency}`);
-  const stats = { dem1aTiles: 0, dem1aMissingTiles: [], photoTiles: 0, photoMissingTiles: [], dem5aTilesFetched: 0, dem5aFilledPixels: 0 };
-  let done = 0;
-  await pool(tiles, options.concurrency, async ([tx, ty]) => {
-    const dem = await fetchCached(`${GSI}/dem1a_png/${z}/${tx}/${ty}.png`, join(cacheDir, 'gsi', 'dem1a_png', `${z}`, `${tx}`, `${ty}.png`), { optional: true });
-    const photo = await fetchCached(`${GSI}/seamlessphoto/${z}/${tx}/${ty}.jpg`, join(cacheDir, 'gsi', 'seamlessphoto', `${z}`, `${tx}`, `${ty}.jpg`), { optional: true });
-    const ox = (tx - tx0) * 256, oy = (ty - ty0) * 256;
-    if (dem) {
-      stats.dem1aTiles++;
-      const heights = decodeDemTile(dem);
-      for (let y = 0; y < 256; y++) for (let x = 0; x < 256; x++) {
-        const h = heights[y * 256 + x], i = (oy + y) * width + ox + x;
-        elevation[i] = h;
-        if (Number.isFinite(h)) source[i] = 1;
-      }
-    } else stats.dem1aMissingTiles.push(`${z}/${tx}/${ty}`);
-    if (photo) {
-      stats.photoTiles++;
-      const image = decodeJpeg(photo);
-      if (image.width !== 256 || image.height !== 256) throw new Error('Unexpected photo tile size');
-      for (let y = 0; y < 256; y++) rgb.set(image.rgb.subarray(y * 768, (y + 1) * 768), ((oy + y) * width + ox) * 3);
-    } else stats.photoMissingTiles.push(`${z}/${tx}/${ty}`);
-    if (++done % 8 === 0 || done === tiles.length) process.stdout.write(`  GSI tiles ${done}/${tiles.length}\r`);
-  });
-  process.stdout.write('\n');
-  // DEM5A (z15 native ~5 m) fallback for missing dem1a tiles and nodata pixels (water, gaps).
-  const factor = 2 ** (z - 15), dem5a = new Map();
-  const holes = [];
-  for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) if (!source[y * width + x]) holes.push(y * width + x);
-  if (holes.length) {
-    const needed = new Set(holes.map((i) => {
-      const gx = Math.floor((tx0 * 256 + (i % width)) / factor), gy = Math.floor((ty0 * 256 + Math.floor(i / width)) / factor);
-      return `${Math.floor(gx / 256)}/${Math.floor(gy / 256)}`;
-    }));
-    await pool([...needed], options.concurrency, async (key) => {
-      const [tx, ty] = key.split('/').map(Number);
-      const bytes = await fetchCached(`${GSI}/dem5a_png/15/${tx}/${ty}.png`, join(cacheDir, 'gsi', 'dem5a_png', '15', `${tx}`, `${ty}.png`), { optional: true });
-      if (bytes) { stats.dem5aTilesFetched++; dem5a.set(key, decodeDemTile(bytes)); }
-    });
-    for (const i of holes) {
-      const gx = Math.floor((tx0 * 256 + (i % width)) / factor), gy = Math.floor((ty0 * 256 + Math.floor(i / width)) / factor);
-      const heights = dem5a.get(`${Math.floor(gx / 256)}/${Math.floor(gy / 256)}`);
-      const h = heights?.[(gy % 256) * 256 + (gx % 256)];
-      if (Number.isFinite(h)) { elevation[i] = h; source[i] = 2; stats.dem5aFilledPixels++; }
-    }
+  const width = px1 - px0 + 1, height = py1 - py0 + 1, world = 256 * 2 ** z;
+  if (!Number.isSafeInteger(width * height) || width <= 0 || height <= 0 || px0 < 0 || py0 < 0 || px1 >= world || py1 >= world) {
+    throw new Error('Terrain bounds must be a nonempty rectangle within the GSI tile grid');
   }
-  return { z, tx0, ty0, width, height, elevation, source, rgb, crop: { px0, px1, py0, py1 }, tileCount: tiles.length, stats };
+  const tx0 = Math.floor(px0 / 256), tx1 = Math.floor(px1 / 256), ty0 = Math.floor(py0 / 256), ty1 = Math.floor(py1 / 256);
+  const tilesX = tx1 - tx0 + 1, tilesY = ty1 - ty0 + 1;
+  return { z, tx0, tx1, ty0, ty1, tilesX, tilesY, width, height, crop: { px0, px1, py0, py1 }, tileCount: tilesX * tilesY };
+}
+
+function readGsiTile(layer, z, tx, ty, extension) {
+  const path = `${layer}/${z}/${tx}/${ty}.${extension}`;
+  return fetchCached(`${GSI}/${path}`, join(cacheDir, 'gsi', path), { optional: true });
+}
+
+function cacheTiles(limit, load) {
+  const cache = new Map();
+  return (tx, ty) => {
+    const key = `${tx}/${ty}`;
+    const tile = cache.get(key) ?? load(tx, ty);
+    cache.delete(key);
+    cache.set(key, tile);
+    if (cache.size > limit) cache.delete(cache.keys().next().value);
+    return tile;
+  };
+}
+
+function elevationReader(z, fallbackTiles) {
+  const factor = 2 ** (z - 15);
+  const parent = cacheTiles(16, async (tx, ty) => {
+    const bytes = await readGsiTile('dem5a_png', 15, tx, ty, 'png');
+    if (!bytes) return null;
+    fallbackTiles?.add(`${tx}/${ty}`);
+    return decodeDemTile(bytes);
+  });
+  return async (tx, ty) => {
+    const dem = await readGsiTile('dem1a_png', z, tx, ty, 'png');
+    const elevation = dem ? decodeDemTile(dem) : new Float32Array(256 * 256).fill(NaN);
+    let fallback = null, filled = 0;
+    if (!dem || elevation.some((h) => !Number.isFinite(h))) {
+      const coarse = await parent(Math.floor(tx / factor), Math.floor(ty / factor));
+      if (coarse) {
+        fallback = new Uint8Array(256 * 256);
+        const ox = (tx % factor) * 256 / factor, oy = (ty % factor) * 256 / factor;
+        for (let y = 0; y < 256; y++) {
+          const row = (oy + Math.floor(y / factor)) * 256;
+          for (let x = 0; x < 256; x++) {
+            const i = y * 256 + x;
+            if (Number.isFinite(elevation[i])) continue;
+            const h = coarse[row + ox + Math.floor(x / factor)];
+            if (!Number.isFinite(h)) continue;
+            elevation[i] = h;
+            fallback[i] = 1;
+            filled++;
+          }
+        }
+      }
+    }
+    return { elevation, fallback, demAvailable: dem !== null, filled };
+  };
+}
+
+async function readPhoto(z, tx, ty) {
+  const bytes = await readGsiTile('seamlessphoto', z, tx, ty, 'jpg');
+  if (!bytes) return null;
+  const image = decodeJpeg(bytes);
+  if (image.width !== 256 || image.height !== 256) throw new Error('Unexpected photo tile size');
+  return image.rgb;
 }
 
 /** Bilinear orthometric height at fractional global pixel coordinates (pixel centres at +0.5). */
-function sampleTerrain(terrain, lonDeg, latDeg) {
-  const fx = pixelX(lonDeg, terrain.z) - terrain.tx0 * 256 - 0.5, fy = pixelY(latDeg, terrain.z) - terrain.ty0 * 256 - 0.5;
+async function sampleTerrain(terrain, readElevation, lonDeg, latDeg) {
+  const fx = pixelX(lonDeg, terrain.z) - 0.5, fy = pixelY(latDeg, terrain.z) - 0.5;
   const x0 = Math.floor(fx), y0 = Math.floor(fy), ax = fx - x0, ay = fy - y0;
-  if (x0 < 0 || y0 < 0 || x0 + 1 >= terrain.width || y0 + 1 >= terrain.height) return NaN;
-  const e = terrain.elevation, w = terrain.width, i = y0 * w + x0;
-  return (e[i] * (1 - ax) + e[i + 1] * ax) * (1 - ay) + (e[i + w] * (1 - ax) + e[i + w + 1] * ax) * ay;
+  if (x0 < terrain.tx0 * 256 || y0 < terrain.ty0 * 256 ||
+      x0 + 1 >= (terrain.tx1 + 1) * 256 || y0 + 1 >= (terrain.ty1 + 1) * 256) return NaN;
+  const tx = Math.floor(x0 / 256), ty = Math.floor(y0 / 256);
+  const x = x0 % 256, y = y0 % 256, i = y * 256 + x;
+  const { elevation: e } = await readElevation(tx, ty);
+  if (x < 255 && y < 255) {
+    return (e[i] * (1 - ax) + e[i + 1] * ax) * (1 - ay) +
+      (e[i + 256] * (1 - ax) + e[i + 257] * ax) * ay;
+  }
+  const at = async (px, py) => (await readElevation(Math.floor(px / 256), Math.floor(py / 256))).elevation[(py % 256) * 256 + px % 256];
+  return (e[i] * (1 - ax) + await at(x0 + 1, y0) * ax) * (1 - ay) +
+    (await at(x0, y0 + 1) * (1 - ax) + await at(x0 + 1, y0 + 1) * ax) * ay;
 }
 
 // ---------------------------------------------------------------------------------------------------------- LAS 1.4
-function writeLas(terrain, enu, options) {
-  const { crop, z, width } = terrain;
-  const capacity = (crop.px1 - crop.px0 + 1) * (crop.py1 - crop.py0 + 1);
-  const xs = new Float64Array(capacity), ys = new Float64Array(capacity), zs = new Float64Array(capacity);
-  const colors = new Uint8Array(capacity * 3);
-  let count = 0, skipped = 0;
-  const geoLo = [Infinity, Infinity, Infinity], geoHi = [-Infinity, -Infinity, -Infinity];
-  for (let py = crop.py0; py <= crop.py1; py++) {
-    const lat = latOfPixel(py + 0.5, z), latRad = lat * DEG;
-    for (let px = crop.px0; px <= crop.px1; px++) {
-      const i = (py - terrain.ty0 * 256) * width + (px - terrain.tx0 * 256);
-      const h = terrain.elevation[i];
-      if (!Number.isFinite(h)) { skipped++; continue; }
-      const lon = lonOfPixel(px + 0.5, z);
-      const [x, y, zz] = transformPoint(enu, geodeticToEcef(lon * DEG, latRad, h + options.geoid));
-      xs[count] = x; ys[count] = y; zs[count] = zz;
-      colors.set(terrain.rgb.subarray(i * 3, i * 3 + 3), count * 3);
-      count++;
-      geoLo[0] = Math.min(geoLo[0], lon); geoLo[1] = Math.min(geoLo[1], lat); geoLo[2] = Math.min(geoLo[2], h);
-      geoHi[0] = Math.max(geoHi[0], lon); geoHi[1] = Math.max(geoHi[1], lat); geoHi[2] = Math.max(geoHi[2], h);
-    }
-  }
-  const scale = 0.001, lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
-  for (let n = 0; n < count; n++) for (const [k, a] of [[0, xs], [1, ys], [2, zs]]) { lo[k] = Math.min(lo[k], a[n]); hi[k] = Math.max(hi[k], a[n]); }
-  const offset = lo.map((value) => Math.floor(value));
-  const recordLength = 36, headerSize = 375;
-  const buffer = Buffer.alloc(headerSize + count * recordLength);
+const LAS_HEADER_BYTES = 375, LAS_RECORD_BYTES = 36, LAS_SCALE = 0.001;
+
+function lasHeader(count, { min, max }) {
+  const buffer = Buffer.alloc(LAS_HEADER_BYTES);
   buffer.write('LASF', 0, 'latin1');
-  buffer.writeUInt16LE(0, 4);                      // file source id
   buffer.writeUInt16LE(1 << 4, 6);                 // global encoding: WKT bit (required for PDRF 6-10); no CRS VLR = local ENU frame
   buffer[24] = 1; buffer[25] = 4;
   buffer.write('WebViewer tokyo-real ENU', 26, 'latin1');
   buffer.write('fetch-gsi-plateau.mjs', 58, 'latin1');
   const now = new Date(), dayOfYear = Math.floor((now - new Date(Date.UTC(now.getUTCFullYear(), 0, 1))) / 86_400_000) + 1;
   buffer.writeUInt16LE(dayOfYear, 90); buffer.writeUInt16LE(now.getUTCFullYear(), 92);
-  buffer.writeUInt16LE(headerSize, 94); buffer.writeUInt32LE(headerSize, 96); buffer.writeUInt32LE(0, 100);
-  buffer[104] = 7; buffer.writeUInt16LE(recordLength, 105);
-  buffer.writeUInt32LE(0, 107);                    // legacy point count must be 0 for PDRF > 5
-  for (let k = 0; k < 3; k++) { buffer.writeDoubleLE(scale, 131 + 8 * k); buffer.writeDoubleLE(offset[k], 155 + 8 * k); }
-  const q = (value, k) => Math.round((value - offset[k]) / scale);
-  const qLo = [Infinity, Infinity, Infinity], qHi = [-Infinity, -Infinity, -Infinity];
-  for (let n = 0, p = headerSize; n < count; n++, p += recordLength) {
-    const X = q(xs[n], 0), Y = q(ys[n], 1), Z = q(zs[n], 2);
-    buffer.writeInt32LE(X, p); buffer.writeInt32LE(Y, p + 4); buffer.writeInt32LE(Z, p + 8);
-    const r = colors[n * 3], g = colors[n * 3 + 1], b = colors[n * 3 + 2];
-    buffer.writeUInt16LE(Math.round((0.2126 * r + 0.7152 * g + 0.0722 * b) * 257), p + 12); // intensity = photo luminance
-    buffer[p + 14] = 0x11;                         // return 1 of 1
-    buffer[p + 15] = 0;                            // class flags / channel / scan dir / edge
-    buffer[p + 16] = 2;                            // ASPRS class 2 = ground
-    buffer.writeUInt16LE(r * 257, p + 30); buffer.writeUInt16LE(g * 257, p + 32); buffer.writeUInt16LE(b * 257, p + 34);
-    const real = [X * scale + offset[0], Y * scale + offset[1], Z * scale + offset[2]];
-    for (let k = 0; k < 3; k++) { qLo[k] = Math.min(qLo[k], real[k]); qHi[k] = Math.max(qHi[k], real[k]); }
+  buffer.writeUInt16LE(LAS_HEADER_BYTES, 94); buffer.writeUInt32LE(LAS_HEADER_BYTES, 96);
+  buffer[104] = 7; buffer.writeUInt16LE(LAS_RECORD_BYTES, 105);
+  for (let k = 0; k < 3; k++) {
+    buffer.writeDoubleLE(LAS_SCALE, 131 + 8 * k);
+    buffer.writeDoubleLE(max[k], 179 + 16 * k);
+    buffer.writeDoubleLE(min[k], 187 + 16 * k);
   }
-  for (let k = 0; k < 3; k++) { buffer.writeDoubleLE(qHi[k], 179 + 16 * k); buffer.writeDoubleLE(qLo[k], 187 + 16 * k); }
   buffer.writeBigUInt64LE(BigInt(count), 247);
   buffer.writeBigUInt64LE(BigInt(count), 255);     // all points are first returns
-  return { buffer, count, skipped, enuBounds: { min: qLo, max: qHi }, geo: { lo: geoLo, hi: geoHi }, scale, offset };
+  return buffer;
+}
+
+async function writeAll(file, buffer, position = null) {
+  for (let at = 0; at < buffer.length;) {
+    const { bytesWritten } = await file.write(buffer, at, buffer.length - at, position === null ? null : position + at);
+    if (bytesWritten === 0) throw new Error('Could not finish writing the file');
+    at += bytesWritten;
+  }
+}
+
+function packTerrainTile({ tx, ty, elevation, rgb }, terrain, enu, geoid, buffer, { qMin, qMax, geo }) {
+  const { z, crop } = terrain;
+  const px0 = Math.max(crop.px0, tx * 256), px1 = Math.min(crop.px1, tx * 256 + 255);
+  const py0 = Math.max(crop.py0, ty * 256), py1 = Math.min(crop.py1, ty * 256 + 255);
+  const lon = Array.from({ length: px1 - px0 + 1 }, (_, x) => lonOfPixel(px0 + x + 0.5, z));
+  const cosLon = lon.map((value) => Math.cos(value * DEG)), sinLon = lon.map((value) => Math.sin(value * DEG));
+  let p = 0;
+  for (let py = py0; py <= py1; py++) {
+    const lat = latOfPixel(py + 0.5, z);
+    const s = Math.sin(lat * DEG), c = Math.cos(lat * DEG);
+    const n = equatorialRadius / Math.sqrt(1 - eccentricitySquared * s * s);
+    const row = (py - ty * 256) * 256 + px0 - tx * 256;
+    for (let x = 0; x < lon.length; x++) {
+      const i = row + x, height = elevation[i];
+      if (!Number.isFinite(height)) continue;
+      const h = height + geoid, nc = (n + h) * c;
+      const ex = nc * cosLon[x], ey = nc * sinLon[x], ez = (n * (1 - eccentricitySquared) + h) * s;
+      for (let k = 0; k < 3; k++) {
+        const q = Math.round((enu[k] * ex + enu[k + 4] * ey + enu[k + 8] * ez + enu[k + 12]) / LAS_SCALE);
+        if (!(q >= -0x80000000 && q <= 0x7fffffff)) {
+          throw new RangeError(`ENU ${'XYZ'[k]} coordinate at tile ${z}/${tx}/${ty} quantizes to ${q}, outside the signed 32-bit LAS range (about ±2,147 km at 1 mm scale)`);
+        }
+        buffer.writeInt32LE(q, p + k * 4);
+        qMin[k] = Math.min(qMin[k], q);
+        qMax[k] = Math.max(qMax[k], q);
+      }
+      const r = rgb?.[i * 3] ?? 128, g = rgb?.[i * 3 + 1] ?? 128, b = rgb?.[i * 3 + 2] ?? 128;
+      buffer.writeUInt16LE(Math.round((0.2126 * r + 0.7152 * g + 0.0722 * b) * 257), p + 12); // intensity = photo luminance
+      buffer.writeUInt16LE(r * 257, p + 30); buffer.writeUInt16LE(g * 257, p + 32); buffer.writeUInt16LE(b * 257, p + 34);
+      geo.lo[0] = Math.min(geo.lo[0], lon[x]); geo.hi[0] = Math.max(geo.hi[0], lon[x]);
+      geo.lo[1] = Math.min(geo.lo[1], lat); geo.hi[1] = Math.max(geo.hi[1], lat);
+      geo.lo[2] = Math.min(geo.lo[2], height); geo.hi[2] = Math.max(geo.hi[2], height);
+      p += LAS_RECORD_BYTES;
+    }
+  }
+  return buffer.subarray(0, p);
+}
+
+async function buildTerrainLas(lasPath, terrain, enu, options) {
+  const { z, tx0, ty0, tilesX, tilesY, tileCount } = terrain;
+  console.log(`GSI z${z}: ${tilesX}x${tilesY} = ${tileCount} tiles (dem1a_png + seamlessphoto), concurrency ${options.concurrency}`);
+  const stats = { dem1aTiles: 0, dem1aMissingTiles: [], photoTiles: 0, photoMissingTiles: [], dem5aTilesFetched: 0, dem5aFilledPixels: 0 };
+  const fallbackTiles = new Set(), readElevation = elevationReader(z, fallbackTiles);
+  const bounds = { qMin: [Infinity, Infinity, Infinity], qMax: [-Infinity, -Infinity, -Infinity],
+    geo: { lo: [Infinity, Infinity, Infinity], hi: [-Infinity, -Infinity, -Infinity] } };
+  const buffer = Buffer.alloc(256 * 256 * LAS_RECORD_BYTES);
+  for (let p = 0; p < buffer.length; p += LAS_RECORD_BYTES) {
+    buffer[p + 14] = 0x11; // return 1 of 1
+    buffer[p + 16] = 2;    // ASPRS class 2 = ground
+  }
+  const start = performance.now(), batchSize = 16;
+  let done = 0, count = 0;
+  const file = await open(lasPath, 'wx');
+  try {
+    await writeAll(file, Buffer.alloc(LAS_HEADER_BYTES));
+    for (let base = 0; base < tileCount; base += batchSize) {
+      const indices = Array.from({ length: Math.min(batchSize, tileCount - base) }, (_, i) => base + i);
+      const tiles = await pool(indices, options.concurrency, async (i) => {
+        const tx = tx0 + i % tilesX, ty = ty0 + Math.floor(i / tilesX);
+        const dem = await readElevation(tx, ty);
+        const rgb = await readPhoto(z, tx, ty);
+        return { tx, ty, ...dem, rgb };
+      });
+      for (const tile of tiles) {
+        const key = `${z}/${tile.tx}/${tile.ty}`;
+        if (tile.demAvailable) stats.dem1aTiles++;
+        else stats.dem1aMissingTiles.push(key);
+        if (tile.rgb) stats.photoTiles++;
+        else stats.photoMissingTiles.push(key);
+        stats.dem5aFilledPixels += tile.filled;
+        const records = packTerrainTile(tile, terrain, enu, options.geoid, buffer, bounds);
+        if (records.length) await writeAll(file, records);
+        count += records.length / LAS_RECORD_BYTES;
+        if (++done % 25 === 0 || done === tileCount) {
+          console.log(`  GSI tiles ${done}/${tileCount}, ${count.toLocaleString()} valid points, ${((performance.now() - start) / 1000).toFixed(1)} s`);
+        }
+      }
+    }
+    if (!count) throw new Error('No valid terrain points in the selected bounds');
+    const enuBounds = { min: bounds.qMin.map((q) => q * LAS_SCALE), max: bounds.qMax.map((q) => q * LAS_SCALE) };
+    await writeAll(file, lasHeader(count, enuBounds), 0);
+    stats.dem5aTilesFetched = fallbackTiles.size;
+    return { count, skipped: terrain.width * terrain.height - count, enuBounds, geo: bounds.geo, scale: LAS_SCALE, offset: [0, 0, 0], stats };
+  } finally {
+    await file.close();
+  }
+}
+
+async function* previewScanlines(terrain, readPixels) {
+  const { crop, tx0, tx1 } = terrain;
+  for (let py = crop.py0; py <= crop.py1; py++) {
+    yield Buffer.of(0); // PNG filter type None
+    const ty = Math.floor(py / 256), y = py % 256;
+    for (let tx = tx0; tx <= tx1; tx++) {
+      const x0 = Math.max(0, crop.px0 - tx * 256), x1 = Math.min(255, crop.px1 - tx * 256);
+      yield await readPixels(tx, ty, x0, x1, y);
+    }
+  }
+}
+
+async function writePreviews(terrain, las, options) {
+  if (!options.preview) return [];
+  const { z, width, height, tx0, tx1, ty0, ty1 } = terrain;
+  if (width * height > 16_000_000) {
+    console.log('Skipping preview PNGs above 16 million pixels');
+    return [];
+  }
+  const orthoPath = join(outDir, 'preview-ortho.png'), demPath = join(outDir, 'preview-dem.png');
+  const photo = cacheTiles(32, (tx, ty) => readPhoto(z, tx, ty));
+  await writePng(orthoPath, width, height, previewScanlines(terrain, async (tx, ty, x0, x1, y) => {
+    const rgb = await photo(tx, ty);
+    const start = (y * 256 + x0) * 3;
+    return rgb?.subarray(start, start + (x1 - x0 + 1) * 3) ?? Buffer.alloc((x1 - x0 + 1) * 3, 128);
+  }));
+
+  const dem = cacheTiles(32, elevationReader(z));
+  const lo = las.geo.lo[2], range = las.geo.hi[2] - lo || 1;
+  await writePng(demPath, width, height, previewScanlines(terrain, async (tx, ty, x0, x1, y) => {
+    const { elevation, fallback } = await dem(tx, ty);
+    const left = x0 === 0 && tx > tx0 ? (await dem(tx - 1, ty)).elevation : null;
+    const right = x1 === 255 && tx < tx1 ? (await dem(tx + 1, ty)).elevation : null;
+    const above = y === 0 && ty > ty0 ? (await dem(tx, ty - 1)).elevation : null;
+    const below = y === 255 && ty < ty1 ? (await dem(tx, ty + 1)).elevation : null;
+    const rgb = Buffer.allocUnsafe((x1 - x0 + 1) * 3);
+    for (let x = x0; x <= x1; x++) {
+      const i = y * 256 + x, p = (x - x0) * 3, h = elevation[i];
+      if (!Number.isFinite(h)) {
+        rgb[p] = 255; rgb[p + 1] = 0; rgb[p + 2] = 255;
+        continue;
+      }
+      const west = x > 0 ? elevation[i - 1] : left?.[i + 255];
+      const east = x < 255 ? elevation[i + 1] : right?.[i - 255];
+      const north = y > 0 ? elevation[i - 256] : above?.[255 * 256 + x];
+      const south = y < 255 ? elevation[i + 256] : below?.[x];
+      const dx = (east - west) / 2, dy = (south - north) / 2;
+      const light = Number.isFinite(dx + dy) ? Math.max(0, (dx * 0.5 + dy * 0.5 + 1) / Math.sqrt(dx * dx + dy * dy + 1) / Math.sqrt(1.5)) : 0;
+      const brightness = 0.35 + 0.65 * light, t = (h - lo) / range;
+      rgb[p] = clamp8((fallback?.[i] ? 90 : 40 + 215 * t) * brightness);
+      rgb[p + 1] = clamp8((fallback?.[i] ? 140 : 80 + 150 * t) * brightness);
+      rgb[p + 2] = clamp8((fallback?.[i] ? 255 : 60 + 60 * (1 - t)) * brightness);
+    }
+    return rgb;
+  }));
+  return [orthoPath, demPath];
 }
 
 // ----------------------------------------------------------------------------------------------- core verification
@@ -703,6 +889,7 @@ async function verifyWithCore({ tilesetPath, enu, terrain, options, copcPath }) 
     const frameError = Math.max(...contentNodes.map((node) => Math.max(...node.content.transform.map((value, i) => Math.abs(value - mine[i])))));
 
     const enuInverse = ecefFromEnu(enu);
+    const readElevation = cacheTiles(16, elevationReader(terrain.z));
     const residuals = [], perTile = [], failures = [];
     let triangles = 0, features = 0, textures = 0;
     const meshLo = [Infinity, Infinity, Infinity], meshHi = [-Infinity, -Infinity, -Infinity];
@@ -735,7 +922,7 @@ async function verifyWithCore({ tilesetPath, enu, terrain, options, copcPath }) 
           const values = [];
           for (const e of base.slice(0, 64)) {
             const g = ecefToGeodetic(transformPoint(enuInverse, e));
-            const h = sampleTerrain(terrain, g.lon / DEG, g.lat / DEG);
+            const h = await sampleTerrain(terrain, readElevation, g.lon / DEG, g.lat / DEG);
             if (!Number.isFinite(h)) continue;
             const ground = transformPoint(enu, geodeticToEcef(g.lon, g.lat, h + options.geoid));
             values.push(e[2] - ground[2]);
@@ -750,8 +937,18 @@ async function verifyWithCore({ tilesetPath, enu, terrain, options, copcPath }) 
       }
     }
     // COPC header through the core parser.
-    const copcBytes = await readFile(copcPath);
-    const header = copcModule.parseCopcHeader(new Uint8Array(copcBytes.subarray(0, 589)));
+    const copcBytes = Buffer.alloc(589);
+    const file = await open(copcPath, 'r');
+    try {
+      for (let at = 0; at < copcBytes.length;) {
+        const { bytesRead } = await file.read(copcBytes, at, copcBytes.length - at, at);
+        if (bytesRead === 0) throw new Error('COPC header is truncated');
+        at += bytesRead;
+      }
+    } finally {
+      await file.close();
+    }
+    const header = copcModule.parseCopcHeader(copcBytes);
     const copcBox = { min: header.center.map((c) => c - header.halfSize), max: header.center.map((c) => c + header.halfSize) };
     const abs = residuals.map(Math.abs);
     return {
@@ -781,7 +978,12 @@ function quantile(values, q) { if (!values.length) return NaN; const s = [...val
 const median = (values) => quantile(values, 0.5);
 
 // -------------------------------------------------------------------------------------------------------------- serve
-function serve(port) {
+async function serve(port) {
+  const files = await readdir(outDir, { withFileTypes: true }).catch((error) => {
+    if (error.code === 'ENOENT') return [];
+    throw error;
+  });
+  const copcNames = files.filter((file) => file.isFile() && /\.copc\.laz$/i.test(file.name)).map((file) => file.name).sort();
   const types = { '.json': 'application/json', '.b3dm': 'application/octet-stream', '.laz': 'application/octet-stream', '.png': 'image/png' };
   createHttpServer(async (request, response) => {
     const headers = { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': 'Range', 'Access-Control-Expose-Headers': 'Content-Range, Content-Length, Accept-Ranges',
@@ -813,14 +1015,29 @@ function serve(port) {
   }).listen(port, '127.0.0.1', () => {
     console.log(`Serving ${outDir} on http://127.0.0.1:${port}/`);
     console.log(`  3D Tiles: http://127.0.0.1:${port}/plateau/tileset.json`);
-    console.log(`  COPC:     http://127.0.0.1:${port}/gsi-1m-tokyo.copc.laz`);
+    for (const name of copcNames) console.log(`  COPC:     http://127.0.0.1:${port}/${encodeURIComponent(name)}`);
   });
 }
 
 // --------------------------------------------------------------------------------------------------------------- main
-async function main() {
-  const options = parseArgs(process.argv.slice(2));
-  if (options.serve) return serve(options.port);
+async function preparePlateau(options) {
+  const tilesetPath = join(outDir, 'plateau', 'tileset.json');
+  if (options.skipPlateau) {
+    const local = JSON.parse(await readFile(tilesetPath, 'utf8'));
+    const union = local.root?.boundingVolume?.region;
+    if (union?.length !== 6 || !union.every(Number.isFinite)) {
+      throw new Error('--skip-plateau requires a local tileset with a root boundingVolume.region');
+    }
+    const tiles = [local.root], tileRecords = [];
+    while (tiles.length) {
+      const tile = tiles.pop();
+      const uri = tile.content?.uri ?? tile.content?.url;
+      if (uri) tileRecords.push({ uri, region: tile.boundingVolume?.region });
+      tiles.push(...(tile.children ?? []).toReversed());
+    }
+    console.log(`Reusing PLATEAU tileset ${tilesetPath}`);
+    return { tilesetPath, union, tileRecords };
+  }
   await mkdir(join(outDir, 'plateau', 'data'), { recursive: true });
 
   // 1. PLATEAU tileset + subset.
@@ -858,52 +1075,68 @@ async function main() {
         ...(tile.refine ? { refine: tile.refine } : {}), content: tile.content })),
     },
   };
-  const tilesetPath = join(outDir, 'plateau', 'tileset.json');
   await writeFile(tilesetPath, JSON.stringify(local, null, 1));
+  return { tilesetPath, union, source, leaves, cors, tileRecords };
+}
+
+function terrainBbox(union, options) {
+  const [lon, lat] = options.terrainCenter ?? options.center;
+  const metresPerDegreeLon = 111_320 * Math.cos(lat * DEG);
+  if (options.terrainHalf !== null) {
+    const dx = options.terrainHalf / metresPerDegreeLon, dy = options.terrainHalf / 111_320;
+    return { west: lon - dx, south: lat - dy, east: lon + dx, north: lat + dy };
+  }
+  const dx = options.margin / metresPerDegreeLon, dy = options.margin / 111_320;
+  const west = union[0] / DEG - dx, south = union[1] / DEG - dy, east = union[2] / DEG + dx, north = union[3] / DEG + dy;
+  if (!options.terrainCenter) return { west, south, east, north };
+  return { west: lon - (east - west) / 2, south: lat - (north - south) / 2,
+    east: lon + (east - west) / 2, north: lat + (north - south) / 2 };
+}
+
+async function main() {
+  const options = parseArgs(process.argv.slice(2));
+  if (options.serve) return serve(options.port);
+  if (!existsSync(optimizerExe)) throw new Error(`Missing ${optimizerExe}. Build the optimizer release binary first.`);
+  const copcPath = join(outDir, options.copcName);
+  if (existsSync(copcPath) && !(await stat(copcPath)).isFile()) throw new Error(`COPC output must be a file: ${copcPath}`);
+  const { tilesetPath, union, source, leaves, cors, tileRecords } = await preparePlateau(options);
 
   // 2. Shared ENU frame (identical to tilesetLoader.ts for this local tileset).
   const sphere = regionSphereCenter(union);
   const enu = enuFromEcef(sphere.center);
   const originGeo = ecefToGeodetic(sphere.center);
-  const liveSphere = regionSphereCenter(source.root.boundingVolume.region);
-  const liveOffsetEnu = transformPoint(enu, liveSphere.center);
+  const liveOffsetEnu = source ? transformPoint(enu, regionSphereCenter(source.root.boundingVolume.region).center) : null;
   console.log(`  ENU origin (ECEF) ${sphere.center.map((v) => v.toFixed(3)).join(', ')} = lon ${(originGeo.lon / DEG).toFixed(6)} lat ${(originGeo.lat / DEG).toFixed(6)} h ${originGeo.height.toFixed(2)}`);
 
-  // 3. GSI terrain over the tile union + margin.
-  const marginLat = options.margin / 111_320, marginLon = options.margin / (111_320 * Math.cos(options.center[1] * DEG));
-  const bbox = { west: union[0] / DEG - marginLon, south: union[1] / DEG - marginLat, east: union[2] / DEG + marginLon, north: union[3] / DEG + marginLat };
-  const terrain = await buildTerrain(bbox, options);
-  const las = writeLas(terrain, enu, options);
-  console.log(`LAS 1.4 PDRF 7: ${las.count.toLocaleString()} points (${las.skipped} nodata pixels skipped)`);
-  const lasPath = join(cacheDir, 'gsi-1m-tokyo.las');
-  await writeFile(lasPath, las.buffer);
-
-  // Previews (cropped area): orthophoto and hillshaded DEM.
-  {
-    const { crop, width } = terrain, w = crop.px1 - crop.px0 + 1, h = crop.py1 - crop.py0 + 1;
-    const ortho = new Uint8Array(w * h * 3), shade = new Uint8Array(w * h * 3);
-    let lo = Infinity, hi = -Infinity;
-    for (let i = 0; i < terrain.elevation.length; i++) if (Number.isFinite(terrain.elevation[i])) { lo = Math.min(lo, terrain.elevation[i]); hi = Math.max(hi, terrain.elevation[i]); }
-    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
-      const i = (crop.py0 - terrain.ty0 * 256 + y) * width + crop.px0 - terrain.tx0 * 256 + x, o = (y * w + x) * 3;
-      ortho.set(terrain.rgb.subarray(i * 3, i * 3 + 3), o);
-      const e = terrain.elevation, dzdx = (e[i + 1] - e[i - 1]) / 2, dzdy = (e[i + width] - e[i - width]) / 2;
-      const light = Number.isFinite(dzdx + dzdy) ? Math.max(0, (-dzdx * -0.5 + -dzdy * -0.5 + 1) / Math.sqrt(dzdx * dzdx + dzdy * dzdy + 1) / Math.sqrt(1.5)) : 0;
-      const t = Number.isFinite(e[i]) ? (e[i] - lo) / (hi - lo || 1) : 0;
-      const base = terrain.source[i] === 2 ? [90, 140, 255] : [40 + 215 * t, 80 + 150 * t, 60 + 60 * (1 - t)];
-      shade.set(Number.isFinite(e[i]) ? base.map((c) => clamp8(c * (0.35 + 0.65 * light))) : [255, 0, 255], o);
+  // 3. Stream GSI terrain to LAS, then convert it to COPC.
+  const bbox = terrainBbox(union, options);
+  const terrain = terrainGrid(bbox, options.zoom);
+  await mkdir(cacheDir, { recursive: true });
+  const tempDir = await mkdtemp(join(cacheDir, 'terrain-las-'));
+  const tempLas = join(tempDir, 'terrain.las');
+  let las, optimizerReport;
+  try {
+    las = await buildTerrainLas(tempLas, terrain, enu, options);
+    console.log(`LAS 1.4 PDRF 7: ${las.count.toLocaleString()} points (${las.skipped} nodata pixels skipped)`);
+    let lasPath = tempLas;
+    if (options.keepLas) {
+      lasPath = join(cacheDir, options.copcName.replace(/(?:\.copc)?\.laz$/i, '') + '.las');
+      await rename(tempLas, lasPath);
     }
-    await writeFile(join(outDir, 'preview-ortho.png'), encodePng(w, h, ortho));
-    await writeFile(join(outDir, 'preview-dem.png'), encodePng(w, h, shade));
+    console.log('webviewer-opt copc ...');
+    const args = ['copc', lasPath, '-o', copcPath, '--force', '--json'];
+    if (options.memoryBudgetMb !== null) args.push('--memory-budget-mb', String(options.memoryBudgetMb));
+    if (options.hierarchyPageLimit !== null) args.push('--hierarchy-page-limit', String(options.hierarchyPageLimit));
+    const report = execFileSync(optimizerExe, args, { encoding: 'utf8' });
+    console.log(report.trim());
+    optimizerReport = JSON.parse(report);
+  } finally {
+    await rm(tempLas, { force: true });
+    await rmdir(tempDir);
   }
-
-  // 4. COPC via the Rust optimizer.
-  const copcPath = join(outDir, 'gsi-1m-tokyo.copc.laz');
-  console.log('webviewer-opt copc ...');
-  execFileSync(optimizerExe, ['copc', '--force', '-o', copcPath, lasPath], { stdio: 'inherit' });
-  const inspect = execFileSync(optimizerExe, ['inspect', copcPath], { encoding: 'utf8' });
+  const inspect = execFileSync(optimizerExe, ['inspect', '--header-only', copcPath], { encoding: 'utf8' });
   console.log(inspect.trim());
-  if (!options.keepLas) await rm(lasPath);
+  const previews = await writePreviews(terrain, las, options);
 
   // 5. Verification through packages/core.
   let verification = null;
@@ -916,28 +1149,36 @@ async function main() {
 
   // 6. Manifest.
   const fileEntry = async (path) => ({ path: relative(repoRoot, path).split(sep).join('/'), bytes: (await stat(path)).size });
-  const copcBytes = await readFile(copcPath);
+  const fileNames = [tilesetPath, copcPath, ...previews];
+  for (const { uri } of tileRecords) {
+    const path = resolve(outDir, 'plateau', uri);
+    if (path.startsWith(join(outDir, 'plateau') + sep) && existsSync(path)) fileNames.push(path);
+  }
   const deg = (r) => ({ west: r[0] / DEG, south: r[1] / DEG, east: r[2] / DEG, north: r[3] / DEG, minHeight: r[4], maxHeight: r[5] });
   const manifest = {
     name: 'tokyo-real',
     title: 'Real Tokyo digital twin: PLATEAU LOD2 textured buildings + GSI DEM1A 1 m orthophoto-coloured terrain',
     area: { name: '東京都千代田区 丸の内・大手町・有楽町（東京駅西側）', nameEn: 'Marunouchi / Otemachi / Yurakucho (west of Tokyo Station), Chiyoda-ku, Tokyo',
       aoiCenterLonLat: options.center, aoiHalfSizeMeters: options.half,
-      note: 'Tiles were picked by leaf-tile centre inside the AOI; the east edge is the Chiyoda/Chuo ward boundary (Tokyo Station east side is Chuo-ku and not in this dataset).',
+      note: options.skipPlateau ? 'PLATEAU tiles were reused from the existing local tileset.' :
+        'Tiles were picked by leaf-tile centre inside the AOI; the east edge is the Chiyoda/Chuo ward boundary (Tokyo Station east side is Chuo-ku and not in this dataset).',
       buildingsRegionDeg: deg(union), terrainBboxDeg: bbox },
     frame: {
       kind: 'ENU, Z-up, metres (X east, Y north, Z up)',
       derivedFrom: 'plateau/tileset.json root.boundingVolume.region -> tilesetLoader.ts toSphere() centre (AABB centre of the ECEF region corners) -> enuFromEcef()',
       originEcef: sphere.center, originGeodetic: { lonDeg: originGeo.lon / DEG, latDeg: originGeo.lat / DEG, ellipsoidHeightM: originGeo.height },
       enuFromEcefColumnMajor: [...enu],
-      pointCloudPlacement: 'gsi-1m-tokyo.copc.laz stores ENU metres in this frame (no CRS VLR); load both layers with identity layer transforms.',
-      liveTilesetNote: `The live PLATEAU tileset has a larger root region (whole ward), so tilesetLoader.ts would derive a different ENU origin from it: its origin lies at ENU ${liveOffsetEnu.map((v) => v.toFixed(2)).join(', ')} m of this frame. The point cloud aligns with the local plateau/tileset.json only.`,
+      pointCloudPlacement: `${options.copcName} stores ENU metres in this frame (no CRS VLR); load both layers with identity layer transforms.`,
+      liveTilesetNote: liveOffsetEnu ?
+        `The live PLATEAU tileset has a larger root region (whole ward), so tilesetLoader.ts would derive a different ENU origin from it: its origin lies at ENU ${liveOffsetEnu.map((v) => v.toFixed(2)).join(', ')} m of this frame. The point cloud aligns with the local plateau/tileset.json only.` : null,
     },
     plateau: {
       provider: '国土交通省 Project PLATEAU', dataset: PLATEAU, catalogLicenseNote: 'PLATEAU open data, see https://www.mlit.go.jp/plateau/site-policy/ (CC BY 4.0 compatible terms).',
-      liveTilesetUrl: PLATEAU.tilesetUrl, cors,
-      sourceTileset: { leafTiles: leaves.length, rootRegionDeg: deg(source.root.boundingVolume.region), rootGeometricError: source.root.geometricError },
-      local: {
+      liveTilesetUrl: PLATEAU.tilesetUrl, cors: cors ?? null,
+      sourceTileset: source ? { leafTiles: leaves.length, rootRegionDeg: deg(source.root.boundingVolume.region), rootGeometricError: source.root.geometricError } : null,
+      local: options.skipPlateau ? {
+        tileset: 'samples/tokyo-real/plateau/tileset.json', reused: true, tileCount: tileRecords.length, tiles: tileRecords,
+      } : {
         tileset: 'samples/tokyo-real/plateau/tileset.json',
         structure: 'Flat subset: root (union region of the selected leaves, no content, refine ADD) with the original leaf tiles as children; ' +
           'each child keeps its exact original boundingVolume region, content.boundingVolume, geometricError and content URI. The source has no tile transforms.',
@@ -952,19 +1193,20 @@ async function main() {
     gsi: {
       provider: '国土地理院 (GSI Japan) 地理院タイル',
       elevation: { layer: 'dem1a_png (基盤地図情報数値標高モデル DEM1A, 1 m mesh)', url: GSI + '/dem1a_png/{z}/{x}/{y}.png', zoom: options.zoom,
-        groundPixelMeters: round(40_075_016.686 / 2 ** options.zoom / 256 * Math.cos(options.center[1] * DEG), 3),
+        groundPixelMeters: round(40_075_016.686 / 2 ** options.zoom / 256 * Math.cos((options.terrainCenter ?? options.center)[1] * DEG), 3),
         decoding: 'u = R*65536 + G*256 + B; 0x800000 = nodata; u >= 0x800000 -> u - 0x1000000; h_ortho = u * 0.01 m',
         fallback: 'dem5a_png z15 (5 m) nearest sample for missing dem1a tiles or nodata pixels' },
       photo: { layer: 'seamlessphoto (全国最新写真（シームレス）)', url: GSI + '/seamlessphoto/{z}/{x}/{y}.jpg', zoom: options.zoom, decoder: 'built-in baseline JPEG decoder (no dependencies)' },
-      tileCount: terrain.tileCount, ...terrain.stats,
+      tileCount: terrain.tileCount, ...las.stats,
       geoid: { model: 'GSIGEO2011 (constant approximation for central Tokyo)', offsetMeters: options.geoid, formula: 'h_ellipsoid = h_ortho + geoid' },
       orthometricHeightRangeM: [round(las.geo.lo[2], 2), round(las.geo.hi[2], 2)],
     },
     pointCloud: {
-      file: 'samples/tokyo-real/gsi-1m-tokyo.copc.laz', bytes: copcBytes.length, pointCount: las.count, nodataPixelsSkipped: las.skipped,
+      file: relative(repoRoot, copcPath).split(sep).join('/'), bytes: (await stat(copcPath)).size, pointCount: las.count, nodataPixelsSkipped: las.skipped,
       format: 'COPC 1.0, LAS 1.4 PDRF 7 (16-bit RGB = 8-bit orthophoto * 257, intensity = luminance, class 2 ground)',
       scale: las.scale, offset: las.offset, enuBounds: las.enuBounds, geographicBoundsDeg: { west: las.geo.lo[0], south: las.geo.lo[1], east: las.geo.hi[0], north: las.geo.hi[1] },
       optimizerInspect: inspect.trim(),
+      optimizerReport,
     },
     alignment: verification,
     attribution: [
@@ -975,10 +1217,9 @@ async function main() {
     usage: [
       'Build: node scripts/fetch-gsi-plateau.mjs (re-runs reuse samples/tokyo-real/.cache/).',
       'Serve: node scripts/fetch-gsi-plateau.mjs --serve  (http://127.0.0.1:8787 with CORS, CORP cross-origin and HTTP Range).',
-      'Viewer: Load tileset http://127.0.0.1:8787/plateau/tileset.json and COPC http://127.0.0.1:8787/gsi-1m-tokyo.copc.laz; both share the ENU frame above.',
+      `Viewer: Load tileset http://127.0.0.1:8787/plateau/tileset.json and COPC http://127.0.0.1:8787/${encodeURIComponent(options.copcName)}; both share the ENU frame above.`,
     ],
-    files: await Promise.all([tilesetPath, copcPath, join(outDir, 'preview-ortho.png'), join(outDir, 'preview-dem.png'),
-      ...tileRecords.map((t) => join(outDir, 'plateau', t.uri))].map(fileEntry)),
+    files: await Promise.all(fileNames.map(fileEntry)),
     generatedAt: new Date().toISOString(),
     generator: 'scripts/fetch-gsi-plateau.mjs ' + process.argv.slice(2).join(' '),
   };

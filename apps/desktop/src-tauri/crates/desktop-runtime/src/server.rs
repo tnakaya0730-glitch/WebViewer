@@ -531,7 +531,6 @@ impl<'a> Request<'a> {
             range: None,
             close: version == "HTTP/1.0",
         };
-        let mut repeated_range = false;
         for line in lines {
             let (name, value) = line.split_once(':')?;
             if name.is_empty()
@@ -547,7 +546,7 @@ impl<'a> Request<'a> {
             } else if name.eq_ignore_ascii_case("origin") {
                 &mut request.origin
             } else if name.eq_ignore_ascii_case("range") {
-                repeated_range |= request.range.replace(value).is_some();
+                request.range.get_or_insert(value);
                 continue;
             } else {
                 if name.eq_ignore_ascii_case("connection")
@@ -568,9 +567,6 @@ impl<'a> Request<'a> {
             if field.replace(value).is_some() {
                 return None;
             }
-        }
-        if repeated_range {
-            request.range = None;
         }
         Some(request)
     }
@@ -654,27 +650,22 @@ fn handle(stream: &mut &TcpStream, mounts: &Mounts, request: Request<'_>) -> io:
     Ok(())
 }
 
-// None means unsupported or malformed, Err means valid but unsatisfiable.
+// A byte-range list is served using its first satisfiable member or rejected.
+// Unsupported units and malformed single ranges are ignored.
 fn parse_range(value: &str, size: u64) -> Option<Result<(u64, u64), ()>> {
     let (unit, value) = value.split_once('=')?;
     if !unit.eq_ignore_ascii_case("bytes") {
         return None;
     }
-    let mut ranges = value
-        .split(',')
-        .map(str::trim)
-        .filter(|range| !range.is_empty());
-    let first = parse_byte_range(ranges.next()?, size)?;
-    let mut satisfiable = first.is_ok();
-    let mut multiple = false;
-    for range in ranges {
-        multiple = true;
-        satisfiable |= parse_byte_range(range, size)?.is_ok();
+    if !value.contains(',') {
+        return parse_byte_range(value.trim(), size);
     }
-    if multiple && satisfiable {
-        return None;
-    }
-    Some(if satisfiable { first } else { Err(()) })
+    Some(
+        value
+            .split(',')
+            .find_map(|range| parse_byte_range(range.trim(), size)?.ok())
+            .ok_or(()),
+    )
 }
 
 fn parse_byte_range(value: &str, size: u64) -> Option<Result<(u64, u64), ()>> {

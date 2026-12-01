@@ -21,7 +21,8 @@ export interface Upload<R> {
 }
 export interface StreamBackend<T, D, R> {
   load(node: LodNode<T>, signal: AbortSignal): Promise<D>;
-  expand?(node: LodNode<T>, signal: AbortSignal): Promise<void>;
+  expand?(node: LodNode<T>, signal: AbortSignal): Promise<void | 'deferred'>;
+  visitCopcPage?(node: LodNode<T>, now: number): void;
   discard?(data: D): void;
   reserve(node: LodNode<T>, data: D): Upload<R> | null;
   occupancy(kind: StreamKind): number;
@@ -51,6 +52,7 @@ interface Entry<T, D, R> {
 interface Demand<T> extends Root<T> {
   ancestors: readonly LodNode<T>[];
   sse: number;
+  pointCount?: number;
 }
 interface View {
   camera: Camera64;
@@ -108,6 +110,7 @@ export class GlobalBudgetManager<T, D, R> {
   private readonly entries = new Map<LodNode<T>, Entry<T, D, R>>();
   private readonly evictionTimes: number[] = [];
   private readonly draining = new Set<StreamKind>();
+  private readonly visitedCopcPages = new Set<LodNode<T>>();
   private running = 0;
   private frame = 0;
   uploadBytesThisFrame = 0;
@@ -135,6 +138,22 @@ export class GlobalBudgetManager<T, D, R> {
       .sort((a, b) => b.node.lodLevel - a.node.lodLevel);
     for (const entry of removed) this.release(entry);
     this.roots = roots;
+    this.visitedCopcPages.clear();
+  }
+
+  protectedCopcPages(): ReadonlySet<LodNode<T>> {
+    const protectedPages = new Set(this.visitedCopcPages);
+    for (const entry of this.entries.values()) {
+      if (entry.kind !== 'point' || entry.phase === 'failed') continue;
+      if (entry.node.copcPage) protectedPages.add(entry.node);
+      for (const ancestor of entry.ancestors) if (ancestor.copcPage) protectedPages.add(ancestor);
+    }
+    return protectedPages;
+  }
+
+  clearFailedNode(node: LodNode<T>): void {
+    const entry = this.entries.get(node);
+    if (entry?.phase === 'failed') this.release(entry);
   }
 
   get loadQueueLength(): number {
@@ -182,7 +201,9 @@ export class GlobalBudgetManager<T, D, R> {
     this.evict(view, 'point', desired);
     this.evict(view, 'mesh', desired);
     this.upload(desired, view, uploadBudget);
-    const { selected, desired: next } = this.traverse(view, pointBudget);
+    this.visitedCopcPages.clear();
+    const { selected, desired: next } = this.traverse(view, pointBudget, this.visitedCopcPages);
+    for (const page of this.visitedCopcPages) this.backend.visitCopcPage?.(page, view.now);
     const draw: VisibleNode<T, R>[] = [];
     for (const entry of selected) {
       const value = entry.resident!.value;
@@ -195,8 +216,10 @@ export class GlobalBudgetManager<T, D, R> {
       if (this.running >= MAX_LOADS || staged >= MAX_STAGED_LOADS) break;
       const existing = this.entries.get(demand.node);
       const readyToRetry = existing?.phase === 'failed' && existing.retryAt <= view.now;
+      const expandsWithoutUpload = demand.pointCount === 0 &&
+        (demand.node.externalState === 'unexpanded' || demand.node.externalState === 'failed');
       if ((!existing || readyToRetry) && this.backend.canLoad(demand.node) &&
-          (demand.node.lodLevel === 0 || !this.draining.has(demand.kind))) {
+          (demand.node.lodLevel === 0 || !this.draining.has(demand.kind) || expandsWithoutUpload)) {
         this.load(demand, view.now, existing);
         staged++;
       }
@@ -204,7 +227,7 @@ export class GlobalBudgetManager<T, D, R> {
     return draw;
   }
 
-  private traverse(view: View, pointBudget: number) {
+  private traverse(view: View, pointBudget: number, visitedCopcPages?: Set<LodNode<T>>) {
     const desired = new Map<LodNode<T>, Demand<T>>();
     const selected: Entry<T, D, R>[] = [];
     const aspect = view.width / view.height;
@@ -217,7 +240,7 @@ export class GlobalBudgetManager<T, D, R> {
       const sse = visible ? this.sse(node, view) : 0;
       if (node.externalState && node.externalState !== 'expanded') {
         // Reaching an external child means its parent met the refinement test.
-        desired.set(node, { node, kind: 'mesh', ancestors, sse: Math.max(sse, siblingPriority ?? 0) });
+        desired.set(node, { node, kind: 'mesh', ancestors, sse: Math.max(sse, siblingPriority ?? 0), pointCount: 0 });
         return;
       }
       if (node.content) desired.set(node, { node, kind: 'mesh', ancestors, sse: Math.max(sse, siblingPriority ?? 0) });
@@ -248,10 +271,16 @@ export class GlobalBudgetManager<T, D, R> {
       else visitMesh(node, [], null, true);
     }
     let remaining = pointBudget;
-    while (remaining > 0) {
-      const demand = queue.pop();
-      if (!demand) break;
+    for (let demand = queue.pop(); demand; demand = queue.pop()) {
       const { node, ancestors, sse } = demand;
+      if (node.copcPage) visitedCopcPages?.add(node);
+      if (node.externalState && node.externalState !== 'expanded') {
+        // Reaching a visible stub is enough to demand the page, even at zero remaining points.
+        desired.set(node, { ...demand, pointCount: 0 });
+        continue;
+      }
+      if (remaining <= 0) continue;
+      let prefetchOnly = false;
       if (node.content) {
         const entry = this.entries.get(node);
         if (!this.backend.canLoad(node) || (entry?.phase === 'failed' && entry.retryAt > view.now)) continue;
@@ -261,10 +290,13 @@ export class GlobalBudgetManager<T, D, R> {
         desired.set(node, demand);
         if (entry?.phase !== 'resident') continue;
         selected.push(entry);
-        if (sse <= view.pointThreshold || !remaining) continue;
+        prefetchOnly = sse <= view.pointThreshold || !remaining;
+        if (prefetchOnly && sse <= view.pointThreshold * 0.5) continue;
       }
       const path = [...ancestors, node];
-      for (const child of node.children) enqueue(child, path);
+      for (const child of node.children) {
+        if (!prefetchOnly || (child.externalState && child.externalState !== 'expanded')) enqueue(child, path);
+      }
     }
     return { desired, selected };
   }
@@ -317,8 +349,15 @@ export class GlobalBudgetManager<T, D, R> {
     ++this.running;
     if (this.backend.expand && entry.node.externalState && entry.node.externalState !== 'expanded') {
       entry.node.externalState = 'loading';
-      void this.backend.expand(entry.node, entry.abort.signal).then(() => {
+      void this.backend.expand(entry.node, entry.abort.signal).then((result) => {
         if (entry.abort.signal.aborted) return;
+        if (result === 'deferred') {
+          entry.node.externalState = 'unexpanded';
+          entry.phase = 'failed';
+          entry.attempts = previous?.attempts ?? 0;
+          this.scheduleRetry(entry, RETRY_DELAY_MS);
+          return;
+        }
         entry.node.externalState = 'expanded';
         this.entries.delete(entry.node);
       }).catch((error: unknown) => {
@@ -353,7 +392,10 @@ export class GlobalBudgetManager<T, D, R> {
     entry.data = undefined;
     if (entry.attempts === 1) this.backend.error(entry.node, error);
     if (!retry || entry.attempts > MAX_RETRIES) return;
-    const delay = RETRY_DELAY_MS * 2 ** (entry.attempts - 1);
+    this.scheduleRetry(entry, RETRY_DELAY_MS * 2 ** (entry.attempts - 1));
+  }
+
+  private scheduleRetry(entry: Entry<T, D, R>, delay: number): void {
     entry.retryAt = performance.now() + delay;
     entry.retryTimer = setTimeout(() => {
       entry.retryTimer = undefined;

@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { GlobalBudgetManager, UPLOAD_BYTES_PER_FRAME, type StreamKind } from '../src/budget/globalBudgetManager';
 import { Camera64 } from '../src/camera/camera64';
-import type { LodNode } from '../src/scene/streamingGeometry';
+import { screenSpaceError, type LodNode } from '../src/scene/streamingGeometry';
 
 function node(id: string, lodLevel: number, error: number, children: LodNode<string>[] = []): LodNode<string> {
   return { id, lodLevel, error, bounds: { min: [-1, -1, -1], max: [1, 1, 1] },
@@ -59,6 +59,30 @@ describe('Global Budget Manager', () => {
     }
     expect(frame(0, 1, 3)).toEqual(['root', 'right', 'right-leaf']);
     expect(load.mock.calls.map(([node]) => node.id)).toEqual(['root', 'right', 'left', 'right-leaf']);
+  });
+
+  it('prefetches only external point children near refinement with no remaining points', async () => {
+    const stub: LodNode<string> = { ...node('page', 1, 0), content: null, externalState: 'unexpanded' };
+    const ordinary = node('ordinary', 1, 1);
+    const root = node('root', 0, 1, [stub, ordinary]);
+    const load = vi.fn(async (node: LodNode<string>) => node.id);
+    const expand = vi.fn(async () => {});
+    const manager = new GlobalBudgetManager({
+      load, expand, occupancy: () => 1, canLoad: () => true, pointCount: (node) => node.content === null ? 0 : 1,
+      ready() {}, error() {}, reserve: (node) => ({ value: node.id, bytes: 4, write() {}, release() {} }),
+    });
+    manager.setRoots([{ node: root, kind: 'point' }]);
+    const threshold = 1.5 * screenSpaceError(root.error, root.sphere, camera.position, camera.near, 400, camera.fovYRad);
+    manager.update(view(0, 2 * threshold), 1);
+    await tick();
+    manager.update(view(0, 2 * threshold), 1);
+    expect(expand).not.toHaveBeenCalled();
+    expect(manager.update(view(0, threshold), 1).map(({ value }) => value)).toEqual(['root']);
+    expect(expand).toHaveBeenCalledOnce();
+    expect(expand).toHaveBeenCalledWith(stub, expect.any(AbortSignal));
+    expect(load).toHaveBeenCalledExactlyOnceWith(root, expect.any(AbortSignal));
+    await tick();
+    expect(stub.externalState).toBe('expanded');
   });
 
   it('loads REPLACE siblings together and keeps the parent until all uploads complete', async () => {

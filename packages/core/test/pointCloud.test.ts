@@ -29,10 +29,18 @@ function fixture() {
   }
   return bytes;
 }
+
+function singlePageFixture() {
+  const bytes = fixture();
+  bytes.copyWithin(672, 704);
+  new DataView(bytes.buffer).setBigUint64(477, 96n, true);
+  return bytes;
+}
+
 afterEach(() => vi.unstubAllGlobals());
 
 describe('COPC 1.0', () => {
-  it('reads the LAS 1.4 header, COPC Info and recursive 32-byte hierarchy', async () => {
+  it('reads the LAS 1.4 header, COPC Info and root hierarchy page', async () => {
     const bytes = fixture();
     const info = parseCopcHeader(bytes);
     const calls: [number, number][] = [];
@@ -42,42 +50,16 @@ describe('COPC 1.0', () => {
     });
     expect(info).toMatchObject({ pointFormat: 7, count: 7, scale: [0.01, 0.02, 0.03],
       center: [1000, 2000, 3000], halfSize: 16, spacing: 2, rootOffset: 640, rootSize: 64 });
-    expect(calls).toEqual([[0, 589], [640, 64], [704, 64]]);
+    expect(calls).toEqual([[0, 589], [640, 64]]);
     expect(data.root.content).toMatchObject({ kind: 'copc', entry: { pointCount: 3 } });
     const child = data.root.children[0]!;
-    expect(child).toMatchObject({ error: 1, content: { entry: { pointCount: 4 } } });
+    expect(child).toMatchObject({ error: 1, content: null, externalState: 'unexpanded', copcPage: { offset: 704, size: 64 } });
     expect(copcBounds(info, { depth: 1, x: 1, y: 0, z: 1 })).toEqual({ min: [1000, 1984, 3000], max: [1016, 2000, 3016] });
     expect(child.bounds).toEqual({ min: [1000, 3000, -2000], max: [1016, 3016, -1984] });
     expect(child.sphere.center).toEqual([1008, 3008, -1992]);
-    expect(child.children[0]?.content).toBeNull();
+    expect(child.children).toEqual([]);
     expect(() => parseCopcHierarchy(bytes.slice(640, 671))).toThrow(expect.objectContaining({ code: 'truncated' }));
     expect(() => parseCopcHeader(bytes.slice(0, 588))).toThrow(expect.objectContaining({ code: 'truncated' }));
-  });
-
-  it('fetches sibling hierarchy subpages concurrently', async () => {
-    const bytes = new Uint8Array(896);
-    bytes.set(fixture().subarray(0, 704));
-    bytes.set(fixture().subarray(704), 768);
-    bytes.copyWithin(704, 672, 704);
-    bytes.copyWithin(832, 768, 800);
-    const v = new DataView(bytes.buffer);
-    v.setBigUint64(477, 96n, true);
-    v.setBigUint64(688, 768n, true);
-    v.setBigUint64(720, 832n, true);
-    v.setInt32(728, 32, true);
-    v.setInt32(708, 0, true);
-    v.setInt32(836, 0, true);
-    const waiting: (() => void)[] = [];
-    const tree = loadCopc('https://fixtures.invalid/test.copc.laz', undefined, async (offset, size) => {
-      if (offset >= 768) await new Promise<void>((resolve) => waiting.push(resolve));
-      return bytes.slice(offset, offset + size);
-    });
-    try {
-      await vi.waitFor(() => expect(waiting).toHaveLength(2));
-    } finally {
-      for (const release of waiting) release();
-    }
-    expect((await tree).root.children).toHaveLength(2);
   });
 
   it('requires a 206 range response and accepts a replaceable LAS record decoder', async () => {
@@ -101,7 +83,7 @@ describe('COPC 1.0', () => {
   });
 
   it('chooses a single RGB shift using the root and depth-one samples', async () => {
-    const bytes = fixture();
+    const bytes = singlePageFixture();
     const url = 'https://fixtures.invalid/cloud';
     const tree = await loadCopc(url, undefined, async (offset, size) => bytes.slice(offset, offset + size));
     vi.stubGlobal('fetch', vi.fn(async (_url: string, { headers }: { headers: { Range: string } }) => new Response(
@@ -120,7 +102,7 @@ describe('COPC 1.0', () => {
   });
 
   it('samples at most nine chunks and ignores colors below depth one', async () => {
-    const bytes = fixture();
+    const bytes = singlePageFixture();
     const tree = await loadCopc('https://fixtures.invalid/cloud', undefined, async (offset, size) => bytes.slice(offset, offset + size));
     const child = tree.root.children[0]!;
     const source = child.content!;

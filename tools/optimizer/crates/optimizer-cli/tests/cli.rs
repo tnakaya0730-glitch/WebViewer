@@ -95,8 +95,9 @@ fn copc_reports_json_and_streams_ndjson_progress() {
     let again = run(&["copc", "in.las", "-o", "out.copc.laz"], &dir);
     assert_eq!(again.status.code(), Some(3));
     assert_eq!(json(&again)["code"], "output_exists");
-    let forced = run(&["copc", "in.las", "-o", "out.copc.laz", "--force"], &dir);
+    let forced = run(&["copc", "in.las", "-o", "out.copc.laz", "--force", "--max-points", "200000001", "--json"], &dir);
     assert!(forced.status.success());
+    assert_eq!(json(&forced)["details"]["mode"], "in-memory");
     let inspect = run(&["inspect", "out.copc.laz"], &dir);
     let summary = json(&inspect);
     assert_eq!(summary["kind"], "copc");
@@ -108,6 +109,44 @@ fn copc_reports_json_and_streams_ndjson_progress() {
     let bytes_a = std::fs::read(dir.join("out.copc.laz")).unwrap();
     run(&["copc", "in.las", "-o", "out.copc.laz", "--force"], &dir);
     assert!(bytes_a == std::fs::read(dir.join("out.copc.laz")).unwrap(), "deterministic CLI output");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn inspect_follows_child_hierarchy_pages() {
+    let dir = scratch("multipage");
+    std::fs::write(dir.join("in.las"), las(45_000)).unwrap();
+    let result = run(
+        &[
+            "copc",
+            "in.las",
+            "-o",
+            "out.copc.laz",
+            "--hierarchy-page-limit",
+            "8",
+            "--leaf-points",
+            "25",
+            "--memory-budget-mb",
+            "768",
+            "--temp-dir",
+            "scratch",
+            "--json",
+        ],
+        &dir,
+    );
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    let bytes = std::fs::read(dir.join("out.copc.laz")).unwrap();
+    let read_u64 = |at| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
+    assert!(read_u64(477) < read_u64(read_u64(235) as usize + 20), "expected more than one page");
+    let info = run(&["inspect", "out.copc.laz"], &dir);
+    assert!(info.status.success(), "{}", String::from_utf8_lossy(&info.stderr));
+    let summary = &json(&info)["summary"];
+    assert_eq!(summary["entries"], json(&result)["nodes"]);
+    assert_eq!(summary["countsMatch"], true);
+    assert_eq!(summary["decodedPoints"], 45_000);
+    let small = run(&["copc", "in.las", "-o", "too-small.copc.laz", "--memory-budget-mb", "767"], &dir);
+    assert_eq!(small.status.code(), Some(2));
+    assert!(!dir.join("too-small.copc.laz").exists());
     std::fs::remove_dir_all(dir).unwrap();
 }
 

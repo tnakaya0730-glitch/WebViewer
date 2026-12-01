@@ -1,4 +1,5 @@
 import type { Camera64 } from '../camera/camera64';
+import type { CopcPage } from '../pointcloud/copcLoader';
 
 export type Vec3 = [number, number, number];
 export interface Bounds { min: Vec3; max: Vec3 }
@@ -27,6 +28,7 @@ export interface LodNode<T> {
   externalDepth?: number;
   ancestorUrls?: string[];
   externalContext?: ExternalTilesetContext;
+  copcPage?: CopcPage;
   formatVersion?: string;
 }
 

@@ -2,8 +2,8 @@ import { decodeGlb, prepareMeshopt } from '../mesh/glbLoader';
 import type { DecodedMesh } from '../mesh/meshGeometry';
 import { generateCityChunk } from '../mesh/syntheticCityHlod';
 import { loadTileset, parseTileset, type MeshChunk, type MeshNode } from '../mesh/tilesetLoader';
-import { copcBounds, decodeCopcChunk, loadCopc, resolveCopcColorShift,
-  type CopcChunk, type CopcSource, type LazChunkDecoder } from '../pointcloud/copcLoader';
+import { copcBounds, decodeCopcChunk, loadCopc, readCopcPage, resolveCopcColorShift,
+  type CopcChunk, type CopcEntry, type CopcPage, type CopcSource, type LazChunkDecoder } from '../pointcloud/copcLoader';
 import type { PointOctree, SyntheticPointChunk } from '../pointcloud/pointOctree';
 import { generatePointChunk } from '../pointcloud/syntheticPointOctree';
 import { boundedResponse, fetchAsset, readAssetJson, SceneAssetError } from '../scene/assetError';
@@ -25,6 +25,7 @@ export type DecodeRequest =
   | { type: 'point'; chunk: SyntheticPointChunk; bounds: Bounds }
   | { type: 'mesh'; chunk: MeshChunk; bounds: Bounds }
   | { type: 'copc'; source: CopcSource; custom?: boolean }
+  | { type: 'copc-hierarchy-page'; page: CopcPage }
   | { type: 'copc-chunk'; chunk: CopcChunk; colorShift?: 0 | 8 }
   | { type: 'tileset'; url: string }
   | { type: 'tileset-external'; context: ExternalTilesetContext }
@@ -41,6 +42,7 @@ interface DecodeResults {
   point: Uint32Array<ArrayBuffer>;
   mesh: DecodedMesh;
   copc: PointOctree;
+  'copc-hierarchy-page': CopcEntry[];
   'copc-chunk': Uint32Array<ArrayBuffer>;
   tileset: MeshNode;
   'tileset-external': MeshNode;
@@ -129,6 +131,7 @@ async function execute(request: DecodeRequest, signal: AbortSignal, runtime: Dec
       chunk.header.colorShift = colorShift;
       return decodeCopcChunk(chunk, copcBounds(chunk.header, chunk.entry), runtime.laz, signal);
     }
+    case 'copc-hierarchy-page': return readCopcPage(request.page, signal);
     case 'tileset': return loadTileset(request.url, signal);
     case 'tileset-external': return loadTileset(request.context.externalUri, signal, request.context);
     case 'manifest': return decodeManifest(request, signal, runtime);

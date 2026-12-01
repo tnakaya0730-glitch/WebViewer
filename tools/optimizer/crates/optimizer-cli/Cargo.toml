@@ -12,7 +12,7 @@ name = "webviewer-opt"
 path = "src/main.rs"
 
 [dependencies]
-optimizer-core.workspace = true
+optimizer-core = { workspace = true, features = ["parallel-laz"] }
 clap.workspace = true
 serde_json.workspace = true
 
