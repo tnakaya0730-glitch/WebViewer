@@ -1,5 +1,5 @@
 import type { PickFailureReason, PickResult, ViewerCommand } from '../api/types';
-import { MAX_SCAN_ELEMENTS } from '../gpu/arenaAllocator';
+import { MAX_STATIC_SCAN_ELEMENTS } from '../gpu/arenaAllocator';
 import type { GpuResourceTracker } from '../gpu/resourceTracker';
 import { computePipelines } from '../splat/gpuRadixSort';
 import type { SplatPipeline } from '../splat/splatPipeline';
@@ -108,7 +108,7 @@ export class Picker {
     const [ids, idDepth, segments, slots] = await Promise.all([
       texture('Pick IDs', 'rg32uint', GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING, 8),
       texture('Pick depth', 'depth32float', GPUTextureUsage.RENDER_ATTACHMENT, 4),
-      buffer('Splat pick segment log-transmission', MAX_SCAN_ELEMENTS / 256 * 4, GPUBufferUsage.STORAGE),
+      buffer('Splat pick segment log-transmission', MAX_STATIC_SCAN_ELEMENTS / 256 * 4, GPUBufferUsage.STORAGE),
       Promise.all(Array.from({ length: maxRequests }, async () => {
         const [storage, readback, probe, matrix] = await Promise.all([
           buffer('Pick result', readbackSize, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC),
@@ -160,7 +160,7 @@ export class Picker {
       bind('depthProbe', { 0: slot.probe, 3: slot.storage }, [{ binding: 1, resource: depth }, { binding: 2, resource: this.ids }]);
       pass.dispatchWorkgroups(1);
       if (splat) {
-        const common = { 0: slot.probe, 3: slot.storage, 4: splat.projected, 5: splat.control, 6: this.segments };
+        const common = { 0: slot.probe, 3: slot.storage, 4: splat.projected, 5: splat.control, 6: splat.pickSegments ?? this.segments };
         bind('csSplatPickSegment', common);
         pass.dispatchWorkgroupsIndirect(splat.args, 0);
         bind('csSplatPickResolve', { ...common, 7: splat.sortedRefs, 8: splat.pages, 9: splat.layers });

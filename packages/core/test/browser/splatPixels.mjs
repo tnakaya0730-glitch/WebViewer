@@ -2,8 +2,15 @@ import { initialSettings } from '../../src/api/settings';
 import { Camera64 } from '../../src/camera/camera64';
 import { passBit } from '../../src/gpu/frameContext';
 import { Renderer } from '../../src/gpu/renderer';
-import { loadSplatFile } from '../../src/splat/loaders';
+import { SCAN_TILE } from '../../src/gpu/arenaAllocator';
+import { bufferGroup, computePipelines } from '../../src/splat/gpuRadixSort';
+import { addPosition, allocate, finish, loadSplatFile } from '../../src/splat/loaders';
 import { readStreamA, readStreamB, unpackColorOpacity } from '../../src/splat/splatPacking';
+import { SplatPipeline } from '../../src/splat/splatPipeline';
+import { fixedSplatCount } from '../../src/splat/subPageAllocator';
+import common from '../../src/splat/shaders/common.wgsl?raw';
+import scan from '../../src/splat/shaders/scan.wgsl?raw';
+import radix from '../../src/splat/shaders/radix.wgsl?raw';
 
 function expect(condition, message) {
   if (!condition) throw new Error(message);
@@ -52,7 +59,60 @@ function psnrRgb(a, b) {
   return mse ? 10 * Math.log10(255 ** 2 / mse) : Infinity;
 }
 
+async function verifyDesktopRadixScan(device, tracker, diagnostics) {
+  const count = fixedSplatCount(2048);
+  const tiles = Math.ceil(count / SCAN_TILE);
+  expect(tiles > SCAN_TILE, 'The desktop fixture must exercise the second radix scan tile.');
+  const { csScanHistSuper } = await computePipelines(device, common + scan + radix, ['csScanHistSuper'], diagnostics);
+  const words = Uint32Array.from({ length: tiles }, (_, i) => (i % 13) + 1);
+  const make = (label, size, usage) => tracker.createBuffer({ label, size, usage }, 'splat-work');
+  const copyDst = GPUBufferUsage.COPY_DST;
+  const [settings, control, supers, readback] = await Promise.all([
+    make('Desktop radix settings', 32, GPUBufferUsage.UNIFORM | copyDst),
+    make('Desktop radix control', 64, GPUBufferUsage.STORAGE | copyDst),
+    make('Desktop radix tile sums', words.byteLength, GPUBufferUsage.STORAGE | copyDst | GPUBufferUsage.COPY_SRC),
+    make('Desktop radix readback', words.byteLength, GPUBufferUsage.MAP_READ | copyDst),
+  ]);
+  try {
+    device.queue.writeBuffer(settings, 4, Uint32Array.of(count));
+    device.queue.writeBuffer(control, 60, Uint32Array.of(count));
+    device.queue.writeBuffer(supers, 0, words);
+    const encoder = device.createCommandEncoder();
+    const pass = encoder.beginComputePass();
+    pass.setPipeline(csScanHistSuper);
+    pass.setBindGroup(0, bufferGroup(device, csScanHistSuper, { 1: settings, 7: supers, 8: control }));
+    pass.dispatchWorkgroups(1);
+    pass.end();
+    encoder.copyBufferToBuffer(supers, 0, readback, 0, words.byteLength);
+    device.queue.submit([encoder.finish()]);
+    await readback.mapAsync(GPUMapMode.READ);
+    let offset = 0;
+    const actual = new Uint32Array(readback.getMappedRange());
+    expect(actual.every((value, i) => {
+      const matches = value === offset;
+      offset += words[i];
+      return matches;
+    }), 'Desktop radix prefix sums changed across the tile boundary.');
+  } finally {
+    for (const buffer of [settings, control, supers, readback]) tracker.destroy(buffer);
+  }
+  return tiles;
+}
+
 export async function verifySplatPixels(device, tracker, diagnostics) {
+  const desktopRadixScanTiles = await verifyDesktopRadixScan(device, tracker, diagnostics);
+  const staticSplats = await SplatPipeline.create(device, tracker, 'rgba8unorm', 'depth32float', diagnostics,
+    null, false, () => {}, 2048);
+  let desktopStaticShDegree;
+  try {
+    const data = allocate(1, 3, 'Desktop SH3 fixture', false);
+    addPosition(data, new Float32Array(data.a.buffer), [0, 0, 0], 0);
+    await staticSplats.prepareStatic(initialSettings({ vramBudgetMb: 2048, splatShDegree: 3 }), finish(data));
+    desktopStaticShDegree = staticSplats.telemetry(1, 1).actualShDegree;
+    expect(desktopStaticShDegree === 3, 'The 2048 MiB budget downgraded a static SH3 splat.');
+  } finally {
+    staticSplats.dispose();
+  }
   const makeBuffer = (label, size) => tracker.createBuffer({
     label, size, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
   }, 'splat-work');
@@ -151,7 +211,7 @@ export async function verifySplatPixels(device, tracker, diagnostics) {
     const psnr = psnrRgb(reused.rgba, sorted.rgba);
     expect(psnr >= 40, 'Throttled vs. fresh order at the same pose: PSNR ' + psnr + ' dB.');
     expect(renderer.frameCounts(full).vertices === 13 + 4 * sorted.refs.length, 'Sorted splat vertices were omitted.');
-    return { psnrDb: Number.isFinite(psnr) ? psnr : 'identical', validatedRefs: sorted.refs.length,
+    return { psnrDb: Number.isFinite(psnr) ? psnr : 'identical', validatedRefs: sorted.refs.length, desktopRadixScanTiles, desktopStaticShDegree,
       clippedCenterAlpha: rgba[offset(width / 2, height / 2) + 3] };
   } finally {
     if (colorRead) tracker.destroy(colorRead);

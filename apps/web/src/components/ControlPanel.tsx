@@ -118,7 +118,7 @@ export const ControlPanel = memo(function ControlPanel({ viewer, options, benchm
         <Toggle label="EDL enabled" checked={settings.edlEnabled} onChange={(value) => update({ edlEnabled: value })}/>
         <Slider label="EDL strength" value={settings.edlStrength} min={0} max={3} step={0.1} format={(value) => value.toFixed(1)} onChange={(value) => update({ edlStrength: value })}/>
         <Slider label="EDL radius px" value={settings.edlRadiusPx} min={0.5} max={4} step={0.1} format={(value) => value.toFixed(1)} onChange={(value) => update({ edlRadiusPx: value })}/>
-        <Slider label="VRAM budget (MB)" value={vramDraft} min={256} max={1024} step={16} format={(value) => `${value} MB`} onChange={setVramDraft} onCommit={(value) => update({ vramBudgetMb: value ?? vramDraft })}/>
+        <Slider label="VRAM budget (MB)" value={vramDraft} min={256} max={2048} step={64} format={(value) => `${value} MB`} onChange={setVramDraft} onCommit={() => update({ vramBudgetMb: vramDraft })}/>
         <Slider label="Point budget" value={pointBudgetDraft} min={500_000} max={3_000_000} step={50_000} format={(value) => value.toLocaleString()} onChange={setPointBudgetDraft} onCommit={(value) => update({ pointBudget: value ?? pointBudgetDraft })}/>
         <Slider label="Point SSE (px)" value={settings.pointSsePx} min={0.5} max={8} step={0.1} format={(value) => value.toFixed(1)} onChange={(value) => update({ pointSsePx: value })}/>
         <Slider label="Tile SSE (px)" value={settings.tileSsePx} min={4} max={64} step={1} format={(value) => value.toFixed(0)} onChange={(value) => update({ tileSsePx: value })}/>

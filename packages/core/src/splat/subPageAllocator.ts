@@ -1,4 +1,5 @@
 import { MAX_SCAN_ELEMENTS, PAGE_ELEMENTS } from '../gpu/arenaAllocator';
+import { PROJECTED_SPLAT } from './splatPacking';
 
 export const SUB_PAGE_ELEMENTS = 4096;
 export const SUB_PAGES_PER_PAGE = PAGE_ELEMENTS / SUB_PAGE_ELEMENTS;
@@ -8,6 +9,13 @@ export const MAX_LOGICAL_PAGES = 4096;
 
 export function fixedSplatCount(budgetMb: number): number {
   return Math.floor(1_000_000 + Math.max(0, budgetMb - 512) / 512 * 1_500_000);
+}
+
+export function streamingSplatPageCapacity(count: number,
+  limits: Pick<GPUSupportedLimits, 'maxStorageBufferBindingSize' | 'maxBufferSize'>): number {
+  const bytes = Math.min(limits.maxStorageBufferBindingSize, limits.maxBufferSize);
+  return Math.min(Math.ceil(count / PAGE_ELEMENTS), MAX_SCAN_ELEMENTS / PAGE_ELEMENTS,
+    Math.floor(bytes / (PAGE_ELEMENTS * PROJECTED_SPLAT.stride)));
 }
 
 export interface SubPage {

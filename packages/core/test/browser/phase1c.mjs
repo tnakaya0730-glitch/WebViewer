@@ -1,6 +1,7 @@
 import { createViewer } from '/src/index.ts';
 import { initialSettings } from '/src/api/settings.ts';
 import { Camera64 } from '/src/camera/camera64.ts';
+import { MAX_SCAN_ELEMENTS } from '/src/gpu/arenaAllocator.ts';
 import { requestDevice } from '/src/gpu/device.ts';
 import { Renderer } from '/src/gpu/renderer.ts';
 import { FeatureIds } from '/src/mesh/featureState.ts';
@@ -55,7 +56,7 @@ async function workerChecks() {
     }
     if (t.uncapturedErrorCount || t.shaderDiagnostics.length || t.lastError) lastError = JSON.stringify(t);
     if ((splat?.logicalSlotsInUse ?? 0) > MAX_LOGICAL_PAGES || maxPages > MAX_ACTIVE_PAGES || maxUpload > pageBudget ||
-        (splat?.totalSplats ?? 0) > 4_194_304) lastError = 'Exceeded an upload or streaming capacity.';
+        (splat?.totalSplats ?? 0) > MAX_SCAN_ELEMENTS) lastError = 'Exceeded an upload or streaming capacity.';
   });
   const frame = (test, name) => until(() => {
     require(!lastError, lastError);
@@ -117,9 +118,9 @@ async function workerChecks() {
       t.splat.streamingEvictionsTotal > 0 && t.splat.splatUploadBytesThisFrame === 0, 'settled synthetic streaming with evictions');
     await pause(200);
     require(viewer.getLatestTelemetry().timestamp === idle.timestamp, 'Idle splat scene kept scheduling frames.');
-    // Retirement can begin and complete between telemetry packets. The
-    // allocator tests verify the transition, and the idle gate verifies it drains.
-    require(idle.budget.arenaReallocationCount === count && maxUpload > 0, JSON.stringify(idle.splat));
+    // Upload and retirement can complete between telemetry packets. The fresh
+    // fine cut verifies the upload, and the idle gate verifies retirement drains.
+    require(idle.budget.arenaReallocationCount === count, JSON.stringify(idle.splat));
     remove(id);
 
     move(0, 0, 4);

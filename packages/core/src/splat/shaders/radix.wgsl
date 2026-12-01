@@ -59,7 +59,16 @@ fn csScanHistSuper(@builtin(local_invocation_index) lane: u32) {
     scanData[i] = select(0u, histSuper[i], i < tiles);
   }
   scanTile(lane);
-  for (var i = lane; i < tiles; i += 256u) { histSuper[i] = scanData[i]; }
+  for (var i = lane; i < min(tiles, TILE); i += 256u) { histSuper[i] = scanData[i]; }
+  // Scan the second half in the same scratch memory and offset it by the first half's total.
+  if (tiles > TILE) {
+    let firstTotal = workgroupUniformLoad(&scanTotal);
+    for (var i = lane; i < TILE; i += 256u) {
+      scanData[i] = select(0u, histSuper[TILE + i], TILE + i < tiles);
+    }
+    scanTile(lane);
+    for (var i = lane; TILE + i < tiles; i += 256u) { histSuper[TILE + i] = firstTotal + scanData[i]; }
+  }
 }
 
 @compute @workgroup_size(256)

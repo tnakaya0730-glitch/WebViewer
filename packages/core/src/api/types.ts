@@ -128,6 +128,9 @@ export interface SplatTelemetry {
   pendingRetirePages?: number;
   logicalSlotsInUse?: number;
   refineBlockedByBudget?: number;
+  inFlightRequests?: number;
+  streamingBudgetSplats?: number;
+  streamingState?: 'idle' | 'streaming' | 'budget-capped' | 'max-detail';
   sortBackend?: SplatSortBackend;
 }
 

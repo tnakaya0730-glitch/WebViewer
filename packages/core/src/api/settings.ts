@@ -82,7 +82,7 @@ export function mergeSettings(settings: ViewerSettings, patch: Partial<ViewerSet
     edlEnabled: booleanOr(patch.edlEnabled, settings.edlEnabled),
     edlStrength: clamp(patch.edlStrength, 0, 3, settings.edlStrength),
     edlRadiusPx: clamp(patch.edlRadiusPx, 0.5, 4, settings.edlRadiusPx),
-    vramBudgetMb: clamp(patch.vramBudgetMb, 256, 1024, settings.vramBudgetMb),
+    vramBudgetMb: clamp(patch.vramBudgetMb, 256, 2048, settings.vramBudgetMb),
     pointBudget: Math.round(clamp(patch.pointBudget, 500_000, 3_000_000, integratedPreset?.pointBudget ?? settings.pointBudget)),
     pointSsePx: clamp(patch.pointSsePx, 0.5, 8, settings.pointSsePx),
     tileSsePx: clamp(patch.tileSsePx, 4, 64, settings.tileSsePx),

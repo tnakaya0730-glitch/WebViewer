@@ -38,11 +38,30 @@ PlayCanvas 公式の超大規模 Streamed SOG 実データ（6,900 万〜5.17 �
 
 ---
 
-## 3. 自動テスト・回帰ゲート結果
-- `npm --workspace @webviewer/core run typecheck` / `npm run lint` / `npm run build`: **PASS**
-- `npm test` (Vitest): **182/182 PASS**（祖先ドナー除外の静止振動回帰テスト・予算満杯穴埋め回帰テスト含む）
-- Chrome WebGPU スモーク (`splatPixels`, `phase2a`, `phase2c`): **全 PASS**
-  - `splatPixels`: 100,000 参照一致
-  - `phase2a`: VRAM **`278,947,600 B`**（`splat-work: 25,331,956 B`）バイト完全一致
+## 3. Budget-Target 自動精細化・目標 LOD 直接ジャンプ・穴あき根絶＆2 GB 予算対応
+
+実機フィードバックに基づき、以下を追加実装・Claude Opus 5.5 (`xhigh`) 独立レビュー通過済み：
+- **Budget-Target 自動精細化（88% 枠充填＋ヒステリシス）**: 既定 `512 MB`（内蔵 GPU 想定・実 VRAM わずか `152.7 MB`）でも余剰枠を眠らせず自動で LOD 0 へ詰め切り、dGPU 向け任意上限を **`2,048 MB`（最大 ~550 万 splats・2 段階 Radix スキャン拡張）** まで解放。
+- **目標 LOD 直接ジャンプ**: 10 段階 LOD を 1 段ずつ踏まず、カメラ距離に見合う目標 LOD フロンティアへ直接ジャンプ（`L9 → L0` を 2 遷移へ短縮、`downtown_02` の遷移回数 **158 → 50 回（3 倍以上削減）**、同一時間で描画 splats **171 万 → 306 万 splats** へ倍増）。
+- **高速マウス操作の穴あき根絶**: 視野 1.25 倍ガードバンド＋画面外最粗ルート常駐維持＋一時 CDN 失敗の段階的クールダウン自動復旧（15s→30s→60s→120s）。
+- **DOM 直接更新の 3DGS ストリーミング状態 HUD**: `Streaming` / `Budget capped` / `Max detail (LOD 0)` および `描画 splats / 予算 splats / 総 splats` をリアルタイム表示。
+
+| `downtown_02` (5.17 億 splats) | 実 VRAM | JS ヒープ | 描画 splats / 予算枠 | 遷移回数 | Sort | GPU Total | Overlap / エラー |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **512 MB（内蔵 GPU 既定）** | **`152.7 MB`** | 38.2 MB | **764,417** / 917,504 | 70 | **0.21 ms** | **5.70 ms** | **0 / 0** |
+| **2,048 MB（dGPU 高精細）** | **`679.8 MB`** | 84.4 MB | **3,067,525** / 4,816,896 | **50** | **1.56 ms** | **12.55 ms** | **0 / 0** |
+
+![Downtown 5.17億 splats 512MB 内蔵GPU設定（実VRAM 152.7MB）](./04-downtown-517m-512mb.png)
+
+![Downtown 5.17億 splats 2048MB dGPU高精細（306万アクティブsplats・Sort 1.56ms）](./04-downtown-517m-2048mb.png)
+
+---
+
+## 4. 自動テスト・回帰ゲート結果
+- `npm run typecheck` / `npm run lint` / `npm run build`: **PASS**
+- `npm test` (Vitest): **190/190 PASS**（祖先ドナー除外・予算満杯穴埋め・親失敗フォールバック・画面外ルート常駐・多段 LOD ジャンプ回帰テスト含む）
+- Chrome WebGPU スモーク (`splatPixels`, `phase2a`, `phase2b`, `phase2c`): **全 PASS**
+  - `splatPixels`: 2,686 Radix スキャンタイル検証済み
+  - `phase2a`: 非ストリーミング VRAM **`278,947,600 B`** バイト完全一致
   - `phase2c`: VRAM 差分 **`0 B`**, エラー `0`
 - Optimizer ゴールデン 75 ファイル: **`drift: 0`**

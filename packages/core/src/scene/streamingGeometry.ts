@@ -47,13 +47,13 @@ export function screenSpaceError(error: number, sphere: Sphere, position: ArrayL
   return error / distance * (height / (2 * Math.tan(fovY / 2)));
 }
 
-export function sphereInFrustum(sphere: Sphere, camera: Camera64, aspect: number): boolean {
+export function sphereInFrustum(sphere: Sphere, camera: Camera64, aspect: number, extentScale = 1): boolean {
   const view = camera.getViewRotationMatrix();
   const x = sphere.center[0] - camera.position[0]!;
   const y = sphere.center[1] - camera.position[1]!;
   const z = sphere.center[2] - camera.position[2]!;
   const forward = -(view[2]! * x + view[6]! * y + view[10]! * z);
-  const vertical = Math.tan(camera.fovYRad / 2);
+  const vertical = Math.tan(camera.fovYRad / 2) * extentScale;
   const horizontal = vertical * aspect;
   return forward + sphere.radius >= camera.near &&
     Math.abs(view[0]! * x + view[4]! * y + view[8]! * z) <= forward * horizontal + sphere.radius * Math.hypot(1, horizontal) &&

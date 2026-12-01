@@ -5,7 +5,8 @@ import type { GpuResourceTracker, ResourceCategory } from './resourceTracker';
 
 export const PAGE_ELEMENTS = ArenaLayoutConstants.pageSizeElements;
 export const SCAN_TILE = 2048;
-export const MAX_SCAN_ELEMENTS = SCAN_TILE * SCAN_TILE;
+export const MAX_STATIC_SCAN_ELEMENTS = SCAN_TILE * SCAN_TILE;
+export const MAX_SCAN_ELEMENTS = MAX_STATIC_SCAN_ELEMENTS * 2;
 
 type ArenaLimits = Pick<GPUSupportedLimits, 'maxStorageBufferBindingSize' | 'maxBufferSize'>;
 interface ArenaOptions {

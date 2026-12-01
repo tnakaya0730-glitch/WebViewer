@@ -69,7 +69,7 @@ export function parseUrlOptions(search: string): UrlOptions {
     edlEnabled: booleanParam(params, 'edl', true),
     edlStrength: numberParam(params, 'edlStrength', 1, 0, 3),
     edlRadiusPx: numberParam(params, 'edlRadius', 1.5, 0.5, 4),
-    vramBudgetMb: Math.round(numberParam(params, 'vramBudget', 512, 256, 1024)),
+    vramBudgetMb: Math.round(numberParam(params, 'vramBudget', 512, 256, 2048)),
     pointBudget: Math.round(numberParam(params, 'pointBudget', 1_000_000, 500_000, 3_000_000)),
     pointSsePx: numberParam(params, 'pointSse', 2, 0.5, 8),
     tileSsePx: numberParam(params, 'tileSse', 16, 4, 64),

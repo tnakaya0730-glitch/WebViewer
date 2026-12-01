@@ -1,7 +1,7 @@
 import type { LayerState, LayerTransform, SplatShDegree, SplatTelemetry, ViewerSettings } from '../api/types';
 import type { Camera64 } from '../camera/camera64';
 import { SplatLayoutConstants as layout } from '../contracts/splat';
-import { actualShDegree, arenaByteLimit, ArenaPageAllocator, MAX_SCAN_ELEMENTS, PAGE_ELEMENTS, SCAN_TILE } from '../gpu/arenaAllocator';
+import { actualShDegree, arenaByteLimit, ArenaPageAllocator, MAX_SCAN_ELEMENTS, MAX_STATIC_SCAN_ELEMENTS, PAGE_ELEMENTS, SCAN_TILE } from '../gpu/arenaAllocator';
 import type { FrameContext } from '../gpu/frameContext';
 import type { GpuResourceTracker } from '../gpu/resourceTracker';
 import { isStreamedSplatLayer, type SplatLayer, type SplatRenderLayer, type StreamedSplatLayer } from '../scene/layerManager';
@@ -16,7 +16,7 @@ import { PROJECTED_SPLAT } from './splatPacking';
 import { createSyntheticSplats, type SplatDataset } from './syntheticSplats';
 import { SplatStreaming } from './splatStreaming';
 import {
-  fixedSplatCount, MAX_ACTIVE_PAGES, MAX_LOGICAL_PAGES,
+  fixedSplatCount, MAX_ACTIVE_PAGES, MAX_LOGICAL_PAGES, streamingSplatPageCapacity,
   SUB_PAGE_ELEMENTS, SUB_PAGES_PER_PAGE, type SubPage,
 } from './subPageAllocator';
 import type { DecodePool } from '../workers/decode';
@@ -70,6 +70,7 @@ interface State {
   maxBlocks: number;
   splitPage: number;
   projected: GPUBuffer;
+  pickSegments: GPUBuffer | undefined;
   degree: SplatShDegree;
   requestedDegree: SplatShDegree;
   order: RadixWork;
@@ -179,7 +180,9 @@ export class SplatPipeline {
     reallocated?: () => void,
     readonly residentCountLimit?: number,
   ) {
-    this.fixedCount = residentCountLimit ?? (arenaBudgetMb === null ? null : fixedSplatCount(arenaBudgetMb));
+    const requestedCount = residentCountLimit ?? (arenaBudgetMb === null ? null : fixedSplatCount(arenaBudgetMb));
+    this.fixedCount = requestedCount === null ? null : Math.min(requestedCount, streamingMode
+      ? streamingSplatPageCapacity(requestedCount, device.limits) * PAGE_ELEMENTS : 2_500_000);
     this.shNeutral = streamingMode ? new Uint8Array(SUB_PAGE_ELEMENTS * 48).fill(0x80) : null;
     this.streamingActive = streamingMode ? new Uint8Array(MAX_LOGICAL_PAGES) : null;
     this.streamingTable = streamingMode ? new Uint32Array(MAX_LOGICAL_PAGES * 4) : null;
@@ -295,8 +298,9 @@ export class SplatPipeline {
     const pageBases: number[] = [];
     if (this.isLayers(source)) {
       layers = source;
-      let limit = this.fixedCount === null ? MAX_SCAN_ELEMENTS : Math.min(
-        source[0]?.legacy ? settings.splatCount : MAX_SCAN_ELEMENTS, this.fixedCount,
+      const scanLimit = this.streamingMode ? MAX_SCAN_ELEMENTS : MAX_STATIC_SCAN_ELEMENTS;
+      let limit = this.fixedCount === null ? scanLimit : Math.min(
+        source[0]?.legacy ? settings.splatCount : scanLimit, this.fixedCount,
       );
       if (this.streamingMode) {
         const physical = Math.ceil(this.fixedCount! / PAGE_ELEMENTS);
@@ -377,7 +381,7 @@ export class SplatPipeline {
       }
     }
     const pageCount = Math.ceil(data.count / PAGE_ELEMENTS);
-    const capacity = this.streamingMode ? Math.min(MAX_SCAN_ELEMENTS / PAGE_ELEMENTS, Math.ceil(this.fixedCount! / PAGE_ELEMENTS)) : pageCount;
+    const capacity = this.streamingMode ? Math.ceil(this.fixedCount! / PAGE_ELEMENTS) : pageCount;
     const totalSlots = capacity * PAGE_ELEMENTS;
     const { blocks, maxBlocks, maskBytes, blockBytes, superBytes } = this.streamingMode
       ? splatBlockLayout(Array<number>(MAX_ACTIVE_PAGES).fill(SUB_PAGE_ELEMENTS)) : splatBlockLayout(pageCounts);
@@ -388,7 +392,8 @@ export class SplatPipeline {
         pageCounts.reduce((sum, count) => sum + count, 0) !== data.count || blocks === 0 || Math.ceil(blocks / SCAN_TILE) > SCAN_TILE) {
       throw new RangeError('Splat culling layout exceeds its page or scan capacity.');
     }
-    if (totalSlots > MAX_SCAN_ELEMENTS) throw new RangeError('Splat dataset exceeds the 4,194,304 element scan limit.');
+    const scanLimit = this.streamingMode ? MAX_SCAN_ELEMENTS : MAX_STATIC_SCAN_ELEMENTS;
+    if (totalSlots > scanLimit) throw new RangeError(`Splat dataset exceeds the ${scanLimit} element scan limit.`);
     const available = [...this.pageSlots, ...this.spareSlots];
     const need = this.streamingMode ? 0 : pageCount - available.length;
     if (need > this.a.reusablePages && this.retire) await this.retire;
@@ -444,7 +449,7 @@ export class SplatPipeline {
       order = await this.radix.prepare(totalSlots, this.control, this.dispatchArgs);
       const staticChunks = data.chunks.length;
       const chunkCapacity = this.streamingMode ? Math.max(MAX_ACTIVE_PAGES, staticChunks + capacity * SUB_PAGES_PER_PAGE) : staticChunks;
-      const [chunkTable, mask, counts, offsets, supers, projected, cpuRefs] = await Promise.all([
+      const [chunkTable, mask, counts, offsets, supers, projected, cpuRefs, pickSegments] = await Promise.all([
         make('Splat ChunkTable', chunkCapacity * 48, s | usage.COPY_DST),
         make('Splat visibility bitmask', maskBytes),
         make('Splat block counts', blockBytes),
@@ -452,6 +457,7 @@ export class SplatPipeline {
         make('Splat block tile sums', superBytes),
         make('ProjectedSplat output', totalSlots * PROJECTED_SPLAT.stride),
         make('CPU sortedRefs', this.streamingMode ? 4 : totalSlots * 4, s | usage.COPY_DST),
+        totalSlots > MAX_STATIC_SCAN_ELEMENTS ? make('Splat pick segment log-transmission', totalSlots / SPLAT_TILE * 4) : undefined,
       ]);
       if (this.closing) throw new Error('Splat pipeline is disposed.');
       if (mask.size < blocks * 32 || Math.min(counts.size, offsets.size) < blocks * 4 ||
@@ -503,7 +509,7 @@ export class SplatPipeline {
       const rows = new Float32Array(chunkCapacity * 12);
       this.state = { data, layers, pageLayers, pageCounts, pageBases, logicalSlots,
         blocks: this.streamingMode ? splatBlockLayout(pageCounts).blocks : blocks, maxBlocks, splitPage,
-        chunkLayers, projected, degree, requestedDegree: settings.splatShDegree, order, prepass, project, raster, chunkTable,
+        chunkLayers, projected, pickSegments, degree, requestedDegree: settings.splatShDegree, order, prepass, project, raster, chunkTable,
         staticChunks, cpuRefs, dispose, rows, transforms: [], chunks: data.chunks.slice(), projectSh0,
         signature: new Float32Array(rows.length + 16 + 5), cameraPosition: new Float64Array(3).fill(NaN),
         cpuPageVisibility: new Uint8Array(pageLayers.length), layerStates: [], visibleBounds: layers ? null : data.bounds };
@@ -1094,7 +1100,8 @@ export class SplatPipeline {
   pickBindings() {
     if (!this.state || !this.sortedRefs) return null;
     return { generation: this.generation, sortedRefs: this.sortedRefs, projected: this.state.projected,
-      control: this.control, args: this.dispatchArgs, pages: this.pageUniform, layers: this.layerUniform };
+      control: this.control, args: this.dispatchArgs, pages: this.pageUniform, layers: this.layerUniform,
+      pickSegments: this.state.pickSegments };
   }
 
   hasLayerContent(id: string, slot: number, view?: { camera: Camera64; aspect: number }): boolean {
@@ -1122,7 +1129,8 @@ export class SplatPipeline {
       sortSkipRatio: this.skippedFrames / Math.max(1, this.skippedFrames + this.sortFrames),
       sortMs: this.sortMs, uploadMs: this.uploadMs, orderStalenessFrames: this.frame - this.lastOrderFrame,
       loadedAssetName: state.data.name,
-      ...(this.streaming && { ...this.streaming.telemetry(), splatUploadBytesThisFrame: this.streamingUploadBytes }),
+      ...(this.streaming ? { ...this.streaming.telemetry(), splatUploadBytesThisFrame: this.streamingUploadBytes }
+        : { streamingState: 'idle' }),
     };
   }
 

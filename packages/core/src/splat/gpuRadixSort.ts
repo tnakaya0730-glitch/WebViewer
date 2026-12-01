@@ -76,7 +76,7 @@ export class GpuRadixSort {
 
   async prepare(capacity: number, control: GPUBuffer, dispatchArgs: GPUBuffer): Promise<RadixWork> {
     if (!Number.isSafeInteger(capacity) || capacity <= 0 || capacity > MAX_SCAN_ELEMENTS) {
-      throw new RangeError('Radix sort exceeds the 4,194,304 element scan limit.');
+      throw new RangeError(`Radix sort exceeds the ${MAX_SCAN_ELEMENTS} element scan limit.`);
     }
     const { device, tracker, pipelines } = this;
     const buffers: GPUBuffer[] = [];
