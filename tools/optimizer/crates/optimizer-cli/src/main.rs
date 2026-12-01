@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use optimizer_core::copc::{self, CopcOptions, DEFAULT_MEMORY_BUDGET_MB, MIN_MEMORY_BUDGET_MB};
-use optimizer_core::sog::{SogMode, SogOptions};
+use optimizer_core::sog::{self, SogCoarsenMode, SogMode, SogOptions};
 use optimizer_core::tiles::TilesOptions;
 use optimizer_core::{
     CancelToken, OptimizeContext, OptimizeProgress, OptimizeReport, OptimizerError, Pipeline, ProgressReporter, Result,
@@ -55,6 +55,12 @@ enum ModeArg {
     Streamed,
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+enum CoarsenArg {
+    Merge,
+    Subsample,
+}
+
 #[derive(Subcommand)]
 enum Command {
     /// LAS/LAZ (1.2-1.4, PDRF 0-3/6-8) to COPC 1.0 (.copc.laz).
@@ -88,7 +94,17 @@ enum Command {
         output: PathBuf,
         #[arg(long, value_enum, default_value_t = ModeArg::Bundle)]
         mode: ModeArg,
-        /// Streamed leaves hold up to 4x this many splats.
+        /// Coarsening strategy for Streamed SOG.
+        #[arg(long, value_enum, default_value_t = CoarsenArg::Merge)]
+        coarsen: CoarsenArg,
+        /// SOG conversion memory budget in MiB.
+        #[arg(long, default_value_t = sog::DEFAULT_MEMORY_BUDGET_MB,
+            value_parser = clap::value_parser!(u64).range(sog::MIN_MEMORY_BUDGET_MB..=u64::MAX / (1024 * 1024)))]
+        memory_budget_mb: u64,
+        /// Parent directory for temporary SOG scratch files.
+        #[arg(long)]
+        temp_dir: Option<PathBuf>,
+        /// Streamed leaves hold up to 4x this many splats, capped by the chunk size.
         #[arg(long, default_value_t = 16_384)]
         min_node_splats: usize,
         /// Maximum splats per streamed chunk file (default 262144, about 21 MiB decoded).
@@ -185,9 +201,33 @@ fn run(command: Command, cancel: CancelToken) -> Result<Value> {
             };
             copc::convert(&input, &output, &options, &context(Pipeline::Copc, &common, cancel))?
         }
-        Command::Sog { input, output, mode, min_node_splats, max_file_splats, sh_palette, common } => {
+        Command::Sog {
+            input,
+            output,
+            mode,
+            coarsen,
+            memory_budget_mb,
+            temp_dir,
+            min_node_splats,
+            max_file_splats,
+            sh_palette,
+            common,
+        } => {
             let mode = if mode == ModeArg::Bundle { SogMode::Bundle } else { SogMode::Streamed };
-            let options = SogOptions { mode, min_node_splats, max_file_splats, sh_palette };
+            let coarsen = match coarsen {
+                CoarsenArg::Merge => SogCoarsenMode::Merge,
+                CoarsenArg::Subsample => SogCoarsenMode::Subsample,
+            };
+            let options = SogOptions {
+                mode,
+                coarsen,
+                min_node_splats,
+                max_file_splats,
+                sh_palette,
+                memory_budget_bytes: memory_budget_mb * 1024 * 1024,
+                temp_dir,
+                ..SogOptions::default()
+            };
             optimizer_core::sog::convert(&input, &output, &options, &context(Pipeline::Sog, &common, cancel))?
         }
         Command::Tiles { input, output, max_triangles, simplify_grid, nested, nested_levels, common } => {
@@ -202,14 +242,14 @@ fn run(command: Command, cancel: CancelToken) -> Result<Value> {
                 &context(Pipeline::Copc, &common, cancel),
             )?,
             "ply" => {
-                let bytes = std::fs::read(&input).map_err(|e| OptimizerError::io(&input, e))?;
-                let (splats, _) = optimizer_core::sog::read_ply_cancellable(&bytes, &cancel)?;
-                let mode = if splats.len() > optimizer_core::sog::MAX_BUNDLE_SPLATS || extension(&output) != "sog" {
+                let count = optimizer_core::inspect_header(&input)?
+                    .splat_count
+                    .ok_or_else(|| OptimizerError::UnsupportedInput("PLY without Gaussian splat properties".into()))?;
+                let mode = if count > sog::MAX_BUNDLE_SPLATS as u64 || extension(&output) != "sog" {
                     SogMode::Streamed
                 } else {
                     SogMode::Bundle
                 };
-                drop(splats);
                 let options = SogOptions { mode, ..SogOptions::default() };
                 optimizer_core::sog::convert(&input, &output, &options, &context(Pipeline::Sog, &common, cancel))?
             }
@@ -283,6 +323,10 @@ fn inspect(path: &Path) -> Result<Value> {
         }
         return inspect(&path.join("tileset.json"));
     }
+    if extension(path) == "ply" {
+        let header = optimizer_core::inspect_header(path)?;
+        return Ok(summary("ply", serde_json::to_value(header).map_err(|e| OptimizerError::Encode(e.to_string()))?));
+    }
     let file = std::fs::File::open(path).map_err(|error| OptimizerError::io(path, error))?;
     let mut prefix = Vec::new();
     file.take(copc::COPC_INFO_END as u64).read_to_end(&mut prefix).map_err(|error| OptimizerError::io(path, error))?;
@@ -313,11 +357,11 @@ fn inspect(path: &Path) -> Result<Value> {
             }),
         ));
     }
-    let bytes = read(path)?;
-    if bytes.starts_with(b"ply") {
-        let (splats, dropped) = optimizer_core::sog::read_ply(&bytes)?;
-        return Ok(summary("ply", json!({ "splats": splats.len(), "droppedNonFinite": dropped, "shBands": splats.bands() })));
+    if prefix.starts_with(b"ply\n") || prefix.starts_with(b"ply\r") {
+        let header = optimizer_core::inspect_header(path)?;
+        return Ok(summary("ply", serde_json::to_value(header).map_err(|e| OptimizerError::Encode(e.to_string()))?));
     }
+    let bytes = read(path)?;
     if bytes.starts_with(b"PK") {
         let files = optimizer_core::zip_store::read_store_zip(&bytes)?;
         let meta = files

@@ -4,7 +4,8 @@ use std::collections::BTreeMap;
 
 use common::{Rng, scratch};
 use optimizer_core::sog::{
-    self, SogMode, SogOptions, Splats, build_lod_tree, decode_webp, encode_bundle, encode_streamed, read_ply, write_ply,
+    self, SogCoarsenMode, SogMode, SogOptions, Splats, build_lod_tree, decode_webp, encode_bundle, encode_streamed, read_ply,
+    write_ply,
 };
 use optimizer_core::zip_store::read_store_zip;
 use optimizer_core::{CancelToken, OptimizeContext, OptimizerError, Pipeline};
@@ -184,7 +185,13 @@ fn node_count(node: &Value) -> u64 {
 #[test]
 fn streamed_lod_tree_is_hierarchical_replace() {
     let splats = synthetic(20_000, 3, 11);
-    let options = SogOptions { mode: SogMode::Streamed, min_node_splats: 300, max_file_splats: 6_000, ..SogOptions::default() };
+    let options = SogOptions {
+        mode: SogMode::Streamed,
+        coarsen: SogCoarsenMode::Subsample,
+        min_node_splats: 300,
+        max_file_splats: 6_000,
+        ..SogOptions::default()
+    };
     let out = encode_streamed(&splats, &options, &ctx()).unwrap();
     let meta = &out.lod_meta;
     assert_eq!(meta["version"], 1);

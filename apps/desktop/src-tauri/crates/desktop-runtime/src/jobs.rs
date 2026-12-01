@@ -19,6 +19,8 @@ use sha2::{Digest, Sha256};
 
 use crate::server::{CACHE_ACCESS_MARKER, MountHandle, Mounts, random_id};
 
+// Mounted outputs, including versions larger than this cap, are protected.
+// Unmount makes them eligible for LRU eviction.
 const CACHE_CAP: u64 = 4 * 1024 * 1024 * 1024;
 const MIB: u64 = 1024 * 1024;
 // Another app instance may still be writing its staging directory.
@@ -563,6 +565,9 @@ fn optimize(
         Pipeline::Sog => {
             let options = sog::SogOptions {
                 mode: job.sog_mode,
+                coarsen: sog::SogCoarsenMode::Merge,
+                memory_budget_bytes: 2048 * 1024 * 1024,
+                temp_dir: Some(key.clone()),
                 ..Default::default()
             };
             if matches!(job.sog_mode, sog::SogMode::Bundle) {

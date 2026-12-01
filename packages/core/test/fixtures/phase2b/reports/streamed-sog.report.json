@@ -1,9 +1,11 @@
 {
   "details": {
+    "coarsen": "merge",
     "droppedNonFinite": 0,
+    "execution": "in-memory",
     "files": 3,
     "lodLevels": 3,
-    "lodSplats": 1284,
+    "lodSplats": 1270,
     "mode": "streamed",
     "shBands": 3,
     "splats": 1000
@@ -15,7 +17,7 @@
   "maxDepth": 2,
   "nodes": 33,
   "output": "streamed-sog",
-  "outputBytes": 140673,
+  "outputBytes": 138389,
   "pipeline": "sog",
   "schemaVersion": 1,
   "type": "report",

@@ -3,9 +3,8 @@
 //! The encoding mirrors `packages/core/src/splat/sogLoader.ts` exactly. No axis is flipped:
 //! the loader applies the same `diag(1, -1, -1)` it uses for PLY input.
 
-use std::collections::BTreeMap;
-use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::Instant;
 
 use image_webp::{ColorType, WebPDecoder, WebPEncoder};
@@ -13,9 +12,20 @@ use rayon::prelude::*;
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::atomic::{PartialDir, PartialFile};
+use memory::{MIB, SogMemoryPlan};
+use merge::{EMPTY_BOUNDS, extend_bounds};
+use ply::PlyFile;
+
+use crate::atomic::{PartialDir, PartialFile, ScratchDir};
 use crate::zip_store::StoreZipWriter;
 use crate::{CancelToken, OptimizeContext, OptimizeReport, OptimizerError, Pipeline, Result, Stage};
+
+mod legacy;
+mod memory;
+mod merge;
+pub(crate) mod ply;
+mod spill;
+mod stream;
 
 /// Largest SOG a single bundle may hold (`MAX_SPLAT_POINTS` in the loader).
 pub const MAX_BUNDLE_SPLATS: usize = 3_000_000;
@@ -78,11 +88,39 @@ impl Splats {
     fn push_from(&mut self, src: &Splats, i: usize, boost: f32) {
         self.position.push(src.position[i]);
         let s = src.scale[i];
-        self.scale.push([s[0] + boost, s[1] + boost, s[2] + boost]);
+        self.scale.push(if boost == 0.0 { s } else { s.map(|v| v + boost) });
         self.rotation.push(src.rotation[i]);
         self.dc.push(src.dc[i]);
         self.opacity.push(src.opacity[i]);
         self.rest.extend_from_slice(src.rest_of(i));
+    }
+
+    fn push_record(&mut self, v: &ply::Record) {
+        self.position.push([v[0], v[1], v[2]]);
+        self.scale.push([v[3], v[4], v[5]]);
+        self.rotation.push([v[6], v[7], v[8], v[9]]);
+        self.dc.push([v[10], v[11], v[12]]);
+        self.opacity.push(v[13]);
+        self.rest.extend_from_slice(&v[14..14 + 3 * self.coefficients]);
+    }
+
+    fn record(&self, i: usize, v: &mut ply::Record) {
+        v[..3].copy_from_slice(&self.position[i]);
+        v[3..6].copy_from_slice(&self.scale[i]);
+        v[6..10].copy_from_slice(&self.rotation[i]);
+        v[10..13].copy_from_slice(&self.dc[i]);
+        v[13] = self.opacity[i];
+        let rest = self.rest_of(i);
+        v[14..14 + rest.len()].copy_from_slice(rest);
+    }
+
+    fn extend(&mut self, src: Self) {
+        self.position.extend(src.position);
+        self.scale.extend(src.scale);
+        self.rotation.extend(src.rotation);
+        self.dc.extend(src.dc);
+        self.opacity.extend(src.opacity);
+        self.rest.extend(src.rest);
     }
 
     fn with_capacity(coefficients: usize, n: usize) -> Splats {
@@ -98,60 +136,6 @@ impl Splats {
     }
 }
 
-#[derive(Clone, Copy)]
-enum Scalar {
-    I8,
-    U8,
-    I16,
-    U16,
-    I32,
-    U32,
-    F32,
-    F64,
-}
-
-impl Scalar {
-    fn parse(name: &str) -> Option<Scalar> {
-        Some(match name {
-            "char" | "int8" => Scalar::I8,
-            "uchar" | "uint8" => Scalar::U8,
-            "short" | "int16" => Scalar::I16,
-            "ushort" | "uint16" => Scalar::U16,
-            "int" | "int32" => Scalar::I32,
-            "uint" | "uint32" => Scalar::U32,
-            "float" | "float32" => Scalar::F32,
-            "double" | "float64" => Scalar::F64,
-            _ => return None,
-        })
-    }
-    fn size(self) -> usize {
-        match self {
-            Scalar::I8 | Scalar::U8 => 1,
-            Scalar::I16 | Scalar::U16 => 2,
-            Scalar::I32 | Scalar::U32 | Scalar::F32 => 4,
-            Scalar::F64 => 8,
-        }
-    }
-    fn read(self, b: &[u8]) -> f32 {
-        match self {
-            Scalar::I8 => b[0] as i8 as f32,
-            Scalar::U8 => b[0] as f32,
-            Scalar::I16 => i16::from_le_bytes([b[0], b[1]]) as f32,
-            Scalar::U16 => u16::from_le_bytes([b[0], b[1]]) as f32,
-            Scalar::I32 => i32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f32,
-            Scalar::U32 => u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f32,
-            Scalar::F32 => f32::from_le_bytes([b[0], b[1], b[2], b[3]]),
-            Scalar::F64 => f64::from_le_bytes(b[..8].try_into().unwrap_or_default()) as f32,
-        }
-    }
-}
-
-struct Element {
-    name: String,
-    count: usize,
-    properties: Vec<(String, Scalar)>,
-}
-
 /// Parses a binary little-endian 3DGS PLY. Splats with any non-finite value are dropped.
 pub fn read_ply(bytes: &[u8]) -> Result<(Splats, usize)> {
     read_ply_cancellable(bytes, &CancelToken::new())
@@ -159,112 +143,7 @@ pub fn read_ply(bytes: &[u8]) -> Result<(Splats, usize)> {
 
 /// [`read_ply`] observing `cancel` every 65 536 records.
 pub fn read_ply_cancellable(bytes: &[u8], cancel: &CancelToken) -> Result<(Splats, usize)> {
-    let end = bytes.windows(11).position(|w| w == b"end_header\n").ok_or_else(|| bad("missing PLY end_header"))?;
-    let header = std::str::from_utf8(&bytes[..end]).map_err(|_| bad("PLY header is not UTF-8"))?;
-    let mut lines = header.lines().map(str::trim);
-    if lines.next() != Some("ply") {
-        return Err(bad("not a PLY file"));
-    }
-    let mut elements: Vec<Element> = Vec::new();
-    let mut format_ok = false;
-    for line in lines {
-        let words: Vec<&str> = line.split_whitespace().collect();
-        match words.as_slice() {
-            ["format", "binary_little_endian", "1.0"] => format_ok = true,
-            ["format", other, ..] => {
-                return Err(OptimizerError::UnsupportedInput(format!("PLY format {other} (binary_little_endian required)")));
-            }
-            ["element", name, count] => elements.push(Element {
-                name: name.to_string(),
-                count: count.parse().map_err(|_| bad("invalid PLY element count"))?,
-                properties: Vec::new(),
-            }),
-            ["property", "list", ..] => {
-                return Err(OptimizerError::UnsupportedInput("PLY list properties".into()));
-            }
-            ["property", kind, name] => {
-                let scalar = Scalar::parse(kind).ok_or_else(|| bad(format!("unknown PLY type {kind}")))?;
-                elements
-                    .last_mut()
-                    .ok_or_else(|| bad("PLY property before element"))?
-                    .properties
-                    .push((name.to_string(), scalar));
-            }
-            _ => {}
-        }
-    }
-    if !format_ok {
-        return Err(bad("missing PLY format line"));
-    }
-    let mut at = end + 11;
-    let mut vertex = None;
-    for element in &elements {
-        let stride: usize = element.properties.iter().map(|(_, s)| s.size()).sum();
-        let size = stride.checked_mul(element.count).ok_or_else(|| bad("PLY element too large"))?;
-        if element.name == "vertex" {
-            vertex = Some((element, at, stride));
-            break;
-        }
-        at += size;
-    }
-    let (element, start, stride) = vertex.ok_or_else(|| bad("PLY has no vertex element"))?;
-    if element.properties.iter().any(|(name, _)| name.starts_with("packed_") || name == "min_x") {
-        return Err(OptimizerError::UnsupportedInput("compressed PLY splats".into()));
-    }
-    let data = bytes.get(start..start + stride * element.count).ok_or_else(|| bad("PLY vertex data is truncated"))?;
-    let mut offsets: BTreeMap<&str, (usize, Scalar)> = BTreeMap::new();
-    let mut offset = 0;
-    for (name, scalar) in &element.properties {
-        offsets.insert(name.as_str(), (offset, *scalar));
-        offset += scalar.size();
-    }
-    let field = |name: &str| offsets.get(name).copied().ok_or_else(|| bad(format!("PLY is missing property {name}")));
-    let required: Vec<(usize, Scalar)> = [
-        "x", "y", "z", "scale_0", "scale_1", "scale_2", "rot_0", "rot_1", "rot_2", "rot_3", "f_dc_0", "f_dc_1", "f_dc_2",
-        "opacity",
-    ]
-    .iter()
-    .map(|name| field(name))
-    .collect::<Result<_>>()?;
-    let rest_count = (0..).take_while(|i| offsets.contains_key(format!("f_rest_{i}").as_str())).count();
-    let coefficients = match rest_count {
-        0 => 0,
-        9 => 3,
-        24 => 8,
-        45 => 15,
-        other => return Err(bad(format!("unsupported number of f_rest properties ({other})"))),
-    };
-    let rest: Vec<(usize, Scalar)> = (0..rest_count).map(|i| field(&format!("f_rest_{i}"))).collect::<Result<_>>()?;
-    let mut splats = Splats::with_capacity(coefficients, element.count);
-    let mut dropped = 0;
-    let mut values = [0f32; 14];
-    let mut rest_values = vec![0f32; rest_count];
-    for (index, record) in data.chunks_exact(stride).enumerate() {
-        if index % CANCEL_STRIDE == 0 {
-            cancel.check()?;
-        }
-        for (value, &(at, scalar)) in values.iter_mut().zip(&required) {
-            *value = scalar.read(&record[at..]);
-        }
-        for (value, &(at, scalar)) in rest_values.iter_mut().zip(&rest) {
-            *value = scalar.read(&record[at..]);
-        }
-        if !values.iter().chain(&rest_values).all(|v| v.is_finite()) {
-            dropped += 1;
-            continue;
-        }
-        let v = values;
-        splats.position.push([v[0], v[1], v[2]]);
-        splats.scale.push([v[3], v[4], v[5]]);
-        splats.rotation.push([v[6], v[7], v[8], v[9]]);
-        splats.dc.push([v[10], v[11], v[12]]);
-        splats.opacity.push(v[13]);
-        splats.rest.extend_from_slice(&rest_values);
-    }
-    if splats.is_empty() {
-        return Err(bad("the PLY contains no finite splats"));
-    }
-    Ok((splats, dropped))
+    ply::read_slice(bytes, cancel)
 }
 
 /// Writes splats as a binary little-endian PLY (used by tests and fixtures).
@@ -407,11 +286,12 @@ fn nearest(codebook: &[f32], v: f32) -> u8 {
 }
 
 /// Deterministic median-cut palette for SH vectors: returns `(centroids, labels)`.
-fn sh_palette(vectors: &[f32], dims: usize, max_palette: usize) -> (Vec<f32>, Vec<u16>) {
+fn sh_palette(vectors: &[f32], dims: usize, max_palette: usize, cancel: &CancelToken) -> Result<(Vec<f32>, Vec<u16>)> {
+    cancel.check()?;
     let n = vectors.len() / dims;
     let k = n.min(max_palette).max(1);
     if n <= k {
-        return (vectors.to_vec(), (0..n as u16).collect());
+        return Ok((vectors.to_vec(), (0..n as u16).collect()));
     }
     let mut order: Vec<u32> = (0..n as u32).collect();
     // Leaves are ranges of `order`; split the one with the largest squared error.
@@ -472,6 +352,9 @@ fn sh_palette(vectors: &[f32], dims: usize, max_palette: usize) -> (Vec<f32>, Ve
     let (sse, dim) = stats(&order);
     push(&mut leaves, &mut heap, None, (0, n, sse, dim));
     while leaves.len() < k {
+        if leaves.len().is_multiple_of(1024) {
+            cancel.check()?;
+        }
         let Some(Candidate(_, pick)) = heap.pop() else { break };
         let (start, end, _, dim) = leaves[pick];
         let mid = (start + end) / 2;
@@ -498,7 +381,7 @@ fn sh_palette(vectors: &[f32], dims: usize, max_palette: usize) -> (Vec<f32>, Ve
             centroids[label * dims + d] = (sum[d] / (end - start) as f64) as f32;
         }
     }
-    (centroids, labels)
+    Ok((centroids, labels))
 }
 
 fn sigmoid(x: f32) -> f64 {
@@ -620,7 +503,7 @@ pub fn encode_sog(splats: &Splats, max_palette: usize, cancel: &CancelToken) -> 
         let coefficients = splats.coefficients;
         let dims = coefficients * 3;
         cancel.check()?;
-        let (centroids, labels) = sh_palette(&splats.rest, dims, max_palette.clamp(1, MAX_PALETTE));
+        let (centroids, labels) = sh_palette(&splats.rest, dims, max_palette.clamp(1, MAX_PALETTE), cancel)?;
         let palette = centroids.len() / dims;
         let (sh_codebook, sh_labels) = kmeans_256_cancellable(&centroids, cancel)?;
         let (pw, ph) = (64 * coefficients, palette.div_ceil(64));
@@ -680,78 +563,65 @@ pub struct LodNode {
     pub depth: usize,
 }
 
-fn radius(splats: &Splats, i: usize, boost: f32) -> f64 {
-    let s = splats.scale[i];
-    // Clamped so a huge (but finite) log scale can never make lod-meta bounds `inf`/`null`.
-    let log_scale = (s[0].max(s[1]).max(s[2]) + boost).clamp(-MAX_LOG_SCALE, MAX_LOG_SCALE);
-    3.0 * (log_scale as f64).exp()
+fn split_indices(splats: &Splats, mut points: Vec<u32>) -> Vec<Vec<u32>> {
+    let bounds = merge::position_bounds(splats, &points);
+    let mid = spill::midpoint(bounds);
+    let mut counts = [0usize; 8];
+    for &i in &points {
+        counts[spill::octant(splats.position[i as usize], mid)] += 1;
+    }
+    if counts.iter().any(|&n| n > points.len() / 2) {
+        let axis = merge::longest_axis(bounds);
+        let middle = points.len() / 2;
+        points.select_nth_unstable_by(middle, |&a, &b| merge::rank_cmp(splats, axis, a, b));
+        let (left, right) = points.split_at(middle);
+        vec![left.to_vec(), right.to_vec()]
+    } else {
+        let mut octants = counts.map(Vec::with_capacity);
+        for i in points {
+            octants[spill::octant(splats.position[i as usize], mid)].push(i);
+        }
+        octants.into_iter().filter(|g| !g.is_empty()).collect()
+    }
 }
 
-fn importance(splats: &Splats, i: usize) -> f64 {
-    let s = splats.scale[i];
-    sigmoid(splats.opacity[i]) * ((s[0] + s[1] + s[2]) as f64).exp()
+fn importance(scale: [f32; 3], opacity: f32) -> f64 {
+    sigmoid(opacity) * (f64::from(scale[0] + scale[1] + scale[2])).exp()
 }
 
 struct LodBuilder<'a> {
     splats: &'a Splats,
     leaf_capacity: usize,
+    max_coarse_splats: usize,
+    node_count: &'a mut usize,
     nodes: Vec<LodNode>,
     ctx: &'a OptimizeContext,
 }
 
 impl LodBuilder<'_> {
     /// Partitions `points` into a spatial tree; returns the node index.
-    fn split(&mut self, mut points: Vec<u32>, depth: usize) -> Result<usize> {
+    fn split(&mut self, points: Vec<u32>, depth: usize) -> Result<usize> {
         self.ctx.cancel.check()?;
-        if self.nodes.len() >= MAX_LOD_NODES {
-            return Err(OptimizerError::TooLarge(format!(
-                "the Streamed SOG tree exceeds {MAX_LOD_NODES} nodes; raise --min-node-splats"
-            )));
+        if *self.node_count >= MAX_LOD_NODES {
+            return Err(too_many_nodes());
         }
+        *self.node_count += 1;
         let id = self.nodes.len();
         self.nodes.push(LodNode { level: 0, children: Vec::new(), content: Vec::new(), min: [0.0; 3], max: [0.0; 3], depth });
-        if points.len() <= self.leaf_capacity || depth + 1 >= MAX_LOD_DEPTH {
+        if points.len() <= self.leaf_capacity {
             self.nodes[id].content = points.iter().map(|&i| (i, 0.0)).collect();
             return Ok(id);
         }
-        let (lo, hi) = self.position_bounds(&points);
-        let mid: [f32; 3] = std::array::from_fn(|c| ((lo[c] as f64 + hi[c] as f64) / 2.0) as f32);
-        let mut octants: [Vec<u32>; 8] = Default::default();
-        for &i in &points {
-            let p = self.splats.position[i as usize];
-            let o = usize::from(p[0] >= mid[0]) | usize::from(p[1] >= mid[1]) << 1 | usize::from(p[2] >= mid[2]) << 2;
-            octants[o].push(i);
+        if depth + 1 >= MAX_LOD_DEPTH {
+            return Err(OptimizerError::TooLarge("Streamed SOG leaf exceeds its capacity at the depth limit".into()));
         }
-        let mut groups: Vec<Vec<u32>> = octants.into_iter().filter(|g| !g.is_empty()).collect();
-        if groups.len() < 2 {
-            // Degenerate (coincident) positions: split at the median along the longest axis.
-            let axis = (0..3).max_by(|&a, &b| (hi[a] - lo[a]).total_cmp(&(hi[b] - lo[b])).then(b.cmp(&a))).unwrap_or(0);
-            let splats = self.splats;
-            points.sort_by(|&a, &b| {
-                splats.position[a as usize][axis].total_cmp(&splats.position[b as usize][axis]).then(a.cmp(&b))
-            });
-            let upper = points.split_off(points.len() / 2);
-            groups = vec![points, upper];
-        }
+        let groups = split_indices(self.splats, points);
         let mut children = Vec::with_capacity(groups.len());
         for group in groups {
             children.push(self.split(group, depth + 1)?);
         }
         self.nodes[id].children = children;
         Ok(id)
-    }
-
-    fn position_bounds(&self, points: &[u32]) -> ([f32; 3], [f32; 3]) {
-        let mut lo = [f32::INFINITY; 3];
-        let mut hi = [f32::NEG_INFINITY; 3];
-        for &i in points {
-            let p = self.splats.position[i as usize];
-            for c in 0..3 {
-                lo[c] = lo[c].min(p[c]);
-                hi[c] = hi[c].max(p[c]);
-            }
-        }
-        (lo, hi)
     }
 
     /// Bottom-up coarse LODs and padded bounds; returns the subtree leaf splats.
@@ -768,70 +638,76 @@ impl LodBuilder<'_> {
             leaves.extend(self.coarsen(child)?);
         }
         let child_total: usize = children.iter().map(|&c| self.nodes[c].content.len()).sum();
-        let target = (child_total / 4).max(1);
+        let target = (child_total / 4).clamp(1, self.max_coarse_splats);
         debug_assert!(target < child_total);
         // Each selected splat stands in for `leaves / target` original splats of the subtree, so
         // its volume grows by that factor (radius by the cube root). Using the children's LOD
         // counts instead would under-size every level >= 2 and leave coarse roots sparse.
         let boost = scale_boost(leaves.len(), target);
-        let selected = self.select(&leaves, target);
+        let selected = select(self.splats, &leaves, target);
         self.nodes[id].content = selected.into_iter().map(|i| (i, boost)).collect();
         self.nodes[id].level = 1 + children.iter().map(|&c| self.nodes[c].level).max().unwrap_or(0);
         self.set_bounds(id, &children);
         Ok(leaves)
     }
 
-    /// Importance-ranked, voxel-stratified selection of `target` splats.
-    fn select(&self, candidates: &[u32], target: usize) -> Vec<u32> {
-        let (lo, hi) = self.position_bounds(candidates);
-        let grid = (target as f64).cbrt().ceil().max(1.0) as usize;
-        let cell = |i: u32| -> usize {
-            let p = self.splats.position[i as usize];
-            let mut id = 0;
-            for c in (0..3).rev() {
-                let extent = (hi[c] - lo[c]) as f64;
-                let k = if extent > 0.0 { (((p[c] - lo[c]) as f64 / extent) * grid as f64) as usize } else { 0 };
-                id = id * grid + k.min(grid - 1);
-            }
-            id
-        };
-        let mut ranked: Vec<(usize, f64, u32)> =
-            candidates.iter().map(|&i| (cell(i), importance(self.splats, i as usize), i)).collect();
-        // Order inside each voxel by importance, then interleave voxels by rank.
-        ranked.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.total_cmp(&a.1)).then(a.2.cmp(&b.2)));
-        let mut keyed: Vec<(usize, f64, u32)> = Vec::with_capacity(ranked.len());
-        let mut rank = 0;
-        for (j, entry) in ranked.iter().enumerate() {
-            rank = if j > 0 && ranked[j - 1].0 == entry.0 { rank + 1 } else { 0 };
-            keyed.push((rank, entry.1, entry.2));
-        }
-        keyed.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.total_cmp(&a.1)).then(a.2.cmp(&b.2)));
-        keyed.truncate(target);
-        let mut chosen: Vec<u32> = keyed.into_iter().map(|e| e.2).collect();
-        chosen.sort_unstable();
-        chosen
-    }
-
     fn set_bounds(&mut self, id: usize, children: &[usize]) {
-        let mut min = [f64::INFINITY; 3];
-        let mut max = [f64::NEG_INFINITY; 3];
+        let mut bounds = EMPTY_BOUNDS;
         for &(i, boost) in &self.nodes[id].content {
-            let p = self.splats.position[i as usize];
-            let r = radius(self.splats, i as usize, boost);
-            for c in 0..3 {
-                min[c] = min[c].min(p[c] as f64 - r);
-                max[c] = max[c].max(p[c] as f64 + r);
-            }
+            extend_bounds(&mut bounds, merge::splat_bounds(self.splats, i as usize, boost));
         }
         for &child in children {
-            for c in 0..3 {
-                min[c] = min[c].min(self.nodes[child].min[c]);
-                max[c] = max[c].max(self.nodes[child].max[c]);
-            }
+            extend_bounds(&mut bounds, (self.nodes[child].min, self.nodes[child].max));
         }
-        self.nodes[id].min = min;
-        self.nodes[id].max = max;
+        (self.nodes[id].min, self.nodes[id].max) = bounds;
     }
+}
+
+fn subsample_grid(target: usize) -> usize {
+    (target as f64).cbrt().ceil().max(1.0) as usize
+}
+
+fn subsample_cell((lo, hi): merge::Bounds, grid: usize, p: [f32; 3]) -> usize {
+    let mut id = 0;
+    for c in (0..3).rev() {
+        let extent = hi[c] - lo[c];
+        let k = if extent > 0.0 { (((f64::from(p[c]) - lo[c]) / extent) * grid as f64) as usize } else { 0 };
+        id = id * grid + k.min(grid - 1);
+    }
+    id
+}
+
+/// Importance-ranked, voxel-stratified selection of `target` splats.
+fn select(splats: &Splats, candidates: &[u32], target: usize) -> Vec<u32> {
+    let bounds = merge::position_bounds(splats, candidates);
+    let grid = subsample_grid(target);
+    let mut ranked: Vec<(usize, f64, u32)> = candidates
+        .iter()
+        .map(|&i| {
+            let at = i as usize;
+            (subsample_cell(bounds, grid, splats.position[at]), importance(splats.scale[at], splats.opacity[at]), i)
+        })
+        .collect();
+    // Order inside each voxel by importance, then interleave voxels by rank.
+    ranked.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.total_cmp(&a.1)).then(a.2.cmp(&b.2)));
+    let mut previous = None;
+    let mut rank = 0;
+    for (cell, _, _) in &mut ranked {
+        rank = if previous == Some(*cell) { rank + 1 } else { 0 };
+        previous = Some(*cell);
+        *cell = rank;
+    }
+    ranked.select_nth_unstable_by(target - 1, |a, b| a.0.cmp(&b.0).then(b.1.total_cmp(&a.1)).then(a.2.cmp(&b.2)));
+    ranked.truncate(target);
+    let mut chosen: Vec<u32> = ranked.into_iter().map(|e| e.2).collect();
+    chosen.sort_unstable();
+    chosen
+}
+
+fn too_many_nodes() -> OptimizerError {
+    OptimizerError::TooLarge(format!(
+        "the Streamed SOG tree exceeds {MAX_LOD_NODES} nodes; raise --min-node-splats within the runtime chunk limit"
+    ))
 }
 
 /// Log-scale boost of a coarse LOD splat standing in for `subtree_leaves / target` leaf splats.
@@ -839,13 +715,31 @@ pub fn scale_boost(subtree_leaves: usize, target: usize) -> f32 {
     ((subtree_leaves as f64 / target.max(1) as f64).cbrt()).ln() as f32
 }
 
-/// Builds the hierarchical REPLACE LOD tree (node 0 is the root).
+/// Builds the legacy indexed Subsample tree (node 0 is the root).
+/// Use [`encode_streamed`] for the configured coarsening mode.
 pub fn build_lod_tree(splats: &Splats, leaf_capacity: usize, ctx: &OptimizeContext) -> Result<Vec<LodNode>> {
-    let mut builder = LodBuilder { splats, leaf_capacity: leaf_capacity.max(2), nodes: Vec::new(), ctx };
-    builder.split((0..splats.len() as u32).collect(), 0)?;
-    ctx.progress.report(Stage::Index, 1, 1);
+    let mut node_count = 0;
+    build_legacy_tree(splats, leaf_capacity, usize::MAX, 0, &mut node_count, ctx)
+}
+
+fn build_legacy_tree(
+    splats: &Splats,
+    leaf_capacity: usize,
+    max_coarse_splats: usize,
+    depth: usize,
+    node_count: &mut usize,
+    ctx: &OptimizeContext,
+) -> Result<Vec<LodNode>> {
+    if splats.is_empty() {
+        return Err(bad("cannot build an empty SOG tree"));
+    }
+    if depth >= MAX_LOD_DEPTH || splats.len() as u64 > u32::MAX.into() {
+        return Err(OptimizerError::TooLarge("subtree exceeds the indexed Streamed SOG limits".into()));
+    }
+    let mut builder =
+        LodBuilder { splats, leaf_capacity: leaf_capacity.max(1), max_coarse_splats, node_count, nodes: Vec::new(), ctx };
+    builder.split((0..splats.len() as u32).collect(), depth)?;
     builder.coarsen(0)?;
-    ctx.progress.report(Stage::Simplify, 1, 1);
     Ok(builder.nodes)
 }
 
@@ -863,21 +757,54 @@ pub enum SogMode {
     Streamed,
 }
 
+/// Coarsening strategy for a Streamed SOG tree.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SogCoarsenMode {
+    /// Match child Gaussian moments and carry additive optical mass.
+    #[default]
+    Merge,
+    /// Pick representative splats and boost their scales.
+    Subsample,
+}
+
+/// Default memory budget shared by the CLI and desktop runtime.
+pub const DEFAULT_MEMORY_BUDGET_MB: u64 = 2048;
+/// Lowest supported budget for SH0 through SH2 (SH3 requires 1024 MiB).
+pub const MIN_MEMORY_BUDGET_MB: u64 = 768;
+
 /// Tunables for the SOG pipeline.
 #[derive(Clone, Debug)]
 pub struct SogOptions {
     pub mode: SogMode,
-    /// Leaves hold up to `4 * min_node_splats` splats (default 16 384 -> 65 536).
+    pub coarsen: SogCoarsenMode,
+    /// Leaves hold up to `4 * min_node_splats`, capped by the chunk size.
     pub min_node_splats: usize,
     /// Maximum splats per streamed SOG chunk file.
     pub max_file_splats: usize,
     /// Maximum shN palette entries.
     pub sh_palette: usize,
+    pub memory_budget_bytes: u64,
+    pub temp_dir: Option<PathBuf>,
+    /// Use disk buckets even when the input fits in memory.
+    pub force_out_of_core: bool,
+    /// Limit the record count in a resident bucket below the planned cap.
+    pub bucket_cap_override: Option<u64>,
 }
 
 impl Default for SogOptions {
     fn default() -> Self {
-        Self { mode: SogMode::Bundle, min_node_splats: 16_384, max_file_splats: DEFAULT_MAX_FILE_SPLATS, sh_palette: MAX_PALETTE }
+        Self {
+            mode: SogMode::Bundle,
+            coarsen: SogCoarsenMode::Merge,
+            min_node_splats: 16_384,
+            max_file_splats: DEFAULT_MAX_FILE_SPLATS,
+            sh_palette: MAX_PALETTE,
+            memory_budget_bytes: DEFAULT_MEMORY_BUDGET_MB * MIB,
+            temp_dir: None,
+            force_out_of_core: false,
+            bucket_cap_override: None,
+        }
     }
 }
 
@@ -885,12 +812,15 @@ impl Default for SogOptions {
 #[serde(rename_all = "camelCase")]
 struct SogDetails {
     mode: SogMode,
-    splats: usize,
-    dropped_non_finite: usize,
+    execution: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    coarsen: Option<SogCoarsenMode>,
+    splats: u64,
+    dropped_non_finite: u64,
     sh_bands: usize,
     lod_levels: usize,
     files: usize,
-    lod_splats: usize,
+    lod_splats: u64,
 }
 
 /// Streamed output: `(relative path, bytes)` files plus statistics.
@@ -904,103 +834,39 @@ pub struct StreamedOutput {
     pub lod_splats: usize,
 }
 
-/// Encodes the Streamed SOG layout in memory.
+fn encode_error(e: serde_json::Error) -> OptimizerError {
+    OptimizerError::Encode(e.to_string())
+}
+
+/// Encodes the Streamed SOG layout and collects its bytes for in-memory callers.
 pub fn encode_streamed(splats: &Splats, options: &SogOptions, ctx: &OptimizeContext) -> Result<StreamedOutput> {
-    let leaf_capacity = options.min_node_splats.max(1).saturating_mul(4);
-    let nodes = build_lod_tree(splats, leaf_capacity, ctx)?;
-    // Pack node runs per level, in pre-order, into chunk files.
-    let mut order = Vec::new();
-    let mut stack = vec![0usize];
-    while let Some(id) = stack.pop() {
-        order.push(id);
-        stack.extend(nodes[id].children.iter().rev());
+    if splats.is_empty() {
+        return Err(bad("cannot encode an empty SOG"));
     }
-    let lod_levels = nodes[0].level + 1;
-    let capacity = options.max_file_splats.clamp(1, MAX_BUNDLE_SPLATS);
-    let mut files: Vec<(usize, Vec<usize>, usize)> = Vec::new(); // level, nodes, splat count
-    let mut ranges = vec![(0usize, 0usize); nodes.len()]; // file, offset
-    for level in 0..lod_levels {
-        let mut current: Option<usize> = None;
-        for &id in order.iter().filter(|&&id| nodes[id].level == level) {
-            let count = nodes[id].content.len();
-            if count > MAX_BUNDLE_SPLATS {
-                return Err(OptimizerError::TooLarge(format!("LOD node with {count} splats exceeds one SOG chunk")));
-            }
-            let fits = current.is_some_and(|f| files[f].2 + count <= capacity);
-            if !fits {
-                files.push((level, Vec::new(), 0));
-                current = Some(files.len() - 1);
-            }
-            let f = current.unwrap_or_default();
-            ranges[id] = (f, files[f].2);
-            files[f].1.push(id);
-            files[f].2 += count;
-        }
+    let plan = SogMemoryPlan::new(options, splats.coefficients, rayon::current_num_threads())?;
+    spill::preflight(splats.len() as u64, plan.leaf_capacity)?;
+    if splats.len() as u64 > u32::MAX.into() {
+        return Err(OptimizerError::TooLarge("use file-backed conversion for large Streamed SOGs".into()));
     }
-    let mut per_level = BTreeMap::<usize, usize>::new();
-    let names: Vec<String> = files
-        .iter()
-        .map(|(level, _, _)| {
-            let k = per_level.entry(*level).or_default();
-            *k += 1;
-            format!("lod{level}_{}", *k - 1)
-        })
-        .collect();
-    let encoded_count = AtomicU64::new(0);
-    let total = files.len() as u64;
-    let encoded: Vec<Result<SogFiles>> = files
-        .par_iter()
-        .map(|(_, members, count)| {
-            ctx.cancel.check()?;
-            let mut chunk = Splats::with_capacity(splats.coefficients, *count);
-            for &id in members {
-                for &(i, boost) in &nodes[id].content {
-                    chunk.push_from(splats, i as usize, boost);
-                }
-            }
-            let files = encode_sog(&chunk, options.sh_palette, &ctx.cancel)?;
-            ctx.progress.report(Stage::Encode, encoded_count.fetch_add(1, Ordering::Relaxed) + 1, total);
-            Ok(files)
-        })
-        .collect();
-    let mut out = Vec::new();
-    for (name, sog) in names.iter().zip(encoded) {
-        for (file, bytes) in sog?.files {
-            out.push((format!("{name}/{file}"), bytes));
-        }
-    }
-    fn tree(nodes: &[LodNode], ranges: &[(usize, usize)], id: usize) -> Value {
-        let node = &nodes[id];
-        let (file, offset) = ranges[id];
-        let mut value = json!({
-            "bound": { "min": node.min, "max": node.max },
-            "level": node.level,
-            "lods": { node.level.to_string(): { "file": file, "offset": offset, "count": node.content.len() } },
-        });
-        if !node.children.is_empty() {
-            value["children"] = Value::Array(node.children.iter().map(|&c| tree(nodes, ranges, c)).collect());
-        }
-        value
-    }
-    let lod_meta = json!({
-        "version": 1,
-        "lodLevels": lod_levels,
-        "hierarchical": true,
-        "filenames": names.iter().map(|n| format!("{n}/meta.json")).collect::<Vec<_>>(),
-        "tree": tree(&nodes, &ranges, 0),
-    });
-    out.insert(
-        0,
-        ("lod-meta.json".to_string(), serde_json::to_vec(&lod_meta).map_err(|e| OptimizerError::Encode(e.to_string()))?),
-    );
+    let temp_dir = std::env::temp_dir();
+    let scratch = ScratchDir::new(Path::new("webviewer-opt"), Some(options.temp_dir.as_deref().unwrap_or(&temp_dir)))?;
+    let files = Mutex::new(Vec::new());
+    let output = stream::encode(stream::Source::Resident(splats), options, &plan, &scratch, ctx, |name, bytes| {
+        files.lock().unwrap().push((name, bytes));
+        Ok(())
+    })?;
+    let mut files = files.into_inner().unwrap();
+    files.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    let lod_meta = serde_json::to_value(&output.manifest).map_err(encode_error)?;
+    files.insert(0, ("lod-meta.json".into(), serde_json::to_vec(&output.manifest).map_err(encode_error)?));
     Ok(StreamedOutput {
-        files: out,
+        files,
         lod_meta,
-        nodes: nodes.len(),
-        lod_levels,
-        max_depth: nodes.iter().map(|n| n.depth).max().unwrap_or(0),
-        chunk_files: files.len(),
-        lod_splats: nodes.iter().map(|n| n.content.len()).sum(),
+        nodes: output.nodes,
+        lod_levels: output.manifest.lod_levels,
+        max_depth: output.max_depth,
+        chunk_files: output.manifest.filenames.len(),
+        lod_splats: output.lod_splats as usize,
     })
 }
 
@@ -1028,67 +894,99 @@ pub fn encode_bundle_cancellable(splats: &Splats, options: &SogOptions, cancel: 
 /// Converts a 3DGS `.ply` into a `.sog` bundle or a Streamed SOG directory.
 pub fn convert(input: &Path, output: &Path, options: &SogOptions, ctx: &OptimizeContext) -> Result<OptimizeReport> {
     let started = Instant::now();
-    ctx.progress.report(Stage::Read, 0, 1);
+    crate::atomic::check_output(output, ctx.force)?;
+    ctx.cancel.check()?;
+    let mut ply = PlyFile::open(input)?;
+    let coefficients = ply.layout.coefficients;
     let mut report = OptimizeReport::new(Pipeline::Sog, input, output);
-    let details;
+    let mut details = SogDetails {
+        mode: options.mode,
+        execution: "in-memory",
+        coarsen: (options.mode == SogMode::Streamed).then_some(options.coarsen),
+        splats: 0,
+        dropped_non_finite: 0,
+        sh_bands: SH_COEFFICIENTS.iter().position(|&n| n == coefficients).unwrap_or(0),
+        lod_levels: 1,
+        files: 1,
+        lod_splats: 0,
+    };
     match options.mode {
         SogMode::Bundle => {
+            SogMemoryPlan::validate_bundle(ply.layout.count, coefficients, options)?;
+            ctx.progress.report(Stage::Read, 0, ply.layout.count);
             let partial = PartialFile::new(output, ctx.force)?;
-            let (splats, dropped) = read_ply_cancellable(&crate::read_input(input)?, &ctx.cancel)?;
-            ctx.cancel.check()?;
+            let (splats, dropped) = ply.collect(&ctx.cancel)?;
+            ctx.progress.report(Stage::Read, ply.layout.count, ply.layout.count);
             let bytes = encode_bundle_cancellable(&splats, options, &ctx.cancel)?;
-            ctx.cancel.check()?;
             ctx.progress.report(Stage::Write, 0, 1);
+            ctx.cancel.check()?;
             partial.write_all(&bytes)?;
+            ctx.cancel.check()?;
             partial.commit()?;
-            report.items = splats.len() as u64;
+            details.splats = splats.len() as u64;
+            details.dropped_non_finite = dropped;
+            details.lod_splats = details.splats;
             report.nodes = 1;
-            details = SogDetails {
-                mode: options.mode,
-                splats: splats.len(),
-                dropped_non_finite: dropped,
-                sh_bands: splats.bands(),
-                lod_levels: 1,
-                files: 1,
-                lod_splats: splats.len(),
-            };
-            if dropped > 0 {
-                report.warnings.push(format!("dropped {dropped} splats with non-finite values"));
-            }
         }
         SogMode::Streamed => {
-            let partial = PartialDir::new(output, ctx.force)?;
-            let (splats, dropped) = read_ply_cancellable(&crate::read_input(input)?, &ctx.cancel)?;
-            ctx.cancel.check()?;
-            let streamed = encode_streamed(&splats, options, ctx)?;
-            ctx.progress.report(Stage::Write, 0, streamed.files.len() as u64);
-            for (i, (name, bytes)) in streamed.files.iter().enumerate() {
-                ctx.cancel.check()?;
-                partial.write(name, bytes)?;
-                ctx.progress.report(Stage::Write, i as u64 + 1, streamed.files.len() as u64);
+            let plan = SogMemoryPlan::new(options, coefficients, rayon::current_num_threads())?;
+            spill::preflight(ply.layout.count, plan.leaf_capacity)?;
+            ctx.progress.report(Stage::Read, 0, ply.layout.count);
+            if options.max_file_splats > plan.max_file_splats {
+                report
+                    .warnings
+                    .push(format!("reduced --max-file-splats to {} for the cache and memory budget", plan.max_file_splats));
             }
+            let resident;
+            let source = if plan.in_memory(ply.layout.count, options) {
+                let (splats, dropped) = ply.collect(&ctx.cancel)?;
+                details.splats = splats.len() as u64;
+                details.dropped_non_finite = dropped;
+                resident = splats;
+                ctx.progress.report(Stage::Read, ply.layout.count, ply.layout.count);
+                stream::Source::Resident(&resident)
+            } else {
+                details.execution = "out-of-core";
+                let mut survey = spill::Survey::new();
+                let total = ply.layout.count;
+                details.dropped_non_finite = ply.scan(&ctx.cancel, |record| {
+                    survey.visit(record);
+                    if survey.count().is_multiple_of(CANCEL_STRIDE as u64) {
+                        ctx.progress.report(Stage::Read, survey.count(), total);
+                    }
+                    Ok(())
+                })?;
+                details.splats = survey.count();
+                ctx.progress.report(Stage::Read, total, total);
+                stream::Source::File(&mut ply, survey)
+            };
+            spill::preflight(details.splats, plan.leaf_capacity)?;
+            let partial = PartialDir::new(output, ctx.force)?;
+            let scratch = ScratchDir::new(output, options.temp_dir.as_deref())?;
+            let streamed = stream::encode(source, options, &plan, &scratch, ctx, |name, bytes| {
+                partial.write_cancellable(&name, &bytes, &ctx.cancel)
+            })?;
+            ctx.progress.report(Stage::Write, 0, 1);
+            let bytes = serde_json::to_vec(&streamed.manifest).map_err(encode_error)?;
+            partial.write_cancellable("lod-meta.json", &bytes, &ctx.cancel)?;
+            ctx.progress.report(Stage::Write, 1, 1);
             ctx.progress.report(Stage::Finalize, 0, 1);
+            ctx.cancel.check()?;
             partial.commit()?;
-            report.items = splats.len() as u64;
             report.nodes = streamed.nodes as u64;
             report.max_depth = streamed.max_depth as u32;
-            details = SogDetails {
-                mode: options.mode,
-                splats: splats.len(),
-                dropped_non_finite: dropped,
-                sh_bands: splats.bands(),
-                lod_levels: streamed.lod_levels,
-                files: streamed.chunk_files,
-                lod_splats: streamed.lod_splats,
-            };
-            if dropped > 0 {
-                report.warnings.push(format!("dropped {dropped} splats with non-finite values"));
-            }
+            details.lod_levels = streamed.manifest.lod_levels;
+            details.files = streamed.manifest.filenames.len();
+            details.lod_splats = streamed.lod_splats;
         }
     }
+    if details.dropped_non_finite > 0 {
+        report.warnings.push(format!("dropped {} splats with non-finite values", details.dropped_non_finite));
+    }
     ctx.progress.report(Stage::Done, 1, 1);
+    report.items = details.splats;
     report.output_bytes = crate::output_size(output);
-    report.details = serde_json::to_value(&details).map_err(|e| OptimizerError::Encode(e.to_string()))?;
+    report.details = serde_json::to_value(details).map_err(encode_error)?;
     report.elapsed_ms = started.elapsed().as_millis() as u64;
     Ok(report)
 }
@@ -1096,6 +994,7 @@ pub fn convert(input: &Path, output: &Path, options: &SogOptions, ctx: &Optimize
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
 
     #[test]
     fn webp_lossless_round_trip_preserves_rgb_under_zero_alpha_and_quaternion_modes() {
@@ -1138,14 +1037,14 @@ mod tests {
     #[test]
     fn palette_is_identity_when_small_and_bounded_when_large() {
         let vectors: Vec<f32> = (0..9 * 10).map(|i| i as f32).collect();
-        let (centroids, labels) = sh_palette(&vectors, 9, 100);
+        let (centroids, labels) = sh_palette(&vectors, 9, 100, &CancelToken::new()).unwrap();
         assert_eq!(centroids, vectors);
         assert_eq!(labels, (0..10).collect::<Vec<u16>>());
         let vectors: Vec<f32> = (0..9 * 1000).map(|i| ((i * 7919) % 1013) as f32).collect();
-        let (centroids, labels) = sh_palette(&vectors, 9, 64);
+        let (centroids, labels) = sh_palette(&vectors, 9, 64, &CancelToken::new()).unwrap();
         assert_eq!(centroids.len(), 64 * 9);
         assert!(labels.iter().all(|&l| l < 64));
-        assert_eq!(sh_palette(&vectors, 9, 64), (centroids, labels));
+        assert_eq!(sh_palette(&vectors, 9, 64, &CancelToken::new()).unwrap(), (centroids, labels));
     }
 
     #[test]
@@ -1179,7 +1078,10 @@ mod tests {
     fn coarse_boost_uses_the_subtree_leaf_count_at_every_level() {
         let splats = test_splats(4000);
         let ctx = OptimizeContext::new(Pipeline::Sog);
-        let nodes = build_lod_tree(&splats, 40, &ctx).unwrap();
+        let options = SogOptions { coarsen: SogCoarsenMode::Subsample, min_node_splats: 10, ..SogOptions::default() };
+        let nodes = build_lod_tree(&splats, 4 * options.min_node_splats, &ctx).unwrap();
+        let streamed = encode_streamed(&splats, &options, &ctx).unwrap();
+        assert_eq!(streamed.lod_splats, nodes.iter().map(|node| node.content.len()).sum::<usize>());
         assert!(nodes[0].level >= 3, "the test needs a deep tree, got level {}", nodes[0].level);
         fn leaves(nodes: &[LodNode], id: usize) -> usize {
             if nodes[id].children.is_empty() {
@@ -1219,7 +1121,7 @@ mod tests {
         }
         let text = serde_json::to_string(&json!({ "min": nodes[0].min, "max": nodes[0].max })).unwrap();
         assert!(!text.contains("null"), "{text}");
-        assert!(radius(&splats, 0, 0.0) <= 3.0 * (MAX_LOG_SCALE as f64).exp());
+        assert!(merge::extent(merge::splat_bounds(&splats, 0, 0.0)) <= 6.0 * (MAX_LOG_SCALE as f64).exp());
     }
 
     #[test]

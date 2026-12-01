@@ -10,12 +10,12 @@
 
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::sleep;
 use std::time::Duration;
 
-use crate::{OptimizerError, Result};
+use crate::{CancelToken, OptimizerError, Result};
 
 /// Fails with [`OptimizerError::OutputExists`] unless `force` is set or `path` is free.
 pub fn check_output(path: &Path, force: bool) -> Result<()> {
@@ -263,8 +263,37 @@ impl PartialDir {
 
     /// Writes `bytes` to `relative` inside the staging directory, creating parents.
     pub fn write(&self, relative: &str, bytes: &[u8]) -> Result<()> {
+        self.write_checked(relative, bytes, None)
+    }
+
+    /// Writes a staged file while the conversion is active.
+    pub(crate) fn write_cancellable(&self, relative: &str, bytes: &[u8], cancel: &CancelToken) -> Result<()> {
+        self.write_checked(relative, bytes, Some(cancel))
+    }
+
+    fn write_checked(&self, relative: &str, bytes: &[u8], cancel: Option<&CancelToken>) -> Result<()> {
+        let relative = Path::new(relative);
+        if !relative.components().all(|component| matches!(component, Component::Normal(_))) {
+            return Err(OptimizerError::InvalidInput("invalid relative staging path".into()));
+        }
+        let mut path = self.partial.clone();
+        if let Some(parent) = relative.parent() {
+            for component in parent.components() {
+                if let Some(cancel) = cancel {
+                    cancel.check()?;
+                }
+                path.push(component);
+                match fs::create_dir(&path) {
+                    Ok(()) => (),
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists && path.is_dir() => (),
+                    Err(error) => return Err(OptimizerError::io(&path, error)),
+                }
+            }
+        }
+        if let Some(cancel) = cancel {
+            cancel.check()?;
+        }
         let path = self.partial.join(relative);
-        ensure_parent(&path)?;
         fs::write(&path, bytes).map_err(|e| OptimizerError::io(&path, e))
     }
 

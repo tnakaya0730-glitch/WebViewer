@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, Cursor, Read};
+use std::io::{self, BufReader, Cursor, Read};
 use std::path::Path;
 
 use serde::Serialize;
@@ -8,6 +8,7 @@ use serde_json::Value;
 use crate::{OptimizerError, Result};
 
 const HEADER_LIMIT: usize = 64 * 1024;
+const LOD_META_LIMIT: usize = 32 * 1024 * 1024;
 
 /// Asset formats recognized without decoding their geometry or textures.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -40,7 +41,7 @@ fn bytes<const N: usize>(data: &[u8], offset: usize) -> Option<[u8; N]> {
 }
 
 fn read_prefix(file: &mut File, data: &mut Vec<u8>, length: usize) -> io::Result<()> {
-    let remaining = length.min(HEADER_LIMIT).saturating_sub(data.len());
+    let remaining = length.saturating_sub(data.len());
     file.take(remaining as u64).read_to_end(data)?;
     Ok(())
 }
@@ -63,22 +64,30 @@ fn glb_vertices(data: &[u8]) -> Option<u64> {
 }
 
 fn ply_vertices(data: impl Read) -> io::Result<Option<(u64, bool)>> {
-    let mut reader = BufReader::with_capacity(1024, data.take(HEADER_LIMIT as u64));
-    let mut bytes = Vec::new();
+    let mut reader = BufReader::with_capacity(1024, data);
+    let bytes = match crate::sog::ply::header_bytes(&mut reader) {
+        Ok(header) => header,
+        Err(error) if error.kind() == io::ErrorKind::InvalidData => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let Ok(header) = std::str::from_utf8(&bytes) else { return Ok(None) };
     let mut vertices = None;
     let mut gaussian = false;
-    while reader.read_until(b'\n', &mut bytes)? != 0 {
-        let Ok(line) = std::str::from_utf8(&bytes) else { return Ok(None) };
+    let mut in_vertex = false;
+    for line in header.lines() {
         let mut words = line.split_ascii_whitespace();
         match words.next() {
-            Some("end_header") if bytes.ends_with(b"\n") => return Ok(vertices.map(|count| (count, gaussian))),
-            Some("element") if words.next() == Some("vertex") => vertices = words.next().and_then(|word| word.parse().ok()),
-            Some("property") if words.last() == Some("f_dc_0") => gaussian = true,
+            Some("element") => {
+                in_vertex = words.next() == Some("vertex");
+                if in_vertex {
+                    vertices = words.next().and_then(|word| word.parse().ok());
+                }
+            }
+            Some("property") if in_vertex && words.last() == Some("f_dc_0") => gaussian = true,
             _ => {}
         }
-        bytes.clear();
     }
-    Ok(None)
+    Ok(vertices.map(|count| (count, gaussian)))
 }
 
 fn sog_meta(file: &mut File, data: &mut Vec<u8>) -> io::Result<Option<Value>> {
@@ -118,7 +127,8 @@ fn streamed_splats(node: &Value) -> Option<u64> {
         .map(|(_, count)| count)
 }
 
-/// Inspects at most 64 KiB of a regular file and never decodes its payload.
+/// Inspects metadata without decoding asset payloads. Reads up to 32 MiB for Streamed SOG
+/// manifests, 1 MiB for PLY headers, and 64 KiB for other formats.
 pub fn inspect_header(path: &Path) -> Result<AssetHeader> {
     let from_io = |error| OptimizerError::io(path, error);
     let mut file = File::open(path).map_err(from_io)?;
@@ -147,7 +157,7 @@ pub fn inspect_header(path: &Path) -> Result<AssetHeader> {
             } else {
                 227
             };
-            read_prefix(&mut file, &mut data, size).map_err(from_io)?;
+            read_prefix(&mut file, &mut data, size.min(HEADER_LIMIT)).map_err(from_io)?;
             point_count = if extended { bytes(&data, 247).map(u64::from_le_bytes).filter(|&n| n != 0) } else { None };
             point_count = point_count.or(Some(legacy));
             if vlrs > 0
@@ -181,16 +191,20 @@ pub fn inspect_header(path: &Path) -> Result<AssetHeader> {
             AssetFormat::Ply
         }
         _ if name == "tileset.json" => AssetFormat::Tileset,
-        _ if name == "lod-meta.json" || name == "meta.json" => {
+        _ if name == "lod-meta.json" => {
+            // Skip parsing when the manifest exceeds the inspection budget.
+            if metadata.len() <= LOD_META_LIMIT as u64 {
+                read_prefix(&mut file, &mut data, LOD_META_LIMIT).map_err(from_io)?;
+                let meta: Option<Value> = serde_json::from_slice(&data).ok();
+                splat_count = meta.and_then(|meta| streamed_splats(&meta["tree"]));
+            }
+            AssetFormat::StreamedSog
+        }
+        _ if name == "meta.json" => {
             read_prefix(&mut file, &mut data, HEADER_LIMIT).map_err(from_io)?;
             let meta: Option<Value> = serde_json::from_slice(&data).ok();
-            if name == "lod-meta.json" {
-                splat_count = meta.and_then(|meta| streamed_splats(&meta["tree"]));
-                AssetFormat::StreamedSog
-            } else {
-                splat_count = meta.and_then(|meta| meta["count"].as_u64());
-                AssetFormat::Sog
-            }
+            splat_count = meta.and_then(|meta| meta["count"].as_u64());
+            AssetFormat::Sog
         }
         _ => return Err(OptimizerError::UnsupportedInput(format!("cannot inspect {name}"))),
     };

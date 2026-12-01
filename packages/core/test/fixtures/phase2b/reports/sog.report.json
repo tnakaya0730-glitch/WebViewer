@@ -1,6 +1,7 @@
 {
   "details": {
     "droppedNonFinite": 0,
+    "execution": "in-memory",
     "files": 1,
     "lodLevels": 1,
     "lodSplats": 1000,
