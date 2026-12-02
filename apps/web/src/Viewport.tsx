@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import type { PickResult, ViewerController } from '@webviewer/core';
+import type { AddLayerSource, PickResult, ViewerController } from '@webviewer/core';
 import { createViewer, GestureTracker, MoveKeyState, PivotSessionController } from '@webviewer/core';
 import { recommendAsset } from './assetFormat';
 import type { UrlOptions } from './urlParams';
@@ -13,6 +13,7 @@ interface ViewportProps {
   onError: (message: string) => void;
   mode: ToolMode;
   onPick: (result: PickResult) => void;
+  onPlySource?: (source: Extract<AddLayerSource, { type: 'file' | 'url' }>, name: string) => void;
 }
 
 // Input types that never take text entry; WASD/R shortcuts stay live while these are focused.
@@ -20,12 +21,14 @@ const NON_TEXT_INPUT_TYPES = new Set(['range', 'checkbox', 'radio', 'button', 's
 
 type GestureAction = { type: string; dx?: number; dy?: number; delta?: number; midX?: number; midY?: number; x?: number; y?: number; pointerType?: string };
 
-export function Viewport({ options, opfsSessionId, onReady, onError, mode, onPick }: ViewportProps) {
+export function Viewport({ options, opfsSessionId, onReady, onError, mode, onPick, onPlySource }: ViewportProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const modeRef = useRef(mode);
   const onPickRef = useRef(onPick);
+  const onPlySourceRef = useRef(onPlySource);
   modeRef.current = mode;
   onPickRef.current = onPick;
+  onPlySourceRef.current = onPlySource;
   const [unsupported, setUnsupported] = useState('');
   const [dragging, setDragging] = useState(false);
   const [showNavigationHelp, setShowNavigationHelp] = useState(false);
@@ -233,6 +236,10 @@ export function Viewport({ options, opfsSessionId, onReady, onError, mode, onPic
       if (!viewer || !file) return;
       const recommendation = recommendAsset(file.name);
       if (!recommendation) return;
+      if (recommendation.kind === 'splats' && recommendation.formatHint === 'ply' && onPlySourceRef.current) {
+        onPlySourceRef.current({ type: 'file', name: file.name, file, formatHint: 'ply' }, file.name);
+        return;
+      }
       dispatchCommand(viewer, { type: 'addLayer', kind: recommendation.kind, name: file.name, source: { type: 'file', name: file.name, file, formatHint: recommendation.formatHint }, focus: true });
     };
     const isInputFocused = (target: EventTarget | null) => {

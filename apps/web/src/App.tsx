@@ -355,7 +355,7 @@ export function App() {
   } : null;
 
   return <main className="app-shell">
-    <Viewport options={options} opfsSessionId={webPlySessionId} onReady={onReady} onError={onError} mode={mode} onPick={onCanvasPick}/>
+    <Viewport options={options} opfsSessionId={webPlySessionId} onReady={onReady} onError={onError} mode={mode} onPick={onCanvasPick} onPlySource={webEnabled ? startWebPly : undefined}/>
     {capabilities?.isFallbackAdapter && <div className="notice fallback">{'\u30bd\u30d5\u30c8\u30a6\u30a7\u30a2\u30a2\u30c0\u30d7\u30bf\u691c\u51fa\uff08\u6027\u80fd\u4f4e\u4e0b\u8b66\u544a\uff09'}</div>}
     {displayAssetEvent && <div className={`notice asset-notice ${displayAssetEvent.ok ? 'success' : 'failure'}`} role="status"><strong>{displayAssetEvent.ok ? 'Asset loaded' : 'Asset load failed'}</strong>{displayAssetEvent.ok ? <span>{displayAssetEvent.name}{formatAssetSplats(displayAssetEvent)}{displayAssetEvent.parseMs === undefined ? '' : ` | parse ${displayAssetEvent.parseMs.toFixed(1)} ms`}{formatAssetDetails(displayAssetEvent)}{displayAssetEvent.warning ? ` | ${displayAssetEvent.warning}` : ''}</span> : <span>{displayAssetEvent.name} | {displayAssetEvent.code === 'decoder_unavailable' ? 'decoder unavailable' : displayAssetEvent.code ?? 'unknown'} | {displayAssetEvent.message ?? (displayAssetEvent.code === 'decoder_unavailable' ? 'A required asset decoder could not be initialized.' : 'Load failed')}{formatAssetDetails(displayAssetEvent)}</span>}</div>}
     {commandNotice && <div className="command-notice" role="status">{commandNotice}</div>}
