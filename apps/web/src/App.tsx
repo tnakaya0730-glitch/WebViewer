@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { AssetLoadEvent, BenchmarkConfig, CapabilityReport, CameraAnimationEndEvent, CommandResultEvent, PickResult, ViewerController, ViewerSnapshot } from '@webviewer/core';
+import type { AddLayerSource, AssetLoadEvent, BenchmarkConfig, CapabilityReport, CameraAnimationEndEvent, CommandResultEvent, PickResult, ViewerController, ViewerSnapshot } from '@webviewer/core';
 import { ControlPanel } from './components/ControlPanel';
 import { TelemetryHud } from './components/TelemetryHud';
 import { useBenchmarkProbe, type WebBenchmarkResult } from './hooks/useBenchmarkProbe';
@@ -8,6 +8,7 @@ import { parseUrlOptions } from './urlParams';
 import { OverlayLabels } from './components/OverlayLabels';
 import type { ToolMode } from './components/InspectPanel';
 import { dispatchCommand } from './commands';
+import { startWebPlySession, WebPlyJobStore, webPlySessionId, type WebPlyJobStatus } from './webPlyJobs';
 import { DesktopJobStore, desktopCancelOptimize, desktopPickFile, desktopReleaseMount, desktopSource, desktopStartOptimize, isDesktopRuntime, listenDesktopEvent, redactLocalUrls, sanitizeDisplayName, type DesktopAssetHandle, type DesktopJob, type DesktopOptimizeComplete, type DesktopOptimizeProgress } from './desktopBridge';
 
 export function App() {
@@ -24,11 +25,14 @@ export function App() {
   const [pickResult, setPickResult] = useState<PickResult | null>(null);
   const [commandNotice, setCommandNotice] = useState('');
   const [desktopEnabled, setDesktopEnabled] = useState(false);
+  const [webEnabled, setWebEnabled] = useState(false);
+  const [webPlyJobs, setWebPlyJobs] = useState<WebPlyJobStatus[]>([]);
   const [desktopJobs, setDesktopJobs] = useState<DesktopJob[]>([]);
   const [optimizableLayerIds, setOptimizableLayerIds] = useState<string[]>([]);
   const measureStart = useRef<PickResult | null>(null);
   const autoStarted = useRef(false);
   const desktopStore = useRef(new DesktopJobStore());
+  const webPlyStore = useRef(new WebPlyJobStore());
   const desktopHandles = useRef(new Map<string, DesktopAssetHandle>());
   const handleDesktopCompleteRef = useRef<(event: DesktopOptimizeComplete) => void>(() => undefined);
   const handledCommandIds = useRef(new Set<string>());
@@ -56,6 +60,20 @@ export function App() {
       resolve(event);
     });
   }), [viewer]);
+
+  const refreshWebPlyJobs = useCallback(() => setWebPlyJobs(webPlyStore.current.statuses()), []);
+  const startWebPly = useCallback((source: Extract<AddLayerSource, { type: 'file' | 'url' }>, name: string, legacy = false) => {
+    if (!viewer) return;
+    void webPlyStore.current.load(viewer, source, name, legacy, waitForCommand, refreshWebPlyJobs, desktopNotice);
+  }, [viewer, waitForCommand, refreshWebPlyJobs, desktopNotice]);
+  const openWebPlyFile = useCallback((file: File) => {
+    startWebPly({ type: 'file', file, name: file.name, formatHint: 'ply' }, file.name, true);
+  }, [startWebPly]);
+  const cancelWebPly = useCallback((id: string) => {
+    if (!viewer) return;
+    webPlyStore.current.cancel(id, viewer);
+    refreshWebPlyJobs();
+  }, [viewer, refreshWebPlyJobs]);
 
   const startDesktopJob = useCallback(async (key: string, handle: DesktopAssetHandle, replaceLayerId?: string) => {
     try {
@@ -203,6 +221,7 @@ export function App() {
     void isDesktopRuntime().then(enabled => {
       if (!active) return;
       setDesktopEnabled(enabled);
+      setWebEnabled(!enabled);
       if (enabled) console.info('[WebViewer Desktop]', { crossOriginIsolated: globalThis.crossOriginIsolated, gpuAvailable: Boolean(navigator.gpu) });
     });
     return () => { active = false; };
@@ -212,6 +231,19 @@ export function App() {
     if (event.ok && event.legacy === true) setLoadedAssetName(event.name);
     window.setTimeout(() => setAssetEvent((current) => current === event ? null : current), 10_000);
   }), [viewer]);
+  useEffect(() => {
+    if (!webEnabled || !viewer) return;
+    void startWebPlySession().catch(() => {});
+    const store = webPlyStore.current;
+    const onPageHide = (event: PageTransitionEvent) => { if (!event.persisted) void store.clear(viewer); };
+    window.addEventListener('pagehide', onPageHide);
+    return () => window.removeEventListener('pagehide', onPageHide);
+  }, [viewer, webEnabled]);
+  useEffect(() => {
+    if (viewer && snapshot && webPlyStore.current.removeMissingLayers(new Set(snapshot.layers.map(({ id }) => id)), viewer)) {
+      refreshWebPlyJobs();
+    }
+  }, [viewer, snapshot, refreshWebPlyJobs]);
   useEffect(() => viewer?.onFatal((reason) => setFatalReason(reason)), [viewer]);
   useEffect(() => {
     if (!viewer) return;
@@ -323,15 +355,34 @@ export function App() {
   } : null;
 
   return <main className="app-shell">
-    <Viewport options={options} onReady={onReady} onError={onError} mode={mode} onPick={onCanvasPick}/>
+    <Viewport options={options} opfsSessionId={webPlySessionId} onReady={onReady} onError={onError} mode={mode} onPick={onCanvasPick}/>
     {capabilities?.isFallbackAdapter && <div className="notice fallback">{'\u30bd\u30d5\u30c8\u30a6\u30a7\u30a2\u30a2\u30c0\u30d7\u30bf\u691c\u51fa\uff08\u6027\u80fd\u4f4e\u4e0b\u8b66\u544a\uff09'}</div>}
-    {displayAssetEvent && <div className={`notice asset-notice ${displayAssetEvent.ok ? 'success' : 'failure'}`} role="status"><strong>{displayAssetEvent.ok ? 'Asset loaded' : 'Asset load failed'}</strong>{displayAssetEvent.ok ? <span>{displayAssetEvent.name}{displayAssetEvent.splatCount === undefined ? '' : ` | ${displayAssetEvent.splatCount.toLocaleString()} splats`}{displayAssetEvent.actualShDegree === undefined && displayAssetEvent.shDegree === undefined ? '' : ` | SH${displayAssetEvent.actualShDegree ?? displayAssetEvent.shDegree}`}{displayAssetEvent.parseMs === undefined ? '' : ` | parse ${displayAssetEvent.parseMs.toFixed(1)} ms`}{formatAssetDetails(displayAssetEvent)}{displayAssetEvent.warning ? ` | ${displayAssetEvent.warning}` : ''}</span> : <span>{displayAssetEvent.name} | {displayAssetEvent.code === 'decoder_unavailable' ? 'decoder unavailable' : displayAssetEvent.code ?? 'unknown'} | {displayAssetEvent.message ?? (displayAssetEvent.code === 'decoder_unavailable' ? 'A required asset decoder could not be initialized.' : 'Load failed')}{formatAssetDetails(displayAssetEvent)}</span>}</div>}
+    {displayAssetEvent && <div className={`notice asset-notice ${displayAssetEvent.ok ? 'success' : 'failure'}`} role="status"><strong>{displayAssetEvent.ok ? 'Asset loaded' : 'Asset load failed'}</strong>{displayAssetEvent.ok ? <span>{displayAssetEvent.name}{formatAssetSplats(displayAssetEvent)}{displayAssetEvent.parseMs === undefined ? '' : ` | parse ${displayAssetEvent.parseMs.toFixed(1)} ms`}{formatAssetDetails(displayAssetEvent)}{displayAssetEvent.warning ? ` | ${displayAssetEvent.warning}` : ''}</span> : <span>{displayAssetEvent.name} | {displayAssetEvent.code === 'decoder_unavailable' ? 'decoder unavailable' : displayAssetEvent.code ?? 'unknown'} | {displayAssetEvent.message ?? (displayAssetEvent.code === 'decoder_unavailable' ? 'A required asset decoder could not be initialized.' : 'Load failed')}{formatAssetDetails(displayAssetEvent)}</span>}</div>}
     {commandNotice && <div className="command-notice" role="status">{commandNotice}</div>}
+    {webPlyJobs.length > 0 && <aside className="web-ply-jobs" aria-label="PLY optimization jobs">{webPlyJobs.map(job =>
+      <section key={job.id} className="desktop-job-progress web-ply-job">
+        <div className="desktop-progress-heading" role="status">{job.phase === 'swapping' ? 'Preparing full Streamed SOG preview…' : `Building full Streamed SOG LOD… ${job.progress}%`}</div>
+        <span className="submetric">{sanitizeDisplayName(job.name)}</span>
+        <progress aria-label="PLY optimization progress" max={100} value={job.progress}/>
+        <button className="full-button" onClick={() => cancelWebPly(job.id)}>Cancel</button>
+      </section>)}</aside>}
     {viewer && snapshot && <OverlayLabels viewer={viewer} annotations={snapshot.annotations} measurements={snapshot.measurements}/>}
-    {viewer && snapshot && capabilities && <><ControlPanel viewer={viewer} layers={snapshot.layers} annotations={snapshot.annotations} measurements={snapshot.measurements} bookmarks={snapshot.bookmarks} options={options} benchmarkResult={benchmarkResult} running={probe.running} onStartBenchmark={probe.startBenchmark} onCancelBenchmark={probe.cancelBenchmark} assetEvent={assetEvent} loadedAssetName={loadedAssetName} onClearAsset={clearAsset} mode={mode} onModeChange={setMode} pickResult={pickResult} desktopEnabled={desktopEnabled} desktopJobs={desktopJobs} optimizableLayerIds={optimizableLayerIds} onOpenDesktopFile={openDesktopFile} onOptimizeDesktopLayer={optimizeDesktopLayer} onCancelDesktopJob={onCancelDesktopJob}/><TelemetryHud viewer={viewer} capabilities={capabilities} jsHeapBytes={probe.jsHeapBytes}/></>}
+    {viewer && snapshot && capabilities && <><ControlPanel viewer={viewer} layers={snapshot.layers} annotations={snapshot.annotations} measurements={snapshot.measurements} bookmarks={snapshot.bookmarks} options={options} benchmarkResult={benchmarkResult} running={probe.running} onStartBenchmark={probe.startBenchmark} onCancelBenchmark={probe.cancelBenchmark} assetEvent={assetEvent} loadedAssetName={loadedAssetName} onClearAsset={clearAsset} mode={mode} onModeChange={setMode} pickResult={pickResult} desktopEnabled={desktopEnabled} desktopJobs={desktopJobs} optimizableLayerIds={optimizableLayerIds} onOpenDesktopFile={openDesktopFile} onOptimizeDesktopLayer={optimizeDesktopLayer} onCancelDesktopJob={onCancelDesktopJob} onPlyFile={webEnabled ? openWebPlyFile : undefined} onPlySource={webEnabled ? startWebPly : undefined}/><TelemetryHud viewer={viewer} capabilities={capabilities} jsHeapBytes={probe.jsHeapBytes}/></>}
     {!viewer && !failure && <div className="loading-status">Starting WebGPU viewer...</div>}
     {fatalReason && <div className="fatal-overlay" role="alert"><div><strong>{'\u63cf\u753b\u304c\u505c\u6b62\u3057\u307e\u3057\u305f'}</strong><p>{redactLocalUrls(fatalReason)}</p><button onClick={() => window.location.reload()}>{'\u518d\u8aad\u307f\u8fbc\u307f'}</button></div></div>}
   </main>;
+}
+
+function formatAssetSplats(event: AssetLoadEvent): string {
+  const { preview, splatCount, sourceSplatCount, shDowngraded } = event;
+  if (splatCount === undefined) return '';
+  const compact = new Intl.NumberFormat(undefined, { notation: 'compact', maximumFractionDigits: 2 });
+  const count = preview && sourceSplatCount !== undefined
+    ? `Preview: ${compact.format(splatCount)} / ${compact.format(sourceSplatCount)} splats`
+    : `${splatCount.toLocaleString()} splats`;
+  const degree = event.actualShDegree ?? event.shDegree;
+  const sh = shDowngraded ? ' | SH0 (VRAM or device limit)' : degree === undefined ? '' : ` | SH${degree}`;
+  return ` | ${count}${sh}`;
 }
 
 function formatAssetDetails(event: AssetLoadEvent): string {

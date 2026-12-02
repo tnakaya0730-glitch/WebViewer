@@ -1,10 +1,13 @@
 import { boundedResponse, fetchAsset, readAssetJson, SceneAssetError } from '../scene/assetError';
 import { imageDimensions } from '../scene/imageDimensions';
-import { addPosition, allocate, finish, MAX_FILE_BYTES, MAX_SPLAT_POINTS } from './loaders';
+import { MAX_FILE_BYTES } from './loaders';
+import { addPosition, allocate, finish } from './splatFileData';
 import { ANTIALIASED, encodeSh, packColorOpacity, packQuaternion, SH_DC, writeStreamB, type Quaternion, type Vec3 } from './splatPacking';
 import { openSogZip } from './sogZip';
 import type { SplatDataset } from './syntheticSplats';
 import { decodeWebpRgba, type RgbaImage, type WebpDecoder } from './webp';
+
+export const MAX_SOG_SPLAT_POINTS = 3_000_000;
 
 type Files = { files: string[] };
 type Codebook = Files & { codebook: number[] };
@@ -132,7 +135,7 @@ export async function decodeSog(raw: unknown, file: FileReader, name: string, si
   const model = modelOverride ?? meta.model;
   if (meta.version !== 2) throw new SceneAssetError('unsupported_format', 'SOG v' + String(meta.version) + ' is not supported in this build.');
   if (model === '2dgs') throw new SceneAssetError('unsupported_format', '2D Gaussian SOG models are unsupported.');
-  if (meta.count > MAX_SPLAT_POINTS) throw new SceneAssetError('too_large', 'SOG exceeds 3,000,000 splats.');
+  if (meta.count > MAX_SOG_SPLAT_POINTS) throw new SceneAssetError('too_large', 'SOG exceeds 3,000,000 splats.');
   const finite = (a: unknown, size: number) => Array.isArray(a) && a.length === size && a.every(Number.isFinite);
   const files = (group: Files | undefined, count: number) => Array.isArray(group?.files) && group.files.length === count &&
     group.files.every((file) => typeof file === 'string' && file.length > 0);

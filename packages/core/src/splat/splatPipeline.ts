@@ -16,7 +16,7 @@ import { PROJECTED_SPLAT, PROJECTED_SPLAT_WGSL } from './splatPacking';
 import { createSyntheticSplats, type SplatDataset } from './syntheticSplats';
 import { SplatStreaming } from './splatStreaming';
 import {
-  fixedSplatCount, MAX_ACTIVE_PAGES, MAX_LOGICAL_PAGES, streamingSplatPageCapacity,
+  fixedSplatCount, MAX_ACTIVE_PAGES, MAX_LOGICAL_PAGES, STATIC_ACTIVE_PAGE_CAPACITY, streamingSplatPageCapacity,
   SUB_PAGE_ELEMENTS, SUB_PAGES_PER_PAGE, type SubPage,
 } from './subPageAllocator';
 import type { DecodePool } from '../workers/decode';
@@ -31,7 +31,6 @@ import scan from './shaders/scan.wgsl?raw';
 const prepassEntries = ['csCullCount', 'csScanBlocks', 'csScanSuper', 'csAddSuper', 'csCompact'] as const;
 const projectEntries = ['csProjectSh0', 'csProjectSh3', 'csProjectSh3Split'] as const;
 const readbackCount = 3;
-const staticActivePageCapacity = 1024;
 let nextGeneration = 0;
 
 export function splatBlockLayout(pageCounts: readonly number[]) {
@@ -204,7 +203,7 @@ export class SplatPipeline {
     streamingMode = false, decode?: DecodePool, streamingError?: (layer: StreamedSplatLayer, error: unknown) => void,
     reallocated?: () => void, streamingCount?: number, plannedStreamingPages?: number,
   ): Promise<SplatPipeline> {
-    const activePageCapacity = streamingMode ? MAX_ACTIVE_PAGES : staticActivePageCapacity;
+    const activePageCapacity = streamingMode ? MAX_ACTIVE_PAGES : STATIC_ACTIVE_PAGE_CAPACITY;
     const cullShader = PROJECTED_SPLAT_WGSL + `const ACTIVE_PAGE_CAPACITY = ${activePageCapacity}u;\n` + common + cull;
     const [radix, cullPipelines, scans, projection, rasterModule] = await Promise.all([
       GpuRadixSort.create(device, tracker, diagnostics),
@@ -251,6 +250,12 @@ export class SplatPipeline {
     if (legacy === undefined) return state.requestedDegree === settings.splatShDegree;
     const count = this.count(settings, legacy);
     return state.data.count === count && state.degree === this.degree(settings, legacy, Math.ceil(count / PAGE_ELEMENTS));
+  }
+
+  get filePlanningCapacity(): { activeStreamingPages?: number; arenaPages?: number; shPages?: number } {
+    if (this.streamingMode) return { activeStreamingPages: Math.ceil(this.fixedCount! / PAGE_ELEMENTS) };
+    if (this.fixedCount === null) return { arenaPages: this.a.pageCapacity, shPages: this.c.pageCapacity + this.cAlt.pageCapacity };
+    return {};
   }
 
   usesSource(source: SplatDataset | readonly SplatRenderLayer[] | null): boolean {
@@ -301,8 +306,9 @@ export class SplatPipeline {
     if (this.isLayers(source)) {
       layers = source;
       const scanLimit = this.streamingMode ? MAX_SCAN_ELEMENTS : MAX_STATIC_SCAN_ELEMENTS;
+      const plannedFile = source.some(({ dataset }) => 'pageChunks' in dataset && dataset.sourceSplatCount !== undefined);
       let limit = this.fixedCount === null ? scanLimit : Math.min(
-        source[0]?.legacy ? settings.splatCount : scanLimit, this.fixedCount,
+        source[0]?.legacy && !plannedFile ? settings.splatCount : scanLimit, this.fixedCount,
       );
       if (this.streamingMode) {
         const physical = Math.ceil(this.fixedCount! / PAGE_ELEMENTS);
@@ -326,7 +332,7 @@ export class SplatPipeline {
       const total = parts.reduce((sum, part) => sum + part.count, 0);
       degree = settings.splatShDegree === 3 && parts.some(({ layer }) => layer.dataset.c) ? 3 : 0;
       if (this.streamingMode) degree = settings.splatShDegree;
-      else if (source.length === 1 && source[0]?.legacy && !isStreamedSplatLayer(source[0])) {
+      else if (!plannedFile && source.length === 1 && source[0]?.legacy && !isStreamedSplatLayer(source[0])) {
         degree = this.degree(settings, source[0].dataset, Math.ceil(total / PAGE_ELEMENTS));
       }
       const single = parts.length === 1 ? parts[0] : undefined;
@@ -388,7 +394,7 @@ export class SplatPipeline {
     const { blocks, maxBlocks, maskBytes, blockBytes, superBytes } = this.streamingMode
       ? splatBlockLayout(Array<number>(MAX_ACTIVE_PAGES).fill(SUB_PAGE_ELEMENTS)) : splatBlockLayout(pageCounts);
     // The radix domain is physical capacity. Culling rounds each logical page independently.
-    const activePageCapacity = this.streamingMode ? MAX_ACTIVE_PAGES : staticActivePageCapacity;
+    const activePageCapacity = this.streamingMode ? MAX_ACTIVE_PAGES : STATIC_ACTIVE_PAGE_CAPACITY;
     if (pageCounts.length > activePageCapacity || pageCounts.some((count) => !Number.isInteger(count) || count <= 0 ||
         count > (this.streamingMode ? SUB_PAGE_ELEMENTS : PAGE_ELEMENTS)) ||
         pageCounts.reduce((sum, count) => sum + count, 0) !== data.count || blocks === 0 || Math.ceil(blocks / SCAN_TILE) > SCAN_TILE) {
@@ -1113,6 +1119,18 @@ export class SplatPipeline {
   hasLayerContent(id: string, slot: number, view?: { camera: Camera64; aspect: number }): boolean {
     return !!this.sortedRefs && (this.streaming?.hasLayerContent(id, view) === true ||
       this.state?.pageLayers.includes(slot) === true);
+  }
+
+  stageReplacementQuality(id: string): void {
+    this.streaming?.stageQuality(id);
+  }
+
+  replacementQuality(id: string) {
+    return this.streaming?.replacementQuality(id);
+  }
+
+  retainReplacementQuality(camera: Camera64): void {
+    this.streaming?.retainQualityForView(camera);
   }
 
   get hasSortOrder(): boolean { return this.sortedRefs !== null; }

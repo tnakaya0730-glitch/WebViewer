@@ -14,6 +14,7 @@ import { refinementPriority, SplatStreaming } from '../src/splat/splatStreaming'
 import { parseStreamedSog } from '../src/splat/streamedSog';
 import { fixedSplatCount, MAX_ACTIVE_PAGES, MAX_LOGICAL_PAGES, streamingSplatPageCapacity, SUB_PAGES_PER_PAGE, SUB_PAGE_ELEMENTS,
   SubPageAllocator } from '../src/splat/subPageAllocator';
+import { plyUpgradeQualityReady } from '../src/splat/plyUpgradePlan';
 import type { DecodePool } from '../src/workers/decode';
 
 const base = new URL('https://example.com/lod-meta.json');
@@ -91,6 +92,27 @@ describe('Streamed SOG trees', () => {
 });
 
 describe('streaming page lifetime and selection', () => {
+  it('gives a just-committed preview replacement cut another planning pass before finishing', async () => {
+    const layer = makeLayer(0, 1);
+    const stream = new SplatStreaming([layer], 16, 0, 0, 0, {
+      decode: async (request: FileRequest) => slicesFor(request),
+    } as unknown as DecodePool, () => {}, () => {});
+    const camera = new Camera64();
+    const layers = new Map([[layer.layerSlot, state(layer, true)]]);
+    try {
+      stream.stageQuality(layer.id);
+      stream.plan(camera, 480, 1, layers);
+      await flush();
+      stream.uploadStreamingPages(Infinity, 32, () => {});
+      expect(stream.applyStreamingPlan(() => {})).toBe(true);
+      const quality = stream.replacementQuality(layer.id);
+      expect(quality).toMatchObject({ residentSplats: 1, remainingDetail: true });
+      expect(plyUpgradeQualityReady(16 * PAGE_ELEMENTS, quality)).toBe(false);
+      stream.plan(camera, 480, 1, layers);
+      expect(stream.replacementQuality(layer.id).remainingDetail).toBe(false);
+    } finally { stream.dispose(); }
+  });
+
   it('clamps the desktop budget to 2048 MiB and fits its rounded arena in the GPU tables', () => {
     expect(initialSettings({}).vramBudgetMb).toBe(512);
     expect(initialSettings({ vramBudgetMb: 2048 }).vramBudgetMb).toBe(2048);

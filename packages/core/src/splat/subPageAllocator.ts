@@ -8,6 +8,7 @@ export const SUB_PAGES_PER_PAGE = PAGE_ELEMENTS / SUB_PAGE_ELEMENTS;
 export const MAX_ACTIVE_PAGES = 2048;
 // Static entries plus the scan-limited arena's live and retiring subpages fit in one 64 KiB table.
 export const MAX_LOGICAL_PAGES = 4096;
+export const STATIC_ACTIVE_PAGE_CAPACITY = 1024;
 
 export function fixedSplatCount(budgetMb: number): number {
   return Math.floor(1_000_000 + Math.max(0, budgetMb - 512) / 512 * 1_500_000);
@@ -18,6 +19,23 @@ export function streamingSplatPageCapacity(count: number,
   const bytes = Math.min(limits.maxStorageBufferBindingSize, limits.maxBufferSize);
   return Math.min(Math.ceil(count / PAGE_ELEMENTS), MAX_SCAN_ELEMENTS / PAGE_ELEMENTS,
     Math.floor(bytes / (PAGE_ELEMENTS * PROJECTED_SPLAT.stride)));
+}
+
+export function staticSplatAllocationBytes(pages: number, hasSh: boolean, {
+  blocks = pages * PAGE_ELEMENTS / SPLAT_TILE,
+  chunks = 1,
+  arenaPages = pages,
+  shPages = hasSh ? pages : 0,
+} = {}): number {
+  if (!pages) return 0;
+  const capacity = pages * PAGE_ELEMENTS;
+  const streams = PAGE_ELEMENTS * (arenaPages * SplatLayoutConstants.coreBytes +
+    shPages * SplatLayoutConstants.streamCSh3StrideBytes);
+  const radix = capacity * 20 + Math.ceil(capacity / SCAN_TILE) * 4 + 4 * 32;
+  const cull = blocks * 40 + Math.ceil(blocks / SCAN_TILE) * 4;
+  const tables = MAX_LOGICAL_PAGES * 16 + STATIC_ACTIVE_PAGE_CAPACITY * 16 + 256 * 16 + chunks * 48;
+  const uniforms = 96 + 32 + 32 + 4 * CONTROL_BYTES;
+  return streams + radix + cull + tables + uniforms + capacity * (PROJECTED_SPLAT.stride + 4);
 }
 
 export function streamingSplatAllocationBytes(pages: number, staticChunks: number): number {

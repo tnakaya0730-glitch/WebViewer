@@ -7,6 +7,7 @@
     "dev": "npm --workspace @webviewer/web run dev",
     "preview": "npm --workspace @webviewer/web run preview",
     "build": "npm --workspace @webviewer/core run build && npm --workspace @webviewer/web run build",
+    "build:optimizer-wasm": "node scripts/build-optimizer-wasm.mjs",
     "typecheck": "npm --workspace @webviewer/core run typecheck && npm --workspace @webviewer/web run typecheck",
     "test": "npm --workspace @webviewer/core run test",
     "smoke": "node packages/core/test/browser/smoke.mjs",

@@ -14,6 +14,11 @@ export interface SplatDataset {
   name: string | null;
   warning?: string;
   formatVersion?: string;
+  sourceSplatCount?: number;
+  preview?: boolean;
+  shDowngraded?: boolean;
+  plyUpgradeReady?: boolean;
+  sourceShDegree?: number;
 }
 
 export function isSplatScene(scene: string): boolean {

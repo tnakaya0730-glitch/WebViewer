@@ -8,6 +8,7 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 use image_webp::{ColorType, WebPDecoder, WebPEncoder};
+#[cfg(not(target_os = "wasi"))]
 use rayon::prelude::*;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -20,12 +21,15 @@ use crate::atomic::{PartialDir, PartialFile, ScratchDir};
 use crate::zip_store::StoreZipWriter;
 use crate::{CancelToken, OptimizeContext, OptimizeReport, OptimizerError, Pipeline, Result, Stage};
 
+mod chunk_job;
 mod legacy;
 mod memory;
 mod merge;
 pub(crate) mod ply;
 mod spill;
 mod stream;
+
+pub use chunk_job::encode_chunk_job;
 
 /// Largest SOG a single bundle may hold (`MAX_SPLAT_POINTS` in the loader).
 pub const MAX_BUNDLE_SPLATS: usize = 3_000_000;
@@ -274,7 +278,10 @@ pub fn kmeans_256_cancellable(values: &[f32], cancel: &CancelToken) -> Result<(V
     }
     let codebook: Vec<f32> = centroids.iter().map(|&c| c as f32).collect();
     cancel.check()?;
+    #[cfg(not(target_os = "wasi"))]
     let labels = values.par_iter().map(|&v| nearest(&codebook, v)).collect();
+    #[cfg(target_os = "wasi")]
+    let labels = values.iter().map(|&v| nearest(&codebook, v)).collect();
     Ok((codebook, labels))
 }
 
@@ -540,8 +547,11 @@ pub fn encode_sog(splats: &Splats, max_palette: usize, cancel: &CancelToken) -> 
         planes.push(("shN_labels.webp".into(), label_plane, w, h));
     }
 
+    #[cfg(not(target_os = "wasi"))]
+    let planes = planes.into_par_iter();
+    #[cfg(target_os = "wasi")]
+    let planes = planes.into_iter();
     let encoded: Vec<Result<(String, Vec<u8>)>> = planes
-        .into_par_iter()
         .map(|(name, rgba, pw, ph)| {
             cancel.check()?;
             Ok((name, encode_webp(&rgba, pw, ph)?))
@@ -798,6 +808,10 @@ pub struct SogOptions {
     pub force_out_of_core: bool,
     /// Limit the record count in a resident bucket below the planned cap.
     pub bucket_cap_override: Option<u64>,
+    pub no_atomic_publish: bool,
+    pub browser_budget: bool,
+    /// Number of external encoder slots. Enabled with the browser control path.
+    pub external_encoders: usize,
 }
 
 impl Default for SogOptions {
@@ -812,6 +826,9 @@ impl Default for SogOptions {
             temp_dir: None,
             force_out_of_core: false,
             bucket_cap_override: None,
+            no_atomic_publish: false,
+            browser_budget: false,
+            external_encoders: 0,
         }
     }
 }
@@ -846,12 +863,19 @@ fn encode_error(e: serde_json::Error) -> OptimizerError {
     OptimizerError::Encode(e.to_string())
 }
 
+fn encode_threads() -> usize {
+    #[cfg(not(target_os = "wasi"))]
+    return rayon::current_num_threads();
+    #[cfg(target_os = "wasi")]
+    1
+}
+
 /// Encodes the Streamed SOG layout and collects its bytes for in-memory callers.
 pub fn encode_streamed(splats: &Splats, options: &SogOptions, ctx: &OptimizeContext) -> Result<StreamedOutput> {
     if splats.is_empty() {
         return Err(bad("cannot encode an empty SOG"));
     }
-    let plan = SogMemoryPlan::new(options, splats.coefficients, rayon::current_num_threads())?;
+    let plan = SogMemoryPlan::new(options, splats.coefficients, encode_threads())?;
     spill::preflight(splats.len() as u64, plan.leaf_capacity)?;
     if splats.len() as u64 > u32::MAX.into() {
         return Err(OptimizerError::TooLarge("use file-backed conversion for large Streamed SOGs".into()));
@@ -902,6 +926,17 @@ pub fn encode_bundle_cancellable(splats: &Splats, options: &SogOptions, cancel: 
 /// Converts a 3DGS `.ply` into a `.sog` bundle or a Streamed SOG directory.
 pub fn convert(input: &Path, output: &Path, options: &SogOptions, ctx: &OptimizeContext) -> Result<OptimizeReport> {
     let started = Instant::now();
+    if options.no_atomic_publish && (options.mode != SogMode::Streamed || ctx.force) {
+        return Err(bad("--no-atomic-publish requires streamed mode and a fresh output directory"));
+    }
+    if cfg!(target_os = "wasi") && !options.no_atomic_publish {
+        return Err(bad("WASI requires --no-atomic-publish"));
+    }
+    if options.external_encoders != 0
+        && (!cfg!(target_os = "wasi") || !options.no_atomic_publish || options.external_encoders > 4)
+    {
+        return Err(bad("--external-encoders requires a WASI streamed output and at most four slots"));
+    }
     crate::atomic::check_overlap(input, output, options.temp_dir.as_deref())?;
     crate::atomic::check_output(output, ctx.force)?;
     ctx.cancel.check()?;
@@ -938,7 +973,7 @@ pub fn convert(input: &Path, output: &Path, options: &SogOptions, ctx: &Optimize
             report.nodes = 1;
         }
         SogMode::Streamed => {
-            let plan = SogMemoryPlan::new(options, coefficients, rayon::current_num_threads())?;
+            let plan = SogMemoryPlan::new(options, coefficients, encode_threads())?;
             spill::preflight(ply.layout.count, plan.leaf_capacity)?;
             let sibling_subpages = 8 * plan.leaf_capacity.div_ceil(4096);
             if sibling_subpages > 128 {
@@ -976,11 +1011,13 @@ pub fn convert(input: &Path, output: &Path, options: &SogOptions, ctx: &Optimize
                 stream::Source::File(&mut ply, survey)
             };
             spill::preflight(details.splats, plan.leaf_capacity)?;
-            let partial = PartialDir::new(output, ctx.force)?;
+            let partial =
+                if options.no_atomic_publish { PartialDir::direct(output)? } else { PartialDir::new(output, ctx.force)? };
             let scratch = ScratchDir::new(output, options.temp_dir.as_deref())?;
             let streamed = stream::encode(source, options, &plan, &scratch, ctx, |name, bytes| {
                 partial.write_cancellable(&name, &bytes, &ctx.cancel)
             })?;
+            drop(scratch);
             ctx.progress.report(Stage::Write, 0, 1);
             let bytes = serde_json::to_vec(&streamed.manifest).map_err(encode_error)?;
             partial.write_cancellable("lod-meta.json", &bytes, &ctx.cancel)?;

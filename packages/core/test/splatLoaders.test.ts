@@ -122,16 +122,20 @@ describe('3DGS asset loading', () => {
     expect(Math.abs(dot)).toBeCloseTo(1, 6);
   });
 
-  it('accepts a 3,000,000-point PLY header and rejects 3,000,001 points before reading the payload', async () => {
-    await expect(loadSplatFile('limit.ply', new Blob([plyHeader(basicPlyNames, 3_000_000)])))
+  it('checks payload length even for PLY headers above the old point cap', async () => {
+    await expect(loadSplatFile('over.ply', new Blob([plyHeader(basicPlyNames, 10_000_000)])))
       .rejects.toMatchObject({ code: 'truncated' });
-    await expect(loadSplatFile('over.ply', new Blob([plyHeader(basicPlyNames, 3_000_001)])))
-      .rejects.toMatchObject({ code: 'too_large' });
+  });
+
+  it('caps SPZ at 3,000,000 splats before allocating its payload', async () => {
+    const bytes = spz(3);
+    new DataView(bytes).setUint32(8, 3_000_001, true);
+    await expect(loadSplatFile('over.spz', await gzip(bytes))).rejects.toMatchObject({ code: 'too_large' });
   });
 
   it('returns the four contract error codes', async () => {
     const oversized = { size: MAX_FILE_BYTES + 1 } as Blob;
-    await expect(loadSplatFile('big.ply', oversized)).rejects.toMatchObject({ code: 'too_large' });
+    await expect(loadSplatFile('big.spz', oversized)).rejects.toMatchObject({ code: 'too_large' });
     await expect(loadSplatFile('bad.ply', new Blob(['ply\n']))).rejects.toMatchObject({ code: 'bad_header' });
     const invalid = await gzip(spz(4));
     await expect(loadSplatFile('unsupported.spz', invalid)).rejects.toMatchObject({ code: 'unsupported_format' });

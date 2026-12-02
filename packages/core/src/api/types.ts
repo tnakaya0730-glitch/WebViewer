@@ -36,6 +36,11 @@ export interface AssetLoadEvent {
   ok: boolean;
   name: string;
   splatCount?: number;
+  sourceSplatCount?: number;
+  preview?: boolean;
+  shDowngraded?: boolean;
+  plyUpgradeReady?: boolean;
+  sourceShDegree?: number;
   shDegree?: SplatShDegree;
   actualShDegree?: SplatShDegree;
   bounds?: { min: [number, number, number]; max: [number, number, number] };
@@ -412,8 +417,8 @@ export interface ViewerSnapshot {
 }
 
 export type AddLayerSource =
-  | { type: 'url'; url: string; formatHint?: AssetFormat }
-  | { type: 'file'; name: string; file: Blob; formatHint?: AssetFormat }
+  | { type: 'url'; url: string; formatHint?: AssetFormat; maxPreviewSplats?: number; plyJobId?: string }
+  | { type: 'file'; name: string; file: Blob; formatHint?: AssetFormat; maxPreviewSplats?: number; plyJobId?: string }
   | { type: 'synthetic'; preset: 'point_octree' | 'city_hlod' | 'splats' };
 
 export type ViewerCommand = (
@@ -430,7 +435,7 @@ export type ViewerCommand = (
   | { type: 'destroyDeviceForTest' }
   | { type: 'startBenchmark'; config: BenchmarkConfig }
   | { type: 'cancelBenchmark' }
-  | { type: 'loadSplatFile'; name: string; file: Blob }
+  | { type: 'loadSplatFile'; name: string; file: Blob; maxPreviewSplats?: number; plyJobId?: string }
   | { type: 'clearLoadedSplat' }
   | { type: 'loadGlbFile'; name: string; file: Blob }
   | { type: 'loadCopcUrl'; url: string }
@@ -439,6 +444,7 @@ export type ViewerCommand = (
   | { type: 'setFeatureHighlight'; featureId: number | null }
   | { type: 'addLayer'; commandId?: string; id?: string; kind: 'points' | 'mesh' | 'splats'; name?: string; source: AddLayerSource; focus?: boolean }
   | { type: 'replaceLayerSource'; commandId?: string; id: string; source: AddLayerSource; name?: string }
+  | { type: 'cancelLayerReplacement'; id: string; replacementCommandId: string }
   | { type: 'updateLayer'; commandId?: string; id: string; patch: { visible?: boolean; pickable?: boolean; opacity?: number; name?: string; transform?: Partial<Pick<LayerTransform, 'translation' | 'rotationDeg' | 'scale'>> } }
   | { type: 'removeLayer'; commandId?: string; id: string }
   | { type: 'focusLayer'; commandId?: string; id: string; durationMs?: number }

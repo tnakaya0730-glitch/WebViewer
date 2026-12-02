@@ -98,9 +98,12 @@ const screenValid = (value: unknown): boolean =>
   record(value) && onlyKeys(value, ['u', 'v']) && normalized(value.u) && normalized(value.v);
 const fileValid = (value: unknown): value is Blob => typeof Blob !== 'undefined' && value instanceof Blob;
 const urlValid = (value: unknown): boolean => typeof value === 'string' && value.trim().length > 0;
+const previewCountValid = (value: unknown): boolean => typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
+const plyJobIdValid = (value: unknown): boolean => typeof value === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(value);
 function sourceValid(source: AddLayerSource, kind?: LayerState['kind']): boolean {
   if (!record(source)) return false;
   if (source.type === 'synthetic') return Object.hasOwn(syntheticKinds, source.preset) && (!kind || syntheticKinds[source.preset] === kind);
+  if (!optional(source.maxPreviewSplats, previewCountValid) || !optional(source.plyJobId, plyJobIdValid)) return false;
   if (source.type === 'url') return urlValid(source.url);
   return source.type === 'file' && textValid(source.name, 4096) && fileValid(source.file);
 }
@@ -254,6 +257,9 @@ export function reduceViewerCommand(state: ViewerState, command: ViewerCommand):
         next.measurements.some((m) => !finite(m.distanceM))) return invalid();
       return { state: { ...state, snapshot: next }, effects: ['properties'] };
     }
+    case 'cancelLayerReplacement':
+      if (!idValid(command.id) || !textValid(command.replacementCommandId)) return invalid();
+      return snapshot.layers.some(({ id }) => id === command.id) ? unchanged() : missing();
     case 'removeLayer':
       if (!idValid(command.id)) return invalid();
       return getLayer(command.id) ? { state: detachLayer(state, command.id), effects: ['structure', 'overlays'] } : missing();
@@ -353,6 +359,8 @@ export function reduceViewerCommand(state: ViewerState, command: ViewerCommand):
     case 'loadTilesetUrl': {
       const file = 'file' in command;
       if (file ? !textValid(command.name, 4096) || !fileValid(command.file) : !urlValid(command.url)) return invalid();
+      if (command.type === 'loadSplatFile' && (!optional(command.maxPreviewSplats, previewCountValid) ||
+          !optional(command.plyJobId, plyJobIdValid))) return invalid();
       const kind = command.type === 'loadSplatFile' ? 'splats' : command.type === 'loadCopcUrl' ? 'points' : 'mesh';
       const previous = state.legacy[kind] ?? state.presets[kind];
       if (previous) state = detachLayer(state, previous);

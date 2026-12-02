@@ -57,6 +57,7 @@ SOFTWARE.
 - `image-webp` (`MIT OR Apache-2.0`, https://github.com/image-rs/image-webp): Bit-exact lossless WebP (VP8L) encoding.
 - `rayon`, `clap`, `serde`, `serde_json`, `crc32fast`, `thiserror` (`MIT OR Apache-2.0`); `unicode-ident` (`MIT OR Apache-2.0 AND Unicode-3.0`).
 - Full pinned crate graph: `tools/optimizer/Cargo.lock` (enforced by `tools/optimizer/deny.toml` and `dependency_policy.rs`).
+- The SOG optimizer and its Rust dependencies also ship in `packages/core/vendor/optimizer-wasm/webviewer-opt.wasm`. The adjacent `LICENSE` contains the optimizer's MIT notice.
 
 ```text
 BSD License

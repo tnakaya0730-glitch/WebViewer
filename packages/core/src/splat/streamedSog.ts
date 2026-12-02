@@ -48,7 +48,12 @@ export async function createStreamedSplatSource(raw: unknown, base: string, name
 
 const invalid = (message: string): never => { throw new SceneAssetError('bad_header', message); };
 const validVec = (value: unknown): value is Vec3 => Array.isArray(value) && value.length === 3 && value.every(Number.isFinite);
-const absolute = (name: string, base: string) => new URL(name, base).href;
+const absolute = (name: string, base: string) => {
+  if (base.startsWith('opfs:') && name.split('/').some((part) => !/^[A-Za-z0-9_.-]+$/.test(part) || part === '.' || part === '..')) {
+    return invalid('Invalid relative OPFS Streamed SOG path.');
+  }
+  return new URL(name, base).href;
+};
 const maxMergedSplats = 32_768;
 
 export function parseStreamedSog(raw: unknown, base: string): StreamedSog {

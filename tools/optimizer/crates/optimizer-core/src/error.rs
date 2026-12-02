@@ -71,6 +71,7 @@ impl OptimizerError {
     }
 }
 
+#[cfg(feature = "copc")]
 impl From<laz::LasZipError> for OptimizerError {
     fn from(error: laz::LasZipError) -> Self {
         Self::Laz(error.to_string())

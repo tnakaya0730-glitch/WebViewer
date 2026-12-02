@@ -2,6 +2,8 @@ import { describe, expect, it, vi } from 'vitest';
 import { createViewerState, mergeSnapshotPatch, reduceViewerCommand } from '../src/api/reducer';
 import { initialSettings } from '../src/api/settings';
 import type { ViewerCommand } from '../src/api/types';
+import { Camera64 } from '../src/camera/camera64';
+import { Renderer } from '../src/gpu/renderer';
 import { RenderEngine } from '../src/host/renderEngine';
 import type { HostEvents } from '../src/host/renderHost';
 import { LayerManager } from '../src/scene/layerManager';
@@ -83,5 +85,26 @@ describe('replaceLayerSource', () => {
     const recovered = mergeSnapshotPatch(failed, { layer: { id: 'model', status: 'ready', replacement: true,
       bounds: { min: [10, 20, 30], max: [12, 24, 36] }, error: undefined } });
     expect(recovered.snapshot.layers.find((entry) => entry.id === 'model')?.transform.pivot).toEqual([11, 22, 33]);
+  });
+
+  it('allows a drawable coarse cut at the preview replacement deadline', () => {
+    const viewer = reduceViewerCommand(createViewerState(initial()), add).state;
+    const state = viewer.snapshot.layers[0]!;
+    const layer = { id: state.id, layerSlot: 0, dataset: createSyntheticSplats(2, 0), legacy: false, preset: false };
+    const camera = new Camera64();
+    const pipeline = {
+      uploadStreamingPages: () => 0, retainReplacementQuality: vi.fn(),
+      hasLayerContent: vi.fn(() => true),
+      replacementQuality: () => ({ residentSplats: 2, plannedResidentSplats: 10, remainingDetail: true }),
+    };
+    const renderer = { stagedSplat: { pipeline }, warmSplats: () => {} } as unknown as Renderer;
+    const check = (deadlineReached: boolean) => Renderer.prototype.advanceReplacement.call(renderer, layer, state,
+      camera, initial(), 100, 100, 0, () => {}, () => {},
+      { count: 8, states: new Map([[layer.layerSlot, state]]), deadlineReached });
+    expect(check(false)).toBe(false);
+    expect(check(true)).toBe(true);
+    expect(pipeline.retainReplacementQuality).toHaveBeenCalledExactlyOnceWith(camera);
+    pipeline.hasLayerContent.mockReturnValue(false);
+    expect(check(true)).toBe(false);
   });
 });

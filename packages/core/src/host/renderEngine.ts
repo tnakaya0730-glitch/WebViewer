@@ -28,10 +28,14 @@ import type { MeshNode } from '../mesh/tilesetLoader';
 import { FeatureIds } from '../mesh/featureState';
 import { resolveCopcColorShift, type CopcSource, type LazChunkDecoder } from '../pointcloud/copcLoader';
 import { createStreamedSplatSource } from '../splat/streamedSog';
+import { planStaticSplatFileLoad, type StaticSplatPlan, type StaticSplatReservation } from '../splat/staticSplatPlan';
+import { setOpfsSessionId } from '../splat/opfsPly';
+import { PLY_UPGRADE_PREVIEW_SPLATS, preflightPlyUpgrade } from '../splat/plyUpgradePlan';
 import { DecodePool } from '../workers/decode';
 
 const rateWindowMs = 250;
 const reportIntervalMs = 250;
+const replacementTimeoutSeconds = 30;
 const glbLimit = 128 * 1024 * 1024;
 const splatLimit = 500 * 1024 * 1024;
 
@@ -51,6 +55,9 @@ function assetMetadata(dataset: LayerData | undefined, format?: AssetFormat): Pa
   if ('root' in dataset) return { format, formatVersion: 'copc-1.0', compression: ['laz'] };
   if (isStreamedSplat(dataset)) return { format, formatVersion: dataset.formatVersion, splatCount: dataset.count, compression: ['webp'] };
   if ('pageChunks' in dataset) return { format, formatVersion: dataset.formatVersion, splatCount: dataset.count,
+    preview: dataset.preview, sourceSplatCount: dataset.sourceSplatCount, shDowngraded: dataset.shDowngraded,
+    plyUpgradeReady: dataset.plyUpgradeReady, sourceShDegree: dataset.sourceShDegree,
+    warning: dataset.warning,
     compression: format === 'spz' ? ['gzip'] : format === 'sog' || format === 'streamed-sog' ? ['webp'] : undefined };
   if (dataset.content?.kind === 'decoded') {
     const { compression, textureCount, warning } = dataset.content.mesh;
@@ -78,6 +85,7 @@ interface ReplacementStage {
   lastRenderedAt: number | null;
   preparing: boolean;
   combinedRevision: number | null;
+  sourceRevision: number;
   failed: boolean;
   truncated: boolean;
   warnings: Set<string>;
@@ -100,6 +108,7 @@ export class RenderEngine implements RenderHost {
   private readonly moveClock = new MoveClock();
   private readonly picks: PickQueue;
   private readonly additionalLoads = new Map<string, AbortController>();
+  private readonly staticSplatReservations = new Map<AbortSignal, { id?: string; plan: StaticSplatPlan }>();
   private readonly replacementLoads = new Map<string, { command: ReplaceCommand; controller: AbortController; version: number }>();
   private readonly replacements = new Map<string, Replacement>();
   private replacementStage: ReplacementStage | null = null;
@@ -155,12 +164,17 @@ export class RenderEngine implements RenderHost {
     decodePorts: MessagePort[] = [],
     private readonly assetBaseUrl = globalThis.location.href,
     private readonly laz?: LazChunkDecoder,
+    private readonly opfsSessionId?: string,
   ) {
     this.decoder = new DecodePool(decodePorts, () => {
       if (this.disposed) return;
       this.capabilityReport = { ...this.capabilityReport, decoders: { ...this.decoder.capabilities } };
       this.events.capabilities(this.capabilityReport);
     }, laz);
+    if (opfsSessionId) {
+      setOpfsSessionId(opfsSessionId);
+      this.decoder.setOpfsSession(opfsSessionId);
+    }
     this.capabilityReport = { ...emptyCapabilities(options), decoders: { ...this.decoder.capabilities } };
     resetSyntheticCamera(this.camera, settings);
     this.lastCameraPose = this.camera.snapshot();
@@ -318,7 +332,7 @@ export class RenderEngine implements RenderHost {
         this.scheduler.invalidate('animation', now);
         break;
       case 'loadSplatFile':
-        void this.loadAsset(command.name, command.file);
+        void this.loadAsset(command.name, command.file, command.maxPreviewSplats, command.plyJobId);
         this.scheduler.invalidate('data', now);
         break;
       case 'loadGlbFile':
@@ -361,6 +375,11 @@ export class RenderEngine implements RenderHost {
         this.cancelReplacement(command.id, 'busy');
         void this.loadLayer(command);
         break;
+      case 'cancelLayerReplacement': {
+        const replacement = this.replacements.get(command.id)?.command ?? this.replacementLoads.get(command.id)?.command;
+        if (replacement?.commandId === command.replacementCommandId) this.cancelReplacement(command.id, 'busy');
+        break;
+      }
       case 'removeLayer':
         if (previous.legacy.splats === command.id) this.loadRevision++;
         if (previous.legacy.points === command.id) this.sceneLoads.get('point')?.abort();
@@ -567,6 +586,71 @@ export class RenderEngine implements RenderHost {
     }
   }
 
+  private decodeStaticPly(name: string, source: { blob: Blob } | { url: string }, signal: AbortSignal,
+    id?: string, maxPreviewSplats?: number, plyJobId?: string): Promise<SplatDataset> {
+    const job = plyJobId && this.opfsSessionId ? { sessionId: this.opfsSessionId, jobId: plyJobId } : undefined;
+    return this.decoder.decodePly(name, source, (header, mirrorAvailable) => {
+      signal.throwIfAborted();
+      const existing = new Map<string, StaticSplatReservation>();
+      const pending = new Map<string | undefined, StaticSplatReservation>();
+      let streaming = false;
+      for (const layer of this.layers.splatLayers) {
+        if (layer.id === id) continue;
+        if (isStreamedSplatLayer(layer)) streaming = true;
+        else existing.set(layer.id, { count: layer.dataset.count, hasSh: !!layer.dataset.c, chunks: layer.dataset.chunks.length });
+      }
+      const reserve = (layerId: string | undefined, next: StaticSplatReservation) => {
+        // A replacement can commit before this load finishes. Reserve for the larger
+        // of the original and replacement datasets for that layer.
+        const prior = pending.get(layerId) ?? (layerId === undefined ? undefined : existing.get(layerId));
+        if (layerId !== undefined) existing.delete(layerId);
+        pending.set(layerId, prior ? { count: Math.max(prior.count, next.count),
+          chunks: Math.max(prior.chunks, next.chunks), hasSh: prior.hasSh || next.hasSh } : next);
+      };
+      for (const [layerId, { dataset }] of this.replacements) {
+        if (layerId === id) continue;
+        if (isStreamedSplat(dataset)) streaming = true;
+        else if ('pageChunks' in dataset) reserve(layerId, { count: dataset.count, hasSh: !!dataset.c, chunks: dataset.chunks.length });
+      }
+      for (const [pendingSignal, reservation] of this.staticSplatReservations) {
+        if (!pendingSignal.aborted && reservation.id !== id) reserve(reservation.id, reservation.plan);
+      }
+      const planningState = this.renderer?.staticSplatPlanningState;
+      const options = {
+        vramBudgetMb: this.settings.vramBudgetMb,
+        ...planningState,
+        allowSplitSh: this.options.limitsMode === 'adapter',
+        existing: [...existing.values()], pending: [...pending.values()], streaming, maxPreviewSplats,
+      };
+      let plan = planStaticSplatFileLoad(header, options);
+      if (job && mirrorAvailable !== false && plan.preview && planningState) {
+        const others = [...options.existing, ...options.pending];
+        const preflight = preflightPlyUpgrade(options.vramBudgetMb, planningState.limits,
+          others.reduce((n, layer) => n + layer.count, 0), others.reduce((n, layer) => n + layer.chunks, 0),
+          planningState.activeStreamingPages);
+        if ('reason' in preflight) {
+          plan.upgradeNotice = preflight.reason;
+        } else {
+          try {
+            if (streaming && planningState.trackerBytes + preflight.bytes > options.vramBudgetMb * 1024 ** 2) {
+              throw new SceneAssetError('too_large', 'The preview and optimized arena would exceed the VRAM budget.');
+            }
+            plan = planStaticSplatFileLoad(header, { ...options,
+              trackerBytes: planningState.trackerBytes + (streaming ? 0 : preflight.bytes),
+              maxPreviewSplats: Math.min(maxPreviewSplats ?? Infinity, PLY_UPGRADE_PREVIEW_SPLATS),
+            });
+            plan.plyUpgradeReady = true;
+          } catch (error) {
+            if (!(error instanceof SceneAssetError) || error.code !== 'too_large') throw error;
+            plan.upgradeNotice = 'There is not enough VRAM to stage the full PLY upgrade alongside the preview.';
+          }
+        }
+      }
+      this.staticSplatReservations.set(signal, { id, plan });
+      return plan;
+    }, signal, undefined, 'url' in source ? job : undefined);
+  }
+
   private async loadLayer(command: LayerLoadCommand) {
     const id = command.id!;
     const { source } = command;
@@ -593,11 +677,12 @@ export class RenderEngine implements RenderHost {
       } else {
         const url = source.type === 'url' ? new URL(source.url, this.assetBaseUrl) : undefined;
         const path = url?.pathname ?? sourceName;
+        const href = url?.protocol === 'opfs:' && source.type === 'url' ? source.url : url?.href;
         const file = source.type === 'file' ? source.file : undefined;
         format = source.formatHint ?? formatFromName(path);
         if (/\.json$/i.test(path) || format === 'streamed-sog' || format === '3dtiles' || (!format && url && kind === 'mesh')) {
           const manifest = await this.decoder.decode({
-            type: 'manifest', source: file ? { blob: file } : { url: url!.href }, name,
+            type: 'manifest', source: file ? { blob: file } : { url: href! }, name,
           }, signal);
           format = manifest.format;
           dataset = manifest.format === 'streamed-sog'
@@ -608,7 +693,9 @@ export class RenderEngine implements RenderHost {
           const response = url ? await fetchAsset(url.href, signal) : undefined;
           const base = response?.url || url?.href;
           dataset = await this.decodeGlb(name, file ?? await boundedResponse(response!, glbLimit, signal), signal, base);
-        } else if (format === 'ply' || format === 'spz' || format === 'sog') {
+        } else if (format === 'ply') {
+          dataset = await this.decodeStaticPly(name, file ? { blob: file } : { url: url!.href }, signal, id, source.maxPreviewSplats, source.plyJobId);
+        } else if (format === 'spz' || format === 'sog') {
           const payload = file ?? (format === 'sog' ? await boundedResponse(await fetchAsset(url!.href, signal), splatLimit, signal) : undefined);
           dataset = await this.decoder.decode({ type: 'splat', name, format, source: payload ? { blob: payload } : { url: url!.href } }, signal);
         } else {
@@ -642,6 +729,7 @@ export class RenderEngine implements RenderHost {
       this.events.assetLoad({ ok: false, name, layerId: id, legacy: false, format,
         code: error instanceof SceneAssetError ? error.code : 'bad_header', message });
     } finally {
+      this.staticSplatReservations.delete(signal);
       if (this.replacementLoads.get(id)?.controller === controller) this.replacementLoads.delete(id);
       if (this.additionalLoads.get(id) === controller) this.additionalLoads.delete(id);
     }
@@ -721,20 +809,25 @@ export class RenderEngine implements RenderHost {
     const viewer = mergeSnapshotPatch(this.viewer, { layer: patch });
     const state = viewer.snapshot.layers.find(({ id }) => id === command.id)!;
     const layer = this.layers.replacementLayer(viewer, command.id, dataset);
+    const prior = this.layers.getDataset(command.id);
+    const preview = prior && 'pageChunks' in prior && prior.preview && isStreamedSplat(dataset) ? prior : undefined;
+    const previewLayers = preview && this.layers.withReplacement(viewer, command.id, dataset);
     const settings = this.settings;
     const stage = this.replacementStage;
-    if (!stage || stage.settings.vramBudgetMb !== settings.vramBudgetMb ||
+    if (!stage || (preview && stage.sourceRevision !== this.layers.structureRevision) ||
+        stage.settings.vramBudgetMb !== settings.vramBudgetMb ||
         stage.settings.splatShDegree !== settings.splatShDegree || stage.settings.scene !== settings.scene ||
         stage.settings.splatCount !== settings.splatCount) {
       const pending: ReplacementStage = { asset, renderer, controller: new AbortController(), settings,
         activeSeconds: stage?.activeSeconds ?? 0, lastRenderedAt: stage?.lastRenderedAt ?? null,
-        preparing: true, combinedRevision: null, failed: false, truncated: false, warnings: new Set() };
+        preparing: true, combinedRevision: null, sourceRevision: this.layers.structureRevision,
+        failed: false, truncated: false, warnings: new Set() };
       this.clearReplacementStage();
       this.replacementStage = pending;
       void renderer.prepareReplacement(layer, state, settings, pending.controller.signal, (error) => {
         pending.failed = true;
         queueMicrotask(() => this.discardReplacementStage(pending, error));
-      }, (warning) => pending.warnings.add(warning), (value) => { pending.truncated = value; }).then(() => {
+      }, (warning) => pending.warnings.add(warning), (value) => { pending.truncated = value; }, previewLayers?.splatLayers).then(() => {
         if (this.replacementStage !== pending) return;
         pending.preparing = false;
         this.wakeReplacement();
@@ -749,7 +842,10 @@ export class RenderEngine implements RenderHost {
         if (!renderer.advanceReplacement(layer, state, this.camera, settings, width, height, now, (error) => {
           active.failed = true;
           queueMicrotask(() => this.discardReplacementStage(active, error));
-        }, (warning) => active.warnings.add(warning)) || stage.failed) return;
+        }, (warning) => active.warnings.add(warning), preview && previewLayers && {
+          count: preview.count, states: previewLayers.states, deadlineReached: stage.activeSeconds >= replacementTimeoutSeconds,
+        }) ||
+            stage.failed) return;
       } catch (error) {
         this.discardReplacementStage(stage, error);
         return;
@@ -786,14 +882,19 @@ export class RenderEngine implements RenderHost {
     return { stage, patch };
   }
 
-  private tickReplacement(renderedAt: number): void {
-    const stage = this.replacementStage;
-    if (!stage || !this.renderVisible) return;
-    if (stage.lastRenderedAt !== null) {
-      stage.activeSeconds += Math.min(0.25, Math.max(0, (renderedAt - stage.lastRenderedAt) / 1000));
+  private tickReplacement(renderer: Renderer, width: number, height: number, frameAt: number, renderedAt: number) {
+    if (!this.renderVisible) return;
+    const previous = this.replacementStage;
+    if (previous && previous.lastRenderedAt !== null) {
+      previous.activeSeconds += Math.min(0.25, Math.max(0, (renderedAt - previous.lastRenderedAt) / 1000));
     }
+    // Give the stage a chance to draw at the deadline before timing it out.
+    const cutover = this.advanceReplacement(renderer, width, height, frameAt);
+    if (cutover) return cutover;
+    const stage = this.replacementStage;
+    if (!stage) return;
     stage.lastRenderedAt = renderedAt;
-    if (stage.activeSeconds >= 30) {
+    if (stage.activeSeconds >= replacementTimeoutSeconds) {
       this.discardReplacementStage(stage, new Error('The replacement did not become drawable in time.'));
     } else {
       this.wakeReplacement();
@@ -907,7 +1008,7 @@ export class RenderEngine implements RenderHost {
     }
   }
 
-  private async loadAsset(name: string, file: Blob): Promise<void> {
+  private async loadAsset(name: string, file: Blob, maxPreviewSplats?: number, plyJobId?: string): Promise<void> {
     const revision = ++this.loadRevision;
     this.splatLoad?.abort();
     const controller = new AbortController();
@@ -918,7 +1019,9 @@ export class RenderEngine implements RenderHost {
       if (format !== 'ply' && format !== 'spz' && format !== 'sog') {
         throw new SceneAssetError('unsupported_format', 'Only .ply, .spz and .sog splat files are supported.');
       }
-      const data = await this.decoder.decode({ type: 'splat', name, format, source: { blob: file } }, controller.signal);
+      const data = format === 'ply'
+        ? await this.decodeStaticPly(name, { blob: file }, controller.signal, this.viewer.legacy.splats, maxPreviewSplats, plyJobId)
+        : await this.decoder.decode({ type: 'splat', name, format, source: { blob: file } }, controller.signal);
       if (this.disposed || revision !== this.loadRevision) return;
       const id = this.viewer.legacy.splats;
       if (id) this.setLayerData(id, data);
@@ -930,7 +1033,7 @@ export class RenderEngine implements RenderHost {
       const shDegree = data.c ? 3 : 0;
       const requested = data.c ? this.settings.splatShDegree : 0;
       const limits = this.renderer?.device.limits;
-      const actual = limits ? actualShDegree(requested, data.pageChunks.length, limits) : requested;
+      const actual = limits && format !== 'ply' ? actualShDegree(requested, data.pageChunks.length, limits) : requested;
       const downgrade = requested > actual ? 'The device arena limit reduced SH3 to SH0.' : undefined;
       this.events.assetLoad({
         ...assetMetadata(data, format),
@@ -947,6 +1050,7 @@ export class RenderEngine implements RenderHost {
         code: error instanceof SceneAssetError ? error.code : 'bad_header', message: errorMessage(error),
       });
     } finally {
+      this.staticSplatReservations.delete(controller.signal);
       if (this.splatLoad === controller) this.splatLoad = undefined;
     }
   }
@@ -1175,7 +1279,7 @@ export class RenderEngine implements RenderHost {
           : settings.settledScale
       );
       const revision = this.sortRevision;
-      const cutover = benchmark ? undefined : this.advanceReplacement(renderer, width, height, frameAt);
+      const cutover = benchmark ? undefined : this.tickReplacement(renderer, width, height, frameAt, now);
       const emitProjections = (packet: Parameters<HostEvents['overlayProjections']>[0]) => this.events.overlayProjections(packet);
       if (cutover) {
         const { stage, patch } = cutover;
@@ -1199,7 +1303,6 @@ export class RenderEngine implements RenderHost {
           loaded, manager?.states, this.viewer.snapshot, this.picks, this.frameNumber + 1, dpr, emitProjections,
         );
       }
-      if (!benchmark) this.tickReplacement(now);
       this.sortedRevision = revision;
       const submittedAt = performance.now();
       this.settleCamera(state, submittedAt);

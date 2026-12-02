@@ -1,5 +1,7 @@
 use std::fs::File;
-use std::io::{self, BufReader, Cursor, Read};
+use std::io::{self, Read};
+#[cfg(feature = "sog")]
+use std::io::{BufReader, Cursor};
 use std::path::Path;
 
 use serde::Serialize;
@@ -64,6 +66,7 @@ fn glb_vertices(data: &[u8]) -> Option<u64> {
     positions.into_iter().try_fold(0u64, |sum, index| sum.checked_add(json["accessors"][index]["count"].as_u64()?))
 }
 
+#[cfg(feature = "sog")]
 fn ply_vertices(bytes: &[u8]) -> Option<(u64, bool)> {
     let header = std::str::from_utf8(bytes).ok()?;
     let mut vertices = None;
@@ -138,7 +141,10 @@ pub fn inspect_header(path: &Path) -> Result<AssetHeader> {
     let mut vertex_count = None;
     let mut point_count = None;
     let mut splat_count = None;
+    #[cfg(feature = "sog")]
     let mut sh_bands = None;
+    #[cfg(not(feature = "sog"))]
+    let sh_bands = None;
     let format = match data.as_slice() {
         b"LASF" => {
             read_prefix(&mut file, &mut data, 227).map_err(from_io)?;
@@ -180,6 +186,7 @@ pub fn inspect_header(path: &Path) -> Result<AssetHeader> {
             splat_count = sog_meta(&mut file, &mut data).map_err(from_io)?.and_then(|meta| meta["count"].as_u64());
             AssetFormat::Sog
         }
+        #[cfg(feature = "sog")]
         b"ply\n" | b"ply\r" => {
             let mut reader = BufReader::with_capacity(1024, Cursor::new(data).chain(file));
             let header = crate::sog::ply::header_bytes(&mut reader)

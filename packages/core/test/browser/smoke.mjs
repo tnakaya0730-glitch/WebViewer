@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { access, copyFile, mkdtemp, readFile, realpath, rm, symlink, unlink } from 'node:fs/promises';
+import { access, copyFile, mkdtemp, readFile, realpath, rm, symlink, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -512,13 +512,23 @@ async function runPhase0b(mode) {
   }
 }
 
-function smokeServer(root, cacheDir) {
+function smokeServer(root, cacheDir, nativeOptimizerOutput) {
   return createServer({
     root, cacheDir, configFile: false,
     optimizeDeps: { include: ['laz-perf/lib/worker/laz-perf.js', 'meshoptimizer/decoder'], exclude: ['@webviewer/core'] },
     plugins: [{
       name: 'core-smoke-page',
       configureServer(vite) {
+        if (nativeOptimizerOutput) {
+          vite.middlewares.use('/__optimizer_native__', (request, response, next) => {
+            const parts = request.url.slice(1).split('/');
+            if (!parts.every((part) => /^[A-Za-z0-9_.-]+$/.test(part) && part !== '.' && part !== '..')) return next();
+            return readFile(join(nativeOptimizerOutput, ...parts)).then((bytes) => {
+              response.setHeader('Content-Type', parts.at(-1).endsWith('.webp') ? 'image/webp' : 'application/json');
+              response.end(bytes);
+            }).catch(next);
+          });
+        }
         vite.middlewares.use((request, response, next) => {
           if (!request.url?.startsWith('/__phase2c_tiles__/')) return next();
           if (request.url === '/__phase2c_tiles__/broken.json') {
@@ -533,10 +543,12 @@ function smokeServer(root, cacheDir) {
           if (request.url.endsWith('.glb')) setTimeout(next, 450);
           else next();
         });
-        vite.middlewares.use('/__core_smoke__', (_request, response) => {
+        vite.middlewares.use('/__core_smoke__', (request, response) => {
           response.setHeader('Content-Type', 'text/html');
-          response.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
-          response.setHeader('Cross-Origin-Embedder-Policy', 'require-corp');
+          if (!request.url.includes('mode=plyOptimizerInline')) {
+            response.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
+            response.setHeader('Cross-Origin-Embedder-Policy', 'require-corp');
+          }
           response.end('<!doctype html><html><body></body></html>');
         });
       },
@@ -645,12 +657,23 @@ async function verifyPhase1bRegression(cdp, vitePort, phase0c, phase1b, results)
 async function main() {
   const executable = await chromePath();
   const profile = await mkdtemp(join(tmpdir(), 'webviewer-core-smoke-'));
+  let optimizerFixtureDir;
   let server;
   let chrome;
   let exited;
   let cdp;
   try {
-    server = await smokeServer(coreRoot);
+    if (modes.some((mode) => mode === 'plyOptimizer' || mode === 'plyOptimizerInline')) {
+      optimizerFixtureDir = await mkdtemp(join(tmpdir(), 'webviewer-optimizer-parity-'));
+      const { optimizerFixture } = await import('./plyOptimizer.mjs');
+      const input = join(optimizerFixtureDir, 'input.ply');
+      await writeFile(input, optimizerFixture());
+      execFileSync('cargo', ['run', '--quiet', '--release', '--manifest-path', 'tools/optimizer/Cargo.toml', '-p', 'optimizer-cli',
+        '--locked', '--', 'sog', input, '-o', join(optimizerFixtureDir, 'out'), '--mode', 'streamed', '--no-atomic-publish',
+        '--browser-budget', '--memory-budget-mb', '512', '--max-file-splats', '65536', '--min-node-splats', '8192'],
+      { cwd: repositoryRoot, windowsHide: true });
+    }
+    server = await smokeServer(coreRoot, undefined, optimizerFixtureDir && join(optimizerFixtureDir, 'out'));
     await server.listen();
     const vitePort = server.httpServer.address().port;
     chrome = spawn(executable, [
@@ -704,6 +727,9 @@ async function main() {
             JSON.stringify(phase1cVram) + '))'
           : mode === 'phase2b' ? "import('/test/browser/phase2b.mjs').then((module) => module.runPhase2b())"
           : mode === 'phase2c' ? "import('/test/browser/phase2c.mjs').then((module) => module.runPhase2c())"
+          : mode === 'plyOptimizer' || mode === 'plyOptimizerInline'
+            ? "import('/test/browser/plyOptimizer.mjs').then((module) => module.runPlyOptimizer(" +
+              JSON.stringify(mode === 'plyOptimizerInline') + '))'
           : benchmarkBaselines ? "import('/test/browser/phase1a.mjs').then((module) => module.benchmarkPhase1a(" +
             JSON.stringify(benchmarkBaselines) + '))'
           : mode === 'phase1a' ? "import('/test/browser/phase1a.mjs').then((module) => module.runPhase1a())"
@@ -733,6 +759,7 @@ async function main() {
       }
     }
     await server?.close();
+    if (optimizerFixtureDir) await rm(optimizerFixtureDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     await rm(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 }

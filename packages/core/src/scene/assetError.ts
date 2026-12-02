@@ -1,4 +1,5 @@
 import type { AssetLoadErrorCode } from '../api/types';
+import { resolvePlyOpfsFile } from '../splat/opfsPly';
 
 export class SceneAssetError extends Error {
   constructor(readonly code: AssetLoadErrorCode, message: string) {
@@ -9,6 +10,12 @@ export class SceneAssetError extends Error {
 
 export async function fetchAsset(url: string, signal?: AbortSignal): Promise<Response> {
   try {
+    signal?.throwIfAborted();
+    if (url.startsWith('opfs:')) {
+      const file = await resolvePlyOpfsFile(url);
+      signal?.throwIfAborted();
+      return new Response(file);
+    }
     const response = await fetch(url, { signal });
     if (!response.ok) throw new Error('HTTP ' + response.status);
     return response;

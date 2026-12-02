@@ -16,13 +16,18 @@ interface LayersPanelProps {
   onOpenDesktopFile?: () => void;
   onOptimizeDesktopLayer?: (layerId: string) => void;
   onCancelDesktopJob?: (key: string) => void;
+  onPlySource?: (source: Extract<AddLayerSource, { type: 'file' | 'url' }>, name: string) => void;
 }
 
-export const LayersPanel = memo(function LayersPanel({ viewer, layers, desktopEnabled = false, desktopJobs = [], optimizableLayerIds = [], onOpenDesktopFile, onOptimizeDesktopLayer, onCancelDesktopJob }: LayersPanelProps) {
+export const LayersPanel = memo(function LayersPanel({ viewer, layers, desktopEnabled = false, desktopJobs = [], optimizableLayerIds = [], onOpenDesktopFile, onOptimizeDesktopLayer, onCancelDesktopJob, onPlySource }: LayersPanelProps) {
   const [url, setUrl] = useState('');
   const [urlKind, setUrlKind] = useState<'auto' | LayerKind>('auto');
   const update = (id: string, patch: UpdateLayerPatch) => dispatchCommand(viewer, { type: 'updateLayer', id, patch });
   const addSource = (kind: LayerKind, name: string, source: AddLayerSource) => {
+    if (onPlySource && kind === 'splats' && source.type !== 'synthetic' && source.formatHint === 'ply') {
+      onPlySource(source, name);
+      return;
+    }
     dispatchCommand(viewer, { type: 'addLayer', kind, name: desktopEnabled ? sanitizeDisplayName(name) : name, source, focus: true });
   };
   const addFile = (file?: File) => {

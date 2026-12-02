@@ -8,11 +8,19 @@ publish.workspace = true
 description = "Pure-Rust WebViewer optimization pipeline (COPC, SOG, 3D Tiles)."
 
 [features]
-parallel-laz = ["laz/parallel"]
+default = ["copc", "sog", "tiles"]
+copc = ["dep:laz"]
+sog = ["dep:image-webp"]
+tiles = ["dep:image-webp"]
+parallel-laz = ["copc", "laz/parallel"]
+
+[[example]]
+name = "generate_spilled_merge_fixture"
+required-features = ["sog"]
 
 [dependencies]
-laz.workspace = true
-image-webp.workspace = true
+laz = { workspace = true, optional = true }
+image-webp = { workspace = true, optional = true }
 crc32fast.workspace = true
 rayon.workspace = true
 serde.workspace = true

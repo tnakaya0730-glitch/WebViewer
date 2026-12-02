@@ -13,3 +13,6 @@ export { RenderScheduler } from './scheduler/renderScheduler';
 export type { LazChunkDecoder, CopcHeader, CopcSource } from './pointcloud/copcLoader';
 export type { ResourceCategory } from './gpu/resourceTracker';
 export { createViewerState, reduceViewerCommand } from './api/reducer';
+export { openPlyJobDirectory, removePlyJobDirectory, setOpfsSessionId, PLY_TEMP_ROOT, sweepPlySessions } from './splat/opfsPly';
+export { checkPlyOptimizerQuota, plyOptimizerAvailable, startPlyOptimizerJob,
+  type PlyOptimizerProgress } from './splat/plyOptimizerJob';

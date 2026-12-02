@@ -183,6 +183,7 @@ pub fn las_file(minor: u8, pdrf: u8, records: &[u8], extra: usize, vlrs: &[Vlr])
 }
 
 /// Writes a LAZ 1.4 file (fixed 50 000-point chunks, laz crate default items) for `pdrf` 6/7/8.
+#[cfg(feature = "copc")]
 pub fn laz_file(pdrf: u8, records: &[u8], extra: usize) -> Vec<u8> {
     use laz::{LasZipCompressor, LazItemRecordBuilder, LazVlrBuilder};
     let items = LazItemRecordBuilder::default_for_point_format_id(pdrf, extra as u16).unwrap();

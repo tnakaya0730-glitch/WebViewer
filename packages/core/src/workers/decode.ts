@@ -13,6 +13,10 @@ import type { Bounds, ExternalTilesetContext, Vec3 } from '../scene/streamingGeo
 import { closeMeshBitmaps, includePoint, prepareMeshBitmaps } from '../mesh/meshGeometry';
 import type { AssetFormat, CompressedTextureFormat, DecoderCapabilities, DecoderCapabilityEntry } from '../api/types';
 import { loadSplatFile, MAX_FILE_BYTES } from '../splat/loaders';
+import { decodePlyPage, loadPlyFile, loadPlyResponse, probePlyHeader, type PlyHeader, type PlyPageRequest,
+  type PlyStreamOptions } from '../splat/plyLoader';
+import type { StaticSplatPlan } from '../splat/staticSplatPlan';
+import { openPlyJobDirectory, openSyncPlyFile, setOpfsSessionId, type PlyJobLocation, type PlySyncFile } from '../splat/opfsPly';
 import { loadSog, type SogSource } from '../splat/sogLoader';
 import type { SogRange } from '../splat/streamedSog';
 import { SogFileCache, type SogSlice } from '../splat/sogFileCache';
@@ -31,7 +35,9 @@ export type DecodeRequest =
   | { type: 'tileset'; url: string }
   | { type: 'tileset-external'; context: ExternalTilesetContext }
   | { type: 'manifest'; source: { url: string } | { blob: Blob }; name: string }
-  | { type: 'splat'; name: string; format: Extract<AssetFormat, 'ply' | 'spz' | 'sog'>; source: SogSource }
+  | { type: 'splat'; name: string; format: Extract<AssetFormat, 'spz' | 'sog'>; source: SogSource }
+  | { type: 'ply-page'; page: PlyPageRequest }
+  | { type: 'ply-url'; url: string; name: string; mirror?: PlyJobLocation }
   | { type: 'sog-file'; url: string; ranges: SogRange[]; model?: string };
 
 type DecodedManifest =
@@ -49,17 +55,26 @@ interface DecodeResults {
   'tileset-external': MeshNode;
   manifest: DecodedManifest;
   splat: SplatDataset;
+  'ply-page': Awaited<ReturnType<typeof decodePlyPage>>;
+  'ply-url': SplatDataset;
   'sog-file': { slices: SogSlice[] };
 }
 export type DecodeResult = DecodeResults[keyof DecodeResults];
 type DecoderUpdate = { decoder: keyof DecoderCapabilities; entry: DecoderCapabilityEntry };
-type Reply = { id: number; result: DecodeResult } | { id: number; code: SceneAssetError['code']; message: string } | DecoderUpdate;
+type PlanPly = (header: PlyHeader, mirrorAvailable?: boolean) => StaticSplatPlan;
+type PlanWorkerPly = (header: PlyHeader, mirrorAvailable?: boolean) => StaticSplatPlan | Promise<StaticSplatPlan>;
+type Reply = { id: number; result: DecodeResult } | { id: number; code: SceneAssetError['code']; message: string } |
+  { id: number; plyHeader: PlyHeader; mirrorAvailable?: boolean } | DecoderUpdate;
 export type DecodeMessage = { id: number; request: DecodeRequest; ktx2Target: CompressedTextureFormat | null } |
-  { id: number; abort: true };
+  { id: number; plyPlan: StaticSplatPlan } | { id: number; abort: true } | { opfsSessionId: string };
 
 type LaneKind = 'geometry' | 'bulk' | 'splat-stream';
-const laneKind = (type: DecodeRequest['type']): LaneKind =>
-  type === 'sog-file' ? 'splat-stream' : type === 'manifest' || type === 'splat' ? 'bulk' : 'geometry';
+function usesLane(type: DecodeRequest['type'], lane: LaneKind): boolean {
+  if (type === 'ply-page') return lane === 'geometry' || lane === 'bulk';
+  if (type === 'sog-file') return lane === 'splat-stream';
+  if (type === 'manifest' || type === 'splat' || type === 'ply-url') return lane === 'bulk';
+  return lane === 'geometry';
+}
 const jsonLimit = 64 * 1024 * 1024;
 
 class DecodeRuntime {
@@ -113,8 +128,53 @@ async function decodeManifest({ source, name }: Extract<DecodeRequest, { type: '
   return { format, raw, base };
 }
 
+async function decodePlyUrl(url: string, name: string, signal: AbortSignal,
+  plan: PlanWorkerPly, mirror?: PlyJobLocation): Promise<SplatDataset> {
+  const response = await fetchAsset(url, signal);
+  if (!mirror) return loadPlyResponse(response, name, plan, { signal });
+  let access: PlySyncFile | undefined;
+  let position = 0;
+  let mirroring = true;
+  let mirrorError: string | undefined;
+  try {
+    const data = await loadPlyResponse(response, name, async (header) => {
+      const planned = await plan(header, !mirrorError);
+      // The header must be mirrored before the sizing decision. If there is
+      // no build, let Phase 1 finish without writing the rest of the file.
+      mirroring = planned.plyUpgradeReady === true;
+      if (!mirroring && access) {
+        access.close();
+        access = undefined;
+      }
+      return planned;
+    }, { signal, async onChunk(chunk) {
+      if (!mirroring || mirrorError) return;
+      try {
+        if (!access) {
+          const dir = await openPlyJobDirectory(mirror.sessionId, mirror.jobId);
+          access = await openSyncPlyFile(await dir.getFileHandle('mirror.ply', { create: true }));
+        }
+        const written = access.write(chunk, { at: position });
+        if (written !== chunk.byteLength) throw new Error('Incomplete OPFS write');
+        position += written;
+      } catch (error) { mirrorError = error instanceof Error ? error.message : String(error); }
+    } });
+    if (access && !mirrorError) {
+      try { access.flush(); }
+      catch (error) { mirrorError = error instanceof Error ? error.message : String(error); }
+    }
+    if (mirrorError) {
+      data.plyUpgradeReady = false;
+      data.warning = [data.warning, 'The PLY download could not be saved for optimization. ' + mirrorError].filter(Boolean).join(' ');
+    }
+    return data;
+  } finally {
+    access?.close();
+  }
+}
+
 async function execute(request: DecodeRequest, signal: AbortSignal, runtime: DecodeRuntime,
-  ktx2Target: CompressedTextureFormat | null): Promise<DecodeResult> {
+  ktx2Target: CompressedTextureFormat | null, planPly?: PlanWorkerPly): Promise<DecodeResult> {
   signal.throwIfAborted();
   switch (request.type) {
     case 'point': return generatePointChunk(request.chunk, request.bounds);
@@ -135,6 +195,11 @@ async function execute(request: DecodeRequest, signal: AbortSignal, runtime: Dec
     case 'tileset': return loadTileset(request.url, signal);
     case 'tileset-external': return loadTileset(request.context.externalUri, signal, request.context);
     case 'manifest': return decodeManifest(request, signal, runtime);
+    case 'ply-page': return decodePlyPage(request.page, signal);
+    case 'ply-url': {
+      if (!planPly) throw new Error('Missing PLY load planner.');
+      return decodePlyUrl(request.url, request.name, signal, planPly, request.mirror);
+    }
     case 'splat': {
       const { source, format, name } = request;
       if (format === 'sog') return runtime.sog(() => loadSog(source, name, signal));
@@ -184,16 +249,38 @@ async function execute(request: DecodeRequest, signal: AbortSignal, runtime: Dec
 
 export function processDecodePort(port: MessagePort, custom?: LazChunkDecoder): void {
   const pending = new Map<number, AbortController>();
+  const plans = new Map<number, (plan: StaticSplatPlan) => void>();
   const runtime = new DecodeRuntime((update) => port.postMessage(update), custom);
   port.onmessage = ({ data }: MessageEvent<DecodeMessage>) => {
+    if ('opfsSessionId' in data) { setOpfsSessionId(data.opfsSessionId); return; }
     if ('abort' in data) {
       pending.get(data.id)?.abort();
+      return;
+    }
+    if ('plyPlan' in data) {
+      plans.get(data.id)?.(data.plyPlan);
       return;
     }
     const controller = new AbortController();
     pending.set(data.id, controller);
     const send = (reply: Reply, transfer: Transferable[] = []) => port.postMessage(reply, transfer);
-    void execute(data.request, controller.signal, runtime, data.ktx2Target).then((result) => {
+    const planPly = async (plyHeader: PlyHeader, mirrorAvailable?: boolean) => {
+      const { signal } = controller;
+      signal.throwIfAborted();
+      let onAbort: (() => void) | undefined;
+      try {
+        return await new Promise<StaticSplatPlan>((resolve, reject) => {
+          onAbort = () => reject(signal.reason);
+          signal.addEventListener('abort', onAbort, { once: true });
+          plans.set(data.id, resolve);
+          send({ id: data.id, plyHeader, mirrorAvailable });
+        });
+      } finally {
+        plans.delete(data.id);
+        if (onAbort) signal.removeEventListener('abort', onAbort);
+      }
+    };
+    void execute(data.request, controller.signal, runtime, data.ktx2Target, planPly).then((result) => {
       if (controller.signal.aborted) {
         discardResult(result);
         send({ id: data.id, code: 'network', message: 'Decode cancelled.' });
@@ -234,7 +321,7 @@ function transfers(result: DecodeResult): Transferable[] {
   } else if ('slices' in result) {
     for (const slice of result.slices) for (const data of [slice.a, slice.b, slice.c]) if (data) list.add(data.buffer);
   } else {
-    const dataset = 'pageChunks' in result ? result :
+    const dataset = 'a' in result ? result :
       'format' in result && result.format === 'sog' ? result.dataset : undefined;
     if (dataset) for (const data of [dataset.a, dataset.b, dataset.c]) if (data) list.add(data.buffer);
   }
@@ -244,6 +331,7 @@ function transfers(result: DecodeResult): Transferable[] {
 interface Job {
   request: DecodeRequest;
   signal: AbortSignal;
+  planPly?: PlanPly;
   resolve(value: DecodeResult): void;
   reject(error: unknown): void;
   cleanup(): void;
@@ -274,11 +362,24 @@ export class DecodePool {
         current: new Set(), maxJobs: i === 3 ? 8 : 1 };
       port.onmessage = ({ data }: MessageEvent<Reply>) => {
         if ('decoder' in data) { update(data); return; }
+        const job = this.jobs.get(data.id);
+        if ('plyHeader' in data) {
+          if (!job?.planPly || !lane.current.has(data.id)) return;
+          try {
+            const plyPlan = job.planPly(data.plyHeader, data.mirrorAvailable);
+            port.postMessage({ id: data.id, plyPlan } satisfies DecodeMessage);
+          } catch (error) {
+            this.jobs.delete(data.id);
+            job.cleanup();
+            port.postMessage({ id: data.id, abort: true } satisfies DecodeMessage);
+            job.reject(error);
+          }
+          return;
+        }
         if (!lane.current.delete(data.id)) {
           if ('result' in data) discardResult(data.result);
           return;
         }
-        const job = this.jobs.get(data.id);
         if (job) {
           this.jobs.delete(data.id);
           job.cleanup();
@@ -294,11 +395,27 @@ export class DecodePool {
     });
   }
 
-  decode<T extends DecodeRequest>(request: T, signal: AbortSignal): Promise<DecodeResults[T['type']]> {
+  async decodePly(name: string, source: { blob: Blob } | { url: string }, plan: PlanPly, signal: AbortSignal,
+    onChunk?: PlyStreamOptions['onChunk'], mirror?: PlyJobLocation): Promise<SplatDataset> {
+    if (this.disposed) throw new Error('Decode pool is disposed.');
+    if ('url' in source) {
+      if (onChunk) return loadPlyResponse(await fetchAsset(source.url, signal), name, plan, { signal, onChunk });
+      return this.decode({ type: 'ply-url', url: source.url, name, mirror }, signal, plan);
+    }
+    const header = await probePlyHeader(source.blob, signal);
+    const concurrency = Math.max(1, this.lanes.filter((lane) => usesLane('ply-page', lane.kind)).length);
+    return loadPlyFile(source.blob, name, header, plan(header), signal,
+      (page, pageSignal) => this.decode({ type: 'ply-page', page }, pageSignal), concurrency);
+  }
+
+  setOpfsSession(sessionId: string): void {
+    for (const { port } of this.lanes) port.postMessage({ opfsSessionId: sessionId } satisfies DecodeMessage);
+  }
+
+  decode<T extends DecodeRequest>(request: T, signal: AbortSignal, planPly?: PlanPly): Promise<DecodeResults[T['type']]> {
     if (this.disposed || signal.aborted) return Promise.reject(signal.reason ?? new Error('Decode pool is disposed.'));
-    const kind = laneKind(request.type);
-    if (!this.lanes.some((lane) => lane.kind === kind)) {
-      return execute(request, signal, this.runtime, this.ktx2Target) as Promise<DecodeResults[T['type']]>;
+    if (!this.lanes.some((lane) => usesLane(request.type, lane.kind))) {
+      return execute(request, signal, this.runtime, this.ktx2Target, planPly) as Promise<DecodeResults[T['type']]>;
     }
     const promise = new Promise<DecodeResult>((resolve, reject) => {
       const id = ++this.nextId;
@@ -308,7 +425,7 @@ export class DecodePool {
         this.jobs.delete(id);
         reject(signal.reason);
       };
-      const job = { request, signal, resolve, reject, cleanup: () => signal.removeEventListener('abort', onAbort) };
+      const job = { request, signal, planPly, resolve, reject, cleanup: () => signal.removeEventListener('abort', onAbort) };
       signal.addEventListener('abort', onAbort, { once: true });
       this.jobs.set(id, job);
       this.queue.push(id);
@@ -321,7 +438,7 @@ export class DecodePool {
     for (const lane of this.lanes) {
       for (let i = 0; i < this.queue.length && lane.current.size < lane.maxJobs;) {
         const id = this.queue[i]!, job = this.jobs.get(id);
-        if (job && laneKind(job.request.type) !== lane.kind) { i++; continue; }
+        if (job && !usesLane(job.request.type, lane.kind)) { i++; continue; }
         this.queue.splice(i, 1);
         if (!job) continue;
         lane.current.add(id);

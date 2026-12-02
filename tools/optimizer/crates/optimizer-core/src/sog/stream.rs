@@ -212,20 +212,24 @@ impl EncodeProgress {
     }
 }
 
+#[cfg(not(target_os = "wasi"))]
 #[derive(Default)]
 struct EncodeState {
     pending: usize,
     error: Option<OptimizerError>,
 }
 
+#[cfg(not(target_os = "wasi"))]
 struct EncodeQueue<'a> {
     slots: usize,
     state: Mutex<EncodeState>,
     ctx: &'a OptimizeContext,
 }
 
+#[cfg(not(target_os = "wasi"))]
 struct EncodeSlot<'a>(&'a Mutex<EncodeState>);
 
+#[cfg(not(target_os = "wasi"))]
 impl EncodeSlot<'_> {
     fn report(&self, result: Result<()>) {
         if let Err(error) = result {
@@ -234,12 +238,14 @@ impl EncodeSlot<'_> {
     }
 }
 
+#[cfg(not(target_os = "wasi"))]
 impl Drop for EncodeSlot<'_> {
     fn drop(&mut self) {
         self.0.lock().unwrap().pending -= 1;
     }
 }
 
+#[cfg(not(target_os = "wasi"))]
 impl EncodeQueue<'_> {
     fn acquire(&self) -> Result<EncodeSlot<'_>> {
         loop {
@@ -583,121 +589,166 @@ pub(super) fn encode(
     ctx: &OptimizeContext,
     write: impl Fn(String, Vec<u8>) -> Result<()> + Sync,
 ) -> Result<Output> {
+    let progress = Mutex::new(EncodeProgress::default());
+    let encode_chunk = |name: &str, points: Vec<Splats>, count: usize| -> Result<()> {
+        ctx.cancel.check()?;
+        let mut points = points.into_iter();
+        let first = points.next().expect("a chunk has at least one node");
+        let chunk = if points.len() == 0 {
+            first
+        } else {
+            let mut chunk = Splats::with_capacity(first.coefficients, count);
+            chunk.extend(first);
+            for node in points {
+                chunk.extend(node);
+            }
+            chunk
+        };
+        let files = encode_sog(&chunk, plan.sh_palette, &ctx.cancel)?;
+        drop(chunk);
+        for (file, bytes) in files.files {
+            ctx.cancel.check()?;
+            write(format!("{name}/{file}"), bytes)?;
+        }
+        progress.lock().unwrap_or_else(|poison| poison.into_inner()).wrote_chunk(ctx);
+        Ok(())
+    };
+
+    #[cfg(not(target_os = "wasi"))]
+    let output = {
+        let queue = EncodeQueue { slots: plan.encode_slots, state: Mutex::default(), ctx };
+        let result = rayon::scope(|scope| {
+            let mut schedule = |name: String, points: Vec<Splats>, count: usize| {
+                let slot = queue.acquire()?;
+                let encode_chunk = &encode_chunk;
+                scope.spawn(move |_| slot.report(encode_chunk(&name, points, count)));
+                Ok(())
+            };
+            build(source, options, plan, scratch, ctx, &progress, &mut schedule)
+        })?;
+        if let Some(error) = queue.state.into_inner().unwrap().error {
+            return Err(error);
+        }
+        result
+    };
+
+    #[cfg(target_os = "wasi")]
+    let output = if options.external_encoders > 0 {
+        use std::{fs, path::Path};
+        let jobs = scratch.path().join("jobs");
+        fs::create_dir(&jobs).map_err(|error| OptimizerError::io(&jobs, error))?;
+        let control_path = Path::new("/job/.encoder-control");
+        let mut control = File::create(control_path).map_err(|error| OptimizerError::io(control_path, error))?;
+        let mut seq = 0usize;
+        let mut schedule = |name: String, points: Vec<Splats>, count: usize| {
+            ctx.cancel.check()?;
+            let path = jobs.join(format!("{seq}.bin"));
+            seq += 1;
+            super::chunk_job::write_job(&path, &name, plan.sh_palette, &points, count)?;
+            drop(points);
+            control
+                .write_all(format!("{}\t{name}\n", path.display()).as_bytes())
+                .map_err(|error| OptimizerError::io(control_path, error))?;
+            progress.lock().unwrap().wrote_chunk(ctx);
+            Ok(())
+        };
+        debug_assert_eq!(plan.encode_slots, options.external_encoders);
+        let result = build(source, options, plan, scratch, ctx, &progress, &mut schedule)?;
+        // The independent coordinator acknowledges completion only after each
+        // encoder has closed its output handles and removed the job descriptor.
+        control.write_all(b"drain\n").map_err(|error| OptimizerError::io(control_path, error))?;
+        result
+    } else {
+        build(source, options, plan, scratch, ctx, &progress, &mut |name, points, count| encode_chunk(&name, points, count))?
+    };
+
+    ctx.cancel.check()?;
+    let files = output.manifest.filenames.len() as u64;
+    ctx.progress.report(Stage::Encode, files, files);
+    Ok(output)
+}
+
+fn build(
+    source: Source<'_>,
+    options: &SogOptions,
+    plan: &SogMemoryPlan,
+    scratch: &ScratchDir,
+    ctx: &OptimizeContext,
+    encode_progress: &Mutex<EncodeProgress>,
+    schedule: &mut dyn FnMut(String, Vec<Splats>, usize) -> Result<()>,
+) -> Result<Output> {
     let (coefficients, total_leaves) = match &source {
         Source::Resident(splats) => (splats.coefficients, splats.len() as u64),
         Source::File(ply, survey) => (ply.layout.coefficients, survey.count()),
     };
     let merge = options.coarsen == SogCoarsenMode::Merge;
-    let queue = EncodeQueue { slots: plan.encode_slots, state: Mutex::default(), ctx };
     let bucket_cap = plan.bucket_ram_cap.min(u32::MAX.into());
     let bucket_cap = options.bucket_cap_override.map_or(bucket_cap, |cap| bucket_cap.min(cap.max(1)));
-    let encode_progress = Mutex::new(EncodeProgress::default());
-    let result = rayon::scope(|scope| -> Result<Output> {
-        let mut schedule = |name: String, mut points: Vec<Splats>, count: usize| {
-            let slot = queue.acquire()?;
-            let write = &write;
-            let progress = &encode_progress;
-            scope.spawn(move |_| {
-                let result = (|| {
-                    ctx.cancel.check()?;
-                    let chunk = if points.len() == 1 {
-                        points.pop().unwrap()
-                    } else {
-                        let mut chunk = Splats::with_capacity(coefficients, count);
-                        for node in points {
-                            chunk.extend(node);
-                        }
-                        chunk
-                    };
-                    let files = encode_sog(&chunk, options.sh_palette, &ctx.cancel)?;
-                    drop(chunk);
-                    for (file, bytes) in files.files {
-                        ctx.cancel.check()?;
-                        write(format!("{name}/{file}"), bytes)?;
-                    }
-                    progress.lock().unwrap_or_else(|poison| poison.into_inner()).wrote_chunk(ctx);
-                    Ok(())
-                })();
-                slot.report(result);
-            });
-            Ok(())
-        };
-        let mut builder = Builder {
-            packer: Packer {
-                open: BTreeMap::new(),
-                per_level: BTreeMap::new(),
-                names: Vec::new(),
-                means: Vec::new(),
-                bytes: 0,
-                schedule: &mut schedule,
-                plan,
-                min_node_splats: options.min_node_splats.max(1),
-            },
-            summaries: Summaries {
-                scratch,
-                codec: Codec::new(coefficients),
-                budget: plan.summary_budget,
-                bytes: 0,
-                spool: None,
-                end: 0,
-            },
-            options,
-            legacy: None,
+    let mut builder = Builder {
+        packer: Packer {
+            open: BTreeMap::new(),
+            per_level: BTreeMap::new(),
+            names: Vec::new(),
+            means: Vec::new(),
+            bytes: 0,
+            schedule,
             plan,
-            limits: Limits::default(),
-            ctx,
-            coefficients,
-            bucket_cap,
-            processed_leaves: 0,
-            total_leaves,
-            last_simplify_report: None,
-        };
-        let mut built = match source {
-            Source::Resident(splats) => {
-                ctx.progress.report(Stage::Index, 1, 1);
-                ctx.progress.report(Stage::Simplify, 0, total_leaves);
-                builder.build_resident(splats, 0)?
-            }
-            Source::File(ply, survey) => {
-                if !merge {
-                    builder.legacy = Some(LegacySamples::new(scratch, Codec::new(coefficients))?);
-                }
-                let spill::MortonBuckets { depth, buckets } = spill::partition(ply, survey, bucket_cap, scratch, ctx)?;
-                ctx.progress.report(Stage::Simplify, 0, total_leaves);
-                let ids: Vec<usize> = buckets.iter().map(|(id, _)| *id).collect();
-                builder.build_morton(&mut buckets.into_iter(), &ids, depth, 0)?
-            }
-        };
-        ctx.progress.report(Stage::Simplify, builder.processed_leaves, total_leaves);
-        encode_progress.lock().unwrap().total = builder.packer.names.len() as u64;
-        while let Some((&level, _)) = builder.packer.open.first_key_value() {
-            builder.packer.flush_level(level)?;
+            min_node_splats: options.min_node_splats.max(1),
+        },
+        summaries: Summaries {
+            scratch,
+            codec: Codec::new(coefficients),
+            budget: plan.summary_budget,
+            bytes: 0,
+            spool: None,
+            end: 0,
+        },
+        options,
+        legacy: None,
+        plan,
+        limits: Limits::default(),
+        ctx,
+        coefficients,
+        bucket_cap,
+        processed_leaves: 0,
+        total_leaves,
+        last_simplify_report: None,
+    };
+    let mut built = match source {
+        Source::Resident(splats) => {
+            ctx.progress.report(Stage::Index, 1, 1);
+            ctx.progress.report(Stage::Simplify, 0, total_leaves);
+            builder.build_resident(splats, 0)?
         }
-        built.node.pad_decoded_bounds(&builder.packer.means);
-        let manifest = Manifest {
-            version: 1,
-            lod_levels: built.node.level + 1,
-            hierarchical: true,
-            filenames: builder.packer.names.iter().map(|name| format!("{name}/meta.json")).collect(),
-            tree: built.node,
-        };
-        Ok(Output {
-            manifest,
-            nodes: builder.limits.nodes,
-            max_depth: builder.limits.max_depth,
-            lod_splats: builder.limits.lod_splats,
-            #[cfg(test)]
-            spilled_summaries: builder.summaries.spool.is_some(),
-        })
-    });
-    // All workers have finished and released their slot before the staging
-    // directory can be published or removed by its drop guard.
-    let output = result?;
-    if let Some(error) = queue.state.into_inner().unwrap().error {
-        return Err(error);
+        Source::File(ply, survey) => {
+            if !merge {
+                builder.legacy = Some(LegacySamples::new(scratch, Codec::new(coefficients))?);
+            }
+            let spill::MortonBuckets { depth, buckets } = spill::partition(ply, survey, bucket_cap, scratch, ctx)?;
+            ctx.progress.report(Stage::Simplify, 0, total_leaves);
+            let ids: Vec<usize> = buckets.iter().map(|(id, _)| *id).collect();
+            builder.build_morton(&mut buckets.into_iter(), &ids, depth, 0)?
+        }
+    };
+    ctx.progress.report(Stage::Simplify, builder.processed_leaves, total_leaves);
+    encode_progress.lock().unwrap().total = builder.packer.names.len() as u64;
+    while let Some((&level, _)) = builder.packer.open.first_key_value() {
+        builder.packer.flush_level(level)?;
     }
-    ctx.cancel.check()?;
-    let files = output.manifest.filenames.len() as u64;
-    ctx.progress.report(Stage::Encode, files, files);
-    Ok(output)
+    built.node.pad_decoded_bounds(&builder.packer.means);
+    let manifest = Manifest {
+        version: 1,
+        lod_levels: built.node.level + 1,
+        hierarchical: true,
+        filenames: builder.packer.names.iter().map(|name| format!("{name}/meta.json")).collect(),
+        tree: built.node,
+    };
+    Ok(Output {
+        manifest,
+        nodes: builder.limits.nodes,
+        max_depth: builder.limits.max_depth,
+        lod_splats: builder.limits.lod_splats,
+        #[cfg(test)]
+        spilled_summaries: builder.summaries.spool.is_some(),
+    })
 }

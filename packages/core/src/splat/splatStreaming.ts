@@ -133,6 +133,9 @@ export class SplatStreaming {
   private blocked = 0;
   private budgetCapped = false;
   private remainingDetail = false;
+  private qualityLayer: string | undefined;
+  private qualityView: string | undefined;
+  private qualityPlannedVersion = 0;
   private visibleLayer = false;
   private keepCoarseRoots = false;
   private releasePending = false;
@@ -190,6 +193,11 @@ export class SplatStreaming {
     this.proposals.length = 0;
     this.budgetDonors.length = 0;
     this.budgetCapped = this.remainingDetail = this.visibleLayer = false;
+    this.qualityPlannedVersion = this.activeBelowVersion;
+    if (this.qualityLayer && this.qualityView !== undefined && this.qualityView !== this.viewKey(camera)) {
+      this.qualityLayer = undefined;
+      this.priorityView.length = 0;
+    }
     const view = [...camera.position, ...camera.target, ...camera.getViewRotationBasis(),
       camera.orbitDistance, camera.near, camera.fovYRad, height, aspect, this.availablePlannerPages,
       this.rootsVersion, this.activeBelowVersion, this.failureVersion];
@@ -353,7 +361,7 @@ export class SplatStreaming {
     branch.subtreePriority = branch.ownPriority;
     // A coarse fallback below the refinement threshold needs no inactive descendants.
     // Failed or oversized fallbacks still need priorities for their finer coverage.
-    if (!branch.activeBelow && branch.sse < fillCoarsenSse &&
+    if (branch.layer.id !== this.qualityLayer && !branch.activeBelow && branch.sse < fillCoarsenSse &&
         !branch.failed && branch.node.pages <= this.availablePlannerPages) return;
     for (const child of branch.children) {
       this.updatePriorities(child, camera, height, aspect, transform);
@@ -421,11 +429,12 @@ export class SplatStreaming {
       const visible = children.filter((child) => child.visible);
       if (visible.length) {
         this.remainingDetail = true;
+        const staged = branch.layer.id === this.qualityLayer;
         const highPriority = sse >= (prior?.refinement && !prior.budgetFill ? coarsenSse : refineSse);
-        if (highPriority || sse >= (prior?.refinement ? fillCoarsenSse : fillRefineSse)) {
+        if (staged || highPriority || sse >= (prior?.refinement ? fillCoarsenSse : fillRefineSse)) {
           // Finish an admitted single-level step, including one used after a jump hit the budget limit.
           const cut = prior?.refinement && sameCut(prior.incoming, visible) ? visible
-            : this.targetCut(branch, visible, highPriority ? refineSse : fillRefineSse, evictable);
+            : this.targetCut(branch, visible, staged ? 0 : highPriority ? refineSse : fillRefineSse, evictable);
           this.consider(branch, cut, branch.subtreePriority, !branch.parent && this.keepCoarseRoots,
             !highPriority);
         }
@@ -445,7 +454,7 @@ export class SplatStreaming {
     // A committed cut keeps the fill hysteresis even when its refinement crossed the fill target.
     const coarsenThreshold = prior?.incoming === branch.selfCut ? fillRefineSse : fillCoarsenSse;
     const needsCoverage = !hasVisibleCut && !keepsEdgeCut;
-    if (needsCoverage || sse < coarsenThreshold) {
+    if (needsCoverage || (branch.layer.id !== this.qualityLayer && sse < coarsenThreshold)) {
       this.remainingDetail = true;
       if (!branch.failed) {
         if (selfFits && this.canRestore(branch)) {
@@ -933,6 +942,32 @@ export class SplatStreaming {
   }
 
   get elements(): number { return this.staticElements + this.activeElements; }
+
+  stageQuality(layerId: string): void {
+    this.qualityLayer = layerId;
+    this.qualityView = undefined;
+    this.priorityView.length = 0;
+  }
+
+  private viewKey(camera: Camera64): string {
+    return [...camera.position, ...camera.target, camera.fovYRad].join(',');
+  }
+
+  retainQualityForView(camera: Camera64): void {
+    if (this.qualityLayer) this.qualityView = this.viewKey(camera);
+  }
+
+  replacementQuality(layerId: string) {
+    let residentSplats = 0;
+    for (const branch of this.active) if (branch.layer.id === layerId) residentSplats += branch.node.range?.count ?? 0;
+    return { residentSplats,
+      plannedResidentSplats: Math.max(0, Math.floor(this.plannerBudgetSubPages * fillTarget) - this.staticSubPages) * SUB_PAGE_ELEMENTS,
+      // Upload can commit a cut and empty the admitted queue after planning.
+      // Give that new cut a planning pass before declaring refinement exhausted.
+      remainingDetail: this.qualityPlannedVersion !== this.activeBelowVersion ||
+        (this.remainingDetail && (this.admitted.some(({ branch }) => branch.layer.id === layerId) || this.allocator.retiring > 0)),
+    };
+  }
 
   private countOverlaps(): number {
     let overlaps = 0;

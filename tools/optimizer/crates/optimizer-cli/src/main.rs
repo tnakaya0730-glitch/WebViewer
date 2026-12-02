@@ -6,6 +6,9 @@
 //! * Exit codes: 0 success, 1 failure, 2 unsupported/invalid/too large input,
 //!   3 output exists (use `--force`), 130 cancelled (Ctrl-C).
 
+#![cfg_attr(target_os = "wasi", forbid(unsafe_code))]
+
+#[cfg(not(target_os = "wasi"))]
 mod interrupt;
 
 use std::io::{Read, Write};
@@ -14,8 +17,11 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
+#[cfg(feature = "copc")]
 use optimizer_core::copc::{self, CopcOptions, DEFAULT_MEMORY_BUDGET_MB, MIN_MEMORY_BUDGET_MB};
+#[cfg(feature = "sog")]
 use optimizer_core::sog::{self, SogCoarsenMode, SogMode, SogOptions};
+#[cfg(feature = "tiles")]
 use optimizer_core::tiles::TilesOptions;
 use optimizer_core::{
     CancelToken, OptimizeContext, OptimizeProgress, OptimizeReport, OptimizerError, Pipeline, ProgressReporter, Result,
@@ -64,6 +70,7 @@ enum CoarsenArg {
 #[derive(Subcommand)]
 enum Command {
     /// LAS/LAZ (1.2-1.4, PDRF 0-3/6-8) to COPC 1.0 (.copc.laz).
+    #[cfg(feature = "copc")]
     Copc {
         input: PathBuf,
         #[arg(short, long)]
@@ -88,6 +95,7 @@ enum Command {
         common: Common,
     },
     /// 3DGS .ply to SOG v2 (.sog) or Streamed SOG (directory with lod-meta.json).
+    #[cfg(feature = "sog")]
     Sog {
         input: PathBuf,
         #[arg(short, long)]
@@ -99,7 +107,7 @@ enum Command {
         coarsen: CoarsenArg,
         /// SOG conversion memory budget in MiB.
         #[arg(long, default_value_t = sog::DEFAULT_MEMORY_BUDGET_MB,
-            value_parser = clap::value_parser!(u64).range(sog::MIN_MEMORY_BUDGET_MB..=u64::MAX / (1024 * 1024)))]
+            value_parser = clap::value_parser!(u64).range(512..=u64::MAX / (1024 * 1024)))]
         memory_budget_mb: u64,
         /// Parent directory for temporary SOG scratch files.
         #[arg(long)]
@@ -113,10 +121,23 @@ enum Command {
         /// Maximum spherical harmonics palette entries (<= 65535).
         #[arg(long, default_value_t = optimizer_core::sog::MAX_PALETTE)]
         sh_palette: usize,
+        /// Write a fresh streamed directory directly, publishing lod-meta.json last.
+        #[arg(long)]
+        no_atomic_publish: bool,
+        /// Use the browser-specific memory and chunk-size limits.
+        #[arg(long)]
+        browser_budget: bool,
+        /// WASI encoder worker slots.
+        #[arg(long, default_value_t = 0)]
+        external_encoders: usize,
         #[command(flatten)]
         common: Common,
     },
+    /// Encode one serialized Streamed SOG chunk job.
+    #[cfg(feature = "sog")]
+    EncodeChunk { job: PathBuf, outdir: PathBuf },
     /// GLB to 3D Tiles 1.1 (directory with tileset.json).
+    #[cfg(feature = "tiles")]
     Tiles {
         input: PathBuf,
         #[arg(short, long)]
@@ -144,6 +165,7 @@ enum Command {
         header_only: bool,
     },
     /// Pick the pipeline from the input extension (.las/.laz, .ply, .glb).
+    #[cfg(all(feature = "copc", feature = "sog", feature = "tiles"))]
     Auto {
         input: PathBuf,
         #[arg(short, long)]
@@ -157,10 +179,16 @@ impl Command {
     /// Progress format of the command (`inspect` has none).
     fn progress(&self) -> ProgressFormat {
         match self {
-            Command::Copc { common, .. }
-            | Command::Sog { common, .. }
-            | Command::Tiles { common, .. }
-            | Command::Auto { common, .. } => common.progress,
+            #[cfg(feature = "copc")]
+            Command::Copc { common, .. } => common.progress,
+            #[cfg(feature = "sog")]
+            Command::Sog { common, .. } => common.progress,
+            #[cfg(feature = "sog")]
+            Command::EncodeChunk { .. } => ProgressFormat::None,
+            #[cfg(feature = "tiles")]
+            Command::Tiles { common, .. } => common.progress,
+            #[cfg(all(feature = "copc", feature = "sog", feature = "tiles"))]
+            Command::Auto { common, .. } => common.progress,
             Command::Inspect { .. } => ProgressFormat::None,
         }
     }
@@ -187,9 +215,15 @@ fn extension(path: &Path) -> String {
 }
 
 fn run(command: Command, cancel: CancelToken) -> Result<Value> {
-    let legacy_copc_report = matches!(&command,
-        Command::Copc { common, .. } | Command::Auto { common, .. } if !common.json);
+    let legacy_copc_report = match &command {
+        #[cfg(feature = "copc")]
+        Command::Copc { common, .. } => !common.json,
+        #[cfg(all(feature = "copc", feature = "sog", feature = "tiles"))]
+        Command::Auto { common, .. } => !common.json,
+        _ => false,
+    };
     let mut report: OptimizeReport = match command {
+        #[cfg(feature = "copc")]
         Command::Copc { input, output, max_points, memory_budget_mb, temp_dir, hierarchy_page_limit, leaf_points, common } => {
             let options = CopcOptions {
                 max_points,
@@ -201,6 +235,7 @@ fn run(command: Command, cancel: CancelToken) -> Result<Value> {
             };
             copc::convert(&input, &output, &options, &context(Pipeline::Copc, &common, cancel))?
         }
+        #[cfg(feature = "sog")]
         Command::Sog {
             input,
             output,
@@ -211,8 +246,14 @@ fn run(command: Command, cancel: CancelToken) -> Result<Value> {
             min_node_splats,
             max_file_splats,
             sh_palette,
+            no_atomic_publish,
+            browser_budget,
+            external_encoders,
             common,
         } => {
+            if !browser_budget && memory_budget_mb < sog::MIN_MEMORY_BUDGET_MB {
+                return Err(OptimizerError::TooLarge(format!("SOG requires at least {} MiB", sog::MIN_MEMORY_BUDGET_MB)));
+            }
             let mode = if mode == ModeArg::Bundle { SogMode::Bundle } else { SogMode::Streamed };
             let coarsen = match coarsen {
                 CoarsenArg::Merge => SogCoarsenMode::Merge,
@@ -226,14 +267,24 @@ fn run(command: Command, cancel: CancelToken) -> Result<Value> {
                 sh_palette,
                 memory_budget_bytes: memory_budget_mb * 1024 * 1024,
                 temp_dir,
+                no_atomic_publish,
+                browser_budget,
+                external_encoders,
                 ..SogOptions::default()
             };
             optimizer_core::sog::convert(&input, &output, &options, &context(Pipeline::Sog, &common, cancel))?
         }
+        #[cfg(feature = "sog")]
+        Command::EncodeChunk { job, outdir } => {
+            let count = sog::encode_chunk_job(&job, &outdir, &cancel)?;
+            return Ok(json!({ "type": "chunk", "count": count }));
+        }
+        #[cfg(feature = "tiles")]
         Command::Tiles { input, output, max_triangles, simplify_grid, nested, nested_levels, common } => {
             let options = TilesOptions { max_triangles, simplify_grid, nested, nested_levels };
             optimizer_core::tiles::convert(&input, &output, &options, &context(Pipeline::Tiles, &common, cancel))?
         }
+        #[cfg(all(feature = "copc", feature = "sog", feature = "tiles"))]
         Command::Auto { input, output, common } => match extension(&input).as_str() {
             "las" | "laz" => optimizer_core::copc::convert(
                 &input,
@@ -339,7 +390,12 @@ fn inspect(path: &Path) -> Result<Value> {
     }
     let file = std::fs::File::open(path).map_err(|error| OptimizerError::io(path, error))?;
     let mut prefix = Vec::new();
-    file.take(copc::COPC_INFO_END as u64).read_to_end(&mut prefix).map_err(|error| OptimizerError::io(path, error))?;
+    #[cfg(feature = "copc")]
+    let prefix_limit = copc::COPC_INFO_END as u64;
+    #[cfg(not(feature = "copc"))]
+    let prefix_limit = 4;
+    file.take(prefix_limit).read_to_end(&mut prefix).map_err(|error| OptimizerError::io(path, error))?;
+    #[cfg(feature = "copc")]
     if prefix.starts_with(b"LASF") {
         if prefix.len() > 393 && &prefix[377..381] == b"copc" {
             let mut decoded = 0u64;
@@ -386,6 +442,7 @@ fn inspect(path: &Path) -> Result<Value> {
             }),
         ));
     }
+    #[cfg(feature = "tiles")]
     if bytes.starts_with(b"glTF") {
         let (doc, bin) = optimizer_core::tiles::parse_glb(&bytes)?;
         return Ok(summary(
@@ -443,6 +500,7 @@ fn install_test_cancel_hook(_: &CancelToken) {}
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let cancel = CancelToken::new();
+    #[cfg(not(target_os = "wasi"))]
     interrupt::install(cancel.clone());
     install_test_cancel_hook(&cancel);
     let progress = cli.command.progress();

@@ -49,9 +49,19 @@ struct ResolvedPath {
 
 impl ResolvedPath {
     fn new(path: &Path) -> Result<Self> {
-        Self::resolve(path, Path::canonicalize)
+        #[cfg(not(target_os = "wasi"))]
+        return Self::resolve(path, Path::canonicalize);
+        #[cfg(target_os = "wasi")]
+        {
+            if !path.is_absolute() {
+                return Err(OptimizerError::InvalidInput("WASI paths must be absolute".into()));
+            }
+            let normalized = lexical_normalize(path);
+            Ok(Self { path: normalized, existing_components: 0, absolute: path.to_path_buf(), lexical_fallback: true })
+        }
     }
 
+    #[cfg(not(target_os = "wasi"))]
     fn resolve(path: &Path, canonicalize: impl Fn(&Path) -> io::Result<PathBuf>) -> Result<Self> {
         let from_io = |error| OptimizerError::io(path, error);
         let absolute = std::path::absolute(path).map_err(from_io)?;
@@ -178,7 +188,11 @@ fn sibling(path: &Path, suffix: &str) -> PathBuf {
 fn staging_path(path: &Path, kind: &str) -> PathBuf {
     static SEQUENCE: AtomicU64 = AtomicU64::new(0);
     let seq = SEQUENCE.fetch_add(1, Ordering::Relaxed);
-    sibling(path, &format!(".{kind}-{}-{seq}", std::process::id()))
+    #[cfg(not(target_os = "wasi"))]
+    let pid = std::process::id();
+    #[cfg(target_os = "wasi")]
+    let pid = 0;
+    sibling(path, &format!(".{kind}-{pid}-{seq}"))
 }
 
 fn remove_any(path: &Path) -> io::Result<()> {
@@ -197,8 +211,14 @@ fn ensure_parent(path: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(not(target_os = "wasi"))]
 fn rename(from: &Path, to: &Path) -> io::Result<()> {
     retry_io(|| fs::rename(from, to))
+}
+
+#[cfg(target_os = "wasi")]
+fn rename(_: &Path, _: &Path) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
 }
 
 /// Moves `partial` to `target`, replacing an existing `target` (only with `force`) through
@@ -311,12 +331,19 @@ impl Drop for PartialFile {
 }
 
 /// Owns a unique scratch directory without a commit operation.
+#[cfg(any(feature = "copc", feature = "sog"))]
 pub(crate) struct ScratchDir {
     path: PathBuf,
     files: AtomicU64,
 }
 
+#[cfg(any(feature = "copc", feature = "sog"))]
 impl ScratchDir {
+    #[cfg(all(feature = "sog", any(target_os = "wasi", test)))]
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
     pub(crate) fn new(output: &Path, temp_dir: Option<&Path>) -> Result<Self> {
         let base = temp_dir.map_or_else(|| output.to_path_buf(), |dir| dir.join("webviewer-opt"));
         ensure_parent(&base)?;
@@ -346,7 +373,7 @@ impl ScratchDir {
             options.custom_flags(0x0400_0000).attributes(0x0000_0100); // DELETE_ON_CLOSE, TEMPORARY
         }
         let mut file = options.open(&path).map_err(|error| OptimizerError::io(&path, error))?;
-        #[cfg(unix)]
+        #[cfg(any(unix, target_os = "wasi"))]
         fs::remove_file(&path).map_err(|error| OptimizerError::io(&path, error))?;
         file.set_len(expected_bytes).map_err(|error| OptimizerError::io(&path, error))?;
         file.rewind().map_err(|error| OptimizerError::io(&path, error))?;
@@ -354,6 +381,7 @@ impl ScratchDir {
     }
 }
 
+#[cfg(any(feature = "copc", feature = "sog"))]
 impl Drop for ScratchDir {
     fn drop(&mut self) {
         let _ = remove_any(&self.path);
@@ -366,6 +394,7 @@ pub struct PartialDir {
     partial: PathBuf,
     force: bool,
     keep: bool,
+    direct: bool,
 }
 
 impl PartialDir {
@@ -376,7 +405,16 @@ impl PartialDir {
         let partial = staging_path(target, "partial");
         remove_any(&partial).map_err(|e| OptimizerError::io(&partial, e))?;
         fs::create_dir_all(&partial).map_err(|e| OptimizerError::io(&partial, e))?;
-        Ok(Self { target: target.to_path_buf(), partial, force, keep: false })
+        Ok(Self { target: target.to_path_buf(), partial, force, keep: false, direct: false })
+    }
+
+    /// Writes into a fresh output directory. The caller publishes its manifest last.
+    #[cfg(feature = "sog")]
+    pub(crate) fn direct(target: &Path) -> Result<Self> {
+        check_output(target, false)?;
+        ensure_parent(target)?;
+        fs::create_dir(target).map_err(|error| OptimizerError::io(target, error))?;
+        Ok(Self { target: target.to_path_buf(), partial: target.to_path_buf(), force: false, keep: false, direct: true })
     }
 
     /// Staging directory.
@@ -390,6 +428,7 @@ impl PartialDir {
     }
 
     /// Writes a staged file while the conversion is active.
+    #[cfg(feature = "sog")]
     pub(crate) fn write_cancellable(&self, relative: &str, bytes: &[u8], cancel: &CancelToken) -> Result<()> {
         self.write_checked(relative, bytes, Some(cancel))
     }
@@ -427,7 +466,9 @@ impl PartialDir {
 
     fn commit_with(mut self, rename: impl FnMut(&Path, &Path) -> io::Result<()>) -> Result<PathBuf> {
         self.keep = true;
-        swap_into_place(&self.partial, &self.target, self.force, rename)?;
+        if !self.direct {
+            swap_into_place(&self.partial, &self.target, self.force, rename)?;
+        }
         Ok(self.target.clone())
     }
 }

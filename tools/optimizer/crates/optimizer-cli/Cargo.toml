@@ -11,8 +11,14 @@ description = "webviewer-opt command line front end."
 name = "webviewer-opt"
 path = "src/main.rs"
 
+[features]
+default = ["copc", "sog", "tiles"]
+copc = ["optimizer-core/parallel-laz"]
+sog = ["optimizer-core/sog"]
+tiles = ["optimizer-core/tiles"]
+
 [dependencies]
-optimizer-core = { workspace = true, features = ["parallel-laz"] }
+optimizer-core.workspace = true
 clap.workspace = true
 serde_json.workspace = true
 

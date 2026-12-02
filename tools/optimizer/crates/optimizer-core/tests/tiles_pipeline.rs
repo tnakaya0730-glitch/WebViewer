@@ -1,3 +1,5 @@
+#![cfg(feature = "tiles")]
+
 mod common;
 
 use std::collections::{BTreeMap, BTreeSet};

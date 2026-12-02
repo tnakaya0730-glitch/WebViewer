@@ -1,3 +1,5 @@
+#![cfg(feature = "sog")]
+
 mod common;
 
 use std::collections::BTreeMap;

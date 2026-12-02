@@ -26,7 +26,7 @@ async function receive(message: HostToWorker): Promise<void> {
         commandResult: (event) => endpoint.postMessage({ type: 'commandResult', event }),
         cameraAnimationEnd: (event) => endpoint.postMessage({ type: 'cameraAnimationEnd', event }),
         capabilities: (capabilities) => endpoint.postMessage({ type: 'capabilities', capabilities }),
-      }, message.sortPort, message.decodePorts, message.assetBaseUrl);
+      }, message.sortPort, message.decodePorts, message.assetBaseUrl, undefined, message.opfsSessionId);
       await engine.initialize(new OffscreenCanvas(1, 1));
       endpoint.postMessage({ type: 'ready', capabilities: engine.capabilities });
       break;

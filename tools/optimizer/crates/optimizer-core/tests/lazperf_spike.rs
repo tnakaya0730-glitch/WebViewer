@@ -1,3 +1,5 @@
+#![cfg(feature = "copc")]
+
 //! Mandatory spike gate: LAZ v3 layered chunks written by the Rust `laz` crate for
 //! PDRF 6/7/8 (with and without Extra Bytes) must decode byte-identically in the
 //! `laz-perf@0.0.7` WASM `ChunkDecoder` the WebViewer runtime ships.

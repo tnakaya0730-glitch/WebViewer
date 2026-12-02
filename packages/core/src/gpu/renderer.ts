@@ -6,7 +6,8 @@ import { TimestampRing } from '../metrics/timestampRing';
 import { FrameContext, passBit, passNames } from './frameContext';
 import { SplatPipeline } from '../splat/splatPipeline';
 import { createSortWorker } from '../splat/sortWorkerClient';
-import { fixedSplatCount, SUB_PAGE_ELEMENTS } from '../splat/subPageAllocator';
+import { fixedSplatCount, streamingSplatAllocationBytes, streamingSplatPageCapacity, SUB_PAGE_ELEMENTS } from '../splat/subPageAllocator';
+import { plyUpgradeQualityReady, staticShareSplats } from '../splat/plyUpgradePlan';
 import { PAGE_ELEMENTS } from './arenaAllocator';
 import { isSplatScene, type SplatDataset } from '../splat/syntheticSplats';
 import {
@@ -269,7 +270,8 @@ export class Renderer {
   }
 
   async prepareReplacement(layer: SplatRenderLayer | StreamLayer, state: LayerState, settings: ViewerSettings, signal: AbortSignal,
-    error: (error: unknown) => void, warning: (message: string) => void, truncated: (value: boolean) => void): Promise<void> {
+    error: (error: unknown) => void, warning: (message: string) => void, truncated: (value: boolean) => void,
+    previewLayers?: readonly SplatRenderLayer[]): Promise<void> {
     if ('root' in layer.dataset || 'children' in layer.dataset) {
       const featureBytes = this.geometryActive && this.splats?.streamingMode ? this.streaming?.featureBudgetBytes : undefined;
       const budget = featureBytes === undefined ? settings.vramBudgetMb : this.streaming!.budgetMb;
@@ -284,11 +286,26 @@ export class Renderer {
       streaming.prepareStage(layer as StreamLayer, state, error, warning);
       return;
     }
-    const source = [layer as SplatRenderLayer];
-    const budget = this.splatArenaBudget(settings, source);
-    const replacement = source[0]!;
-    const streaming = isStreamedSplatLayer(replacement);
+    const source = previewLayers ?? [layer as SplatRenderLayer];
+    const budget = this.splatPipelineBudget(settings, source);
+    const streaming = this.usesStreamedSplats(source);
     const plannedPages = this.replacementPlan(settings, source)?.splatPages;
+    let residentLimit = replacementSplatCapacity(source, budget, streaming);
+    if (previewLayers) {
+      const liveBytes = this.tracker.bytes;
+      const available = vramBudgetUsage(liveBytes, settings.vramBudgetMb).vramBudgetBytes - liveBytes;
+      let chunks = 0, staticCount = 0;
+      for (const entry of source) if (!isStreamedSplatLayer(entry)) {
+        chunks += entry.dataset.chunks.length;
+        staticCount += entry.dataset.count;
+      }
+      let pages = Math.min(plannedPages ?? Infinity, streamingSplatPageCapacity(residentLimit!, this.device.limits));
+      while (pages > 0 && streamingSplatAllocationBytes(pages, chunks) > available) pages--;
+      if (pages < 1 || staticCount > staticShareSplats(pages)) {
+        throw new SceneAssetError('too_large', 'The full PLY upgrade cannot coexist with the current preview and other layers within the VRAM budget.');
+      }
+      residentLimit = Math.min(residentLimit!, pages * PAGE_ELEMENTS);
+    }
     const tracker = this.tracker.fork();
     const sort = this.sortPort && !streaming ? createSortWorker() : null;
     const staged: StagedSplat = { tracker, sort };
@@ -298,18 +315,22 @@ export class Renderer {
       (owner, cause) => {
         if (this.stagedSplat === staged) error(cause);
         else this.streamServices?.error(owner.dataset.name, cause, owner);
-      }, undefined, replacementSplatCapacity(source, budget, streaming), plannedPages);
+      }, undefined, residentLimit, plannedPages);
     if (signal.aborted) {
       pipeline.dispose();
       return;
     }
     staged.pipeline = pipeline;
-    await pipeline.prepareStatic(settings, source, (_id, value) => truncated(value));
+    const donors = previewLayers && this.splats ? [this.splats] : undefined;
+    await pipeline.prepareStatic(settings, source, (id, value) => { if (id === layer.id) truncated(value); },
+      donors, previewLayers ? layer.id : undefined);
+    if (previewLayers) pipeline.stageReplacementQuality(layer.id);
   }
 
   advanceReplacement(layer: SplatRenderLayer | StreamLayer, state: LayerState, camera: Camera64,
     settings: ViewerSettings, width: number, height: number, now: number,
-    error: (error: unknown) => void, warning: (message: string) => void): boolean {
+    error: (error: unknown) => void, warning: (message: string) => void,
+    preview?: { count: number; states: ReadonlyMap<number, LayerState>; deadlineReached: boolean }): boolean {
     if (state.kind !== 'splats') {
       const streaming = this.stagingOnlyStreaming ?? this.streaming!;
       streaming.prepareStage(layer as StreamLayer, state, error, warning);
@@ -318,10 +339,14 @@ export class Renderer {
     }
     const pipeline = this.stagedSplat?.pipeline;
     if (!pipeline) return false;
-    const states = new Map([[layer.layerSlot, state]]);
+    const states = preview?.states ?? new Map([[layer.layerSlot, state]]);
     this.stagingUploadBytes = pipeline.uploadStreamingPages(camera, width, height, UPLOAD_BYTES_PER_FRAME / 4, states);
     this.warmSplats(pipeline, camera, settings, width, height, now, states);
-    return pipeline.hasLayerContent(layer.id, layer.layerSlot, { camera, aspect: width / height });
+    if (!pipeline.hasLayerContent(layer.id, layer.layerSlot, { camera, aspect: width / height })) return false;
+    const quality = preview && pipeline.replacementQuality(layer.id);
+    if (quality && !preview.deadlineReached && !plyUpgradeQualityReady(preview.count, quality)) return false;
+    if (quality) pipeline.retainReplacementQuality(camera);
+    return true;
   }
 
   private warmSplats(pipeline: SplatPipeline, camera: Camera64, settings: ViewerSettings,
@@ -351,7 +376,7 @@ export class Renderer {
     const combined: StagedSplat = { tracker, sort };
     this.combinedSplat = combined;
     const donors = [this.stagedSplat?.pipeline, this.splats].filter((pipeline): pipeline is SplatPipeline => !!pipeline);
-    const budget = this.splatArenaBudget(settings, loaded);
+    const budget = this.splatPipelineBudget(settings, loaded);
     const plannedPages = this.replacementPlan(settings, loaded)?.splatPages;
     const pipeline = await SplatPipeline.create(this.device, tracker, colorFormat, depth.format, [],
       sort?.port ?? null, this.shareSortBuffers, this.onCpuSortReady, budget, streaming,
@@ -459,6 +484,12 @@ export class Renderer {
     return this.tracker.bytes;
   }
 
+  get staticSplatPlanningState(): { trackerBytes: number; splatPipelineBytes: number; limits: GPUSupportedLimits;
+    activeStreamingPages?: number; arenaPages?: number; shPages?: number } {
+    return { trackerBytes: this.tracker.bytes, splatPipelineBytes: this.ownedSplat?.tracker.bytes ?? 0,
+      limits: this.device.limits, ...this.splats?.filePlanningCapacity };
+  }
+
   isPrepared(width: number, height: number, settings: ViewerSettings, loaded: SplatDataset | readonly SplatRenderLayer[] | null, assets = noSceneAssets): boolean {
     if (this.targets?.width !== width || this.targets.height !== height || this.needsInstances(settings, assets)) return false;
     const geometry = usesStreaming(settings, assets);
@@ -466,7 +497,7 @@ export class Renderer {
     return this.geometryActive === geometry &&
       (!geometry || this.geometryMatches(this.streaming, plan?.geometryBudgetMb ?? settings.vramBudgetMb, plan?.aggregate?.featureBytes)) &&
       (!this.usesSplats(settings, loaded) ? (Array.isArray(loaded) ? this.splats === null : !this.splats?.streamingMode) :
-        (this.splats?.arenaBudgetMb === this.splatArenaBudget(settings, loaded) &&
+        (this.splats?.arenaBudgetMb === this.splatPipelineBudget(settings, loaded) &&
         this.splats.streamingMode === this.usesStreamedSplats(loaded) &&
         this.splats.plannedStreamingPages === plan?.splatPages &&
         this.splats.isPrepared(settings, loaded)));
@@ -474,6 +505,13 @@ export class Renderer {
 
   private usesSplats(settings: ViewerSettings, loaded: SplatDataset | readonly SplatRenderLayer[] | null): boolean {
     return Array.isArray(loaded) ? loaded.length > 0 : isSplatScene(settings.scene);
+  }
+
+  private splatPipelineBudget(settings: ViewerSettings, loaded: SplatDataset | readonly SplatRenderLayer[] | null): number | null {
+    // A planned PLY already has its resident count, including when loaded through the legacy file picker.
+    if (Array.isArray(loaded) && !this.usesStreamedSplats(loaded) && (loaded as readonly SplatRenderLayer[]).some(
+      ({ dataset }) => 'pageChunks' in dataset && dataset.sourceSplatCount !== undefined)) return null;
+    return this.splatArenaBudget(settings, loaded);
   }
 
   private splatArenaBudget(settings: ViewerSettings, loaded: SplatDataset | readonly SplatRenderLayer[] | null): number | null {
@@ -571,7 +609,7 @@ export class Renderer {
     const geometryBudget = plan?.geometryBudgetMb ?? settings.vramBudgetMb;
     const featureBytes = plan?.aggregate?.featureBytes;
     const splats = this.usesSplats(settings, loaded);
-    const arenaBudget = this.splatArenaBudget(settings, loaded);
+    const arenaBudget = this.splatPipelineBudget(settings, loaded);
     const streaming = this.usesStreamedSplats(loaded);
     if (geometry && this.streaming && !this.geometryMatches(this.streaming, geometryBudget, featureBytes)) {
       const prior = this.streaming;

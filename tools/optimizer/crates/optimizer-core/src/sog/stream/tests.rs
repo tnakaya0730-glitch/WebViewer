@@ -270,6 +270,51 @@ fn memory_plan_observes_floors_and_default_leaf_refinement_capacity() {
 }
 
 #[test]
+fn browser_budgets_and_external_slots_are_independent_of_native_rayon() {
+    use super::super::memory::MIB;
+    let options = SogOptions { browser_budget: true, memory_budget_bytes: 512 * MIB, ..SogOptions::default() };
+    for coefficients in [0, 3, 8] {
+        assert!(SogMemoryPlan::new(&options, coefficients, 1).is_ok());
+    }
+    assert!(SogMemoryPlan::new(&options, 15, 1).is_err());
+    let options = SogOptions { memory_budget_bytes: 768 * MIB, external_encoders: 4, ..options };
+    let plan = SogMemoryPlan::new(&options, 15, 1).unwrap();
+    assert_eq!(plan.max_file_splats, 65_536);
+    assert_eq!(plan.sh_palette, 16_384);
+    assert_eq!(plan.encode_slots, 4);
+    assert_eq!(
+        SogMemoryPlan::new(&SogOptions { external_encoders: 1, ..options }, 15, 1).unwrap().bucket_ram_cap,
+        plan.bucket_ram_cap
+    );
+}
+
+#[test]
+fn direct_publish_exposes_the_manifest_only_after_all_chunks() {
+    use std::sync::Arc;
+    let dir = TestDir::new();
+    let input = dir.path().join("source.ply");
+    let output = dir.path().join("direct");
+    std::fs::write(&input, write_ply(&fixture(3))).unwrap();
+    let inspected = output.clone();
+    let ctx = OptimizeContext {
+        progress: crate::ProgressReporter::new(
+            crate::Pipeline::Sog,
+            Arc::new(move |event: &crate::OptimizeProgress| {
+                if event.stage == Stage::Write && event.done == 0 {
+                    assert!(inspected.read_dir().unwrap().next().is_some());
+                    assert!(!inspected.join("lod-meta.json").exists());
+                }
+            }),
+        ),
+        ..OptimizeContext::new(crate::Pipeline::Sog)
+    };
+    let options = SogOptions { no_atomic_publish: true, mode: SogMode::Streamed, ..test_options() };
+    crate::sog::convert(&input, &output, &options, &ctx).unwrap();
+    assert!(output.join("lod-meta.json").is_file());
+    assert!(crate::sog::convert(&input, &output, &options, &ctx).is_err());
+}
+
+#[test]
 fn memory_plan_caps_nodes_to_effective_chunk_size() {
     use super::super::memory::MIB;
 

@@ -8,6 +8,7 @@ import { dispatchCommand } from './commands';
 
 interface ViewportProps {
   options: UrlOptions;
+  opfsSessionId?: string;
   onReady: (viewer: ViewerController) => void;
   onError: (message: string) => void;
   mode: ToolMode;
@@ -19,7 +20,7 @@ const NON_TEXT_INPUT_TYPES = new Set(['range', 'checkbox', 'radio', 'button', 's
 
 type GestureAction = { type: string; dx?: number; dy?: number; delta?: number; midX?: number; midY?: number; x?: number; y?: number; pointerType?: string };
 
-export function Viewport({ options, onReady, onError, mode, onPick }: ViewportProps) {
+export function Viewport({ options, opfsSessionId, onReady, onError, mode, onPick }: ViewportProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const modeRef = useRef(mode);
   const onPickRef = useRef(onPick);
@@ -126,6 +127,7 @@ export function Viewport({ options, onReady, onError, mode, onPick }: ViewportPr
 
     void createViewer({
       canvas,
+      opfsSessionId,
       hostMode: options.host,
       limitsMode: options.limits,
       powerPreference: options.power,
@@ -305,7 +307,7 @@ export function Viewport({ options, onReady, onError, mode, onPick }: ViewportPr
       document.removeEventListener('visibilitychange', onVisibilityChange);
       viewer?.dispose();
     };
-  }, [options, onReady, onError]);
+  }, [options, opfsSessionId, onReady, onError]);
 
   return <>
     <canvas ref={canvasRef} className="viewport-canvas" aria-label="WebGPU 3D viewer" />

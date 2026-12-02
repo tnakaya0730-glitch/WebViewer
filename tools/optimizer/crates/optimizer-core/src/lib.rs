@@ -11,10 +11,13 @@
 #![forbid(unsafe_code)]
 
 pub mod atomic;
+#[cfg(feature = "copc")]
 pub mod copc;
 pub mod error;
 pub mod inspect;
+#[cfg(feature = "sog")]
 pub mod sog;
+#[cfg(feature = "tiles")]
 pub mod tiles;
 pub mod zip_store;
 
@@ -236,6 +239,7 @@ pub fn output_size(path: &Path) -> u64 {
     }
 }
 
+#[cfg(feature = "tiles")]
 pub(crate) fn read_input(path: &Path) -> Result<Vec<u8>> {
     std::fs::read(path).map_err(|error| OptimizerError::io(path, error))
 }

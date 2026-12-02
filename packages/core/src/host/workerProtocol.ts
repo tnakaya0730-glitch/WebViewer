@@ -3,7 +3,8 @@ import type { AssetLoadEvent, CameraStateSnapshot, CameraAnimationEndEvent, Comm
 import type { DeviceOptions } from '../gpu/device';
 
 export type HostToWorker =
-  | { type: 'boot'; options: DeviceOptions; settings: ViewerSettings; sortPort: MessagePort | null; decodePorts: MessagePort[]; assetBaseUrl: string }
+  | { type: 'boot'; options: DeviceOptions; settings: ViewerSettings; sortPort: MessagePort | null; decodePorts: MessagePort[];
+    assetBaseUrl: string; opfsSessionId?: string }
   | { type: 'attach'; canvas: OffscreenCanvas }
   | { type: 'command'; command: ViewerCommand }
   | { type: 'visibility'; visible: boolean }

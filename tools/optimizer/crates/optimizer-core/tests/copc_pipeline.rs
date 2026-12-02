@@ -1,3 +1,5 @@
+#![cfg(feature = "copc")]
+
 mod common;
 
 use std::collections::{BTreeMap, HashSet};

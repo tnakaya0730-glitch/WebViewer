@@ -30,12 +30,14 @@ interface ControlPanelProps {
   onOpenDesktopFile?: () => void;
   onOptimizeDesktopLayer?: (layerId: string) => void;
   onCancelDesktopJob?: (key: string) => void;
+  onPlyFile?: (file: File) => void;
+  onPlySource?: React.ComponentProps<typeof LayersPanel>['onPlySource'];
 }
 type SettingsPatch = Partial<ViewerSettings>;
 const scenes: SceneMode[] = ['points', 'boxes', 'jitter', 'zfight', 'splats', 'splats_occluded', 'point_octree', 'city_hlod', 'integrated'];
 const scales = [0.5, 0.67, 0.75, 1];
 
-export const ControlPanel = memo(function ControlPanel({ viewer, options, benchmarkResult, running, onStartBenchmark, onCancelBenchmark, assetEvent, loadedAssetName, onClearAsset, mode, onModeChange, pickResult, layers, annotations, measurements, bookmarks, desktopEnabled = false, desktopJobs = [], optimizableLayerIds = [], onOpenDesktopFile, onOptimizeDesktopLayer, onCancelDesktopJob }: ControlPanelProps) {
+export const ControlPanel = memo(function ControlPanel({ viewer, options, benchmarkResult, running, onStartBenchmark, onCancelBenchmark, assetEvent, loadedAssetName, onClearAsset, mode, onModeChange, pickResult, layers, annotations, measurements, bookmarks, desktopEnabled = false, desktopJobs = [], optimizableLayerIds = [], onOpenDesktopFile, onOptimizeDesktopLayer, onCancelDesktopJob, onPlyFile, onPlySource }: ControlPanelProps) {
   const [open, setOpen] = useState(true);
   const [tab, setTab] = useState<'Bench' | 'Layers' | 'Inspect'>('Bench');
   const [settings, setSettings] = useState(() => viewer.getSettings());
@@ -110,7 +112,16 @@ export const ControlPanel = memo(function ControlPanel({ viewer, options, benchm
         <label>Sort key bits<select value={settings.splatSortKeyBits} onChange={(event) => update({ splatSortKeyBits: Number(event.target.value) as ViewerSettings['splatSortKeyBits'] })}><option value={16}>16-bit</option><option value={24}>24-bit</option><option value={32}>32-bit</option></select></label>
         <label>SH degree<select value={settings.splatShDegree} onChange={(event) => update({ splatShDegree: Number(event.target.value) as ViewerSettings['splatShDegree'] })}><option value={0}>SH0 (fast)</option><option value={3}>SH3 (view-dep)</option></select></label>
         <label>Sort throttle<select value={settings.splatSortThrottleHz} onChange={(event) => update({ splatSortThrottleHz: Number(event.target.value) as ViewerSettings['splatSortThrottleHz'] })}><option value={0}>Off (every frame)</option><option value={30}>30 Hz (interacting)</option></select></label>
-        <label className="file-picker">Load .ply / .spz<input type="file" accept=".ply,.spz" onChange={(event) => { const file = event.target.files?.[0]; if (file) { update({ scene: 'splats' }); dispatchWithId(viewer, { type: 'loadSplatFile', name: file.name, file }); setSettings(viewer.getSettings()); } event.currentTarget.value = ''; }}/></label>
+        <label className="file-picker">Load .ply / .spz<input type="file" accept=".ply,.spz" onChange={(event) => {
+          const file = event.target.files?.[0];
+          if (file && onPlyFile && /\.ply$/i.test(file.name)) onPlyFile(file);
+          else if (file) {
+            update({ scene: 'splats' });
+            dispatchWithId(viewer, { type: 'loadSplatFile', name: file.name, file });
+            setSettings(viewer.getSettings());
+          }
+          event.currentTarget.value = '';
+        }}/></label>
         {loadedAssetName && <div className="asset-loaded"><span>{loadedAssetName}</span><button onClick={() => { dispatchWithId(viewer, { type: 'clearLoadedSplat' }); setSettings(viewer.getSettings()); onClearAsset?.(); }}>Clear asset</button></div>}
       </section>
       {['point_octree', 'city_hlod', 'integrated'].includes(currentScene) && <section className="streaming-controls active" aria-label="Streaming and EDL">
@@ -147,7 +158,7 @@ export const ControlPanel = memo(function ControlPanel({ viewer, options, benchm
         {running && <p className="submetric">Benchmark running...</p>}
         {benchmarkResult && <><p className="result-summary">p50 {benchmarkResult.frameTimeMs.p50.toFixed(2)} ms | p95 {benchmarkResult.frameTimeMs.p95.toFixed(2)} ms | p99 {benchmarkResult.frameTimeMs.p99.toFixed(2)} ms<br/>long tasks {benchmarkResult.longTaskSupported ? benchmarkResult.longTaskCount : 'N/A'} | hidden {benchmarkResult.hiddenDuringRun ? 'yes' : 'no'} | heap {benchmarkResult.jsHeapBytes === null ? 'N/A' : `${(benchmarkResult.jsHeapBytes / 1_048_576).toFixed(1)} MB`}<br/>{benchmarkResult.totalFrames.toLocaleString()} frames</p>{benchmarkBudget && <p className="result-summary">Budget point occupancy max {(benchmarkBudget.pointOccupancyMax * 100).toFixed(1)}% | mesh draws max {benchmarkBudget.meshDrawCallsMax} | LRU evictions {benchmarkBudget.lruEvictionsTotal} | bundle reuse {(benchmarkBudget.bundleReuseRatio * 100).toFixed(1)}%</p>}{benchmarkResult.splat && <p className="result-summary">Splat {benchmarkResult.splat.sortBackend.toUpperCase()} order p50 {benchmarkResult.splat.orderMsP50 === null ? 'N/A' : `${benchmarkResult.splat.orderMsP50.toFixed(2)} ms`} | sort p50 {benchmarkResult.splat.sortMsP50 === null ? 'N/A' : `${benchmarkResult.splat.sortMsP50.toFixed(2)} ms`} | overdraw p50 {benchmarkResult.splat.overdrawRatioP50.toFixed(2)}x | sorts/sec {benchmarkResult.splat.sortsPerSec.toFixed(1)}</p>}<button className="download-result" onClick={downloadResult}>Download benchmark JSON</button></>}
       </div>
-    </div>}{tab === 'Layers' && <LayersPanel layers={layers} viewer={viewer} desktopEnabled={desktopEnabled} desktopJobs={desktopJobs} optimizableLayerIds={optimizableLayerIds} onOpenDesktopFile={onOpenDesktopFile} onOptimizeDesktopLayer={onOptimizeDesktopLayer} onCancelDesktopJob={onCancelDesktopJob}/>}{tab === 'Inspect' && <InspectPanel viewer={viewer} annotations={annotations} measurements={measurements} bookmarks={bookmarks} mode={mode} onModeChange={onModeChange} pickResult={pickResult}/>}</>}
+    </div>}{tab === 'Layers' && <LayersPanel layers={layers} viewer={viewer} desktopEnabled={desktopEnabled} desktopJobs={desktopJobs} optimizableLayerIds={optimizableLayerIds} onOpenDesktopFile={onOpenDesktopFile} onOptimizeDesktopLayer={onOptimizeDesktopLayer} onCancelDesktopJob={onCancelDesktopJob} onPlySource={onPlySource}/>}{tab === 'Inspect' && <InspectPanel viewer={viewer} annotations={annotations} measurements={measurements} bookmarks={bookmarks} mode={mode} onModeChange={onModeChange} pickResult={pickResult}/>}</>}
   </aside>;
 });
 function Slider({ label, value, min, max, step, format, onChange, onCommit, disabled = false }: { label: string; value: number; min: number; max: number; step: number; format: (value: number) => string; onChange: (value: number) => void; onCommit?: (value?: number) => void; disabled?: boolean }) {

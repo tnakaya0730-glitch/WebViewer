@@ -34,6 +34,7 @@ export interface ViewerInitOptions {
   initialTileSsePx?: number;
   lazDecoder?: LazChunkDecoder;
   continuous?: boolean;
+  opfsSessionId?: string;
 }
 
 interface SharedViewer {
@@ -299,12 +300,13 @@ async function startHost(options: ViewerInitOptions, settings: ViewerSettings, e
   };
   if (requested === 'worker' && !options.lazDecoder && typeof Worker !== 'undefined' && typeof OffscreenCanvas !== 'undefined'
     && typeof options.canvas.transferControlToOffscreen === 'function') {
-    const host = await startWorker(options.canvas, { ...deviceOptions, hostModeActual: 'worker' }, settings, events);
+    const host = await startWorker(options.canvas, { ...deviceOptions, hostModeActual: 'worker' }, settings, events, options.opfsSessionId);
     if (host) return host;
   }
   const sort = createSortWorker();
   const decode = createDecodeWorkers();
-  const host = new RenderEngine(deviceOptions, settings, events, sort?.port ?? null, decode.ports, document.baseURI, options.lazDecoder);
+  const host = new RenderEngine(deviceOptions, settings, events, sort?.port ?? null, decode.ports, document.baseURI,
+    options.lazDecoder, options.opfsSessionId);
   const stopVisibility = observeRenderVisibility(options.canvas, (visible) => host.setRenderVisible(visible));
   try {
     host.attach(options.canvas);
@@ -404,6 +406,7 @@ function createDecodeWorkers() {
 
 async function startWorker(
   canvas: HTMLCanvasElement, options: DeviceOptions, settings: ViewerSettings, events: HostEvents,
+  opfsSessionId?: string,
 ): Promise<RenderHost | null> {
   let transferred = false;
   let worker: Worker | null = null;
@@ -419,7 +422,7 @@ async function startWorker(
     const sortPort = sort?.port ?? null;
     const send = (message: HostToWorker, transfer?: Transferable[]) => thread.postMessage(message, transfer ?? []);
     const ready = await waitForWorker(thread, 'ready', () =>
-      send({ type: 'boot', options, settings, sortPort, decodePorts, assetBaseUrl: document.baseURI },
+      send({ type: 'boot', options, settings, sortPort, decodePorts, assetBaseUrl: document.baseURI, opfsSessionId },
         sortPort ? [sortPort, ...decodePorts] : decodePorts));
     let capabilities = ready.capabilities;
     report = capabilities;

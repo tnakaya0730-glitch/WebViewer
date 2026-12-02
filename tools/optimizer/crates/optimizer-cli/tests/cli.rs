@@ -1,6 +1,9 @@
+#![cfg(any(feature = "copc", feature = "sog", feature = "tiles"))]
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+#[cfg(feature = "sog")]
 use optimizer_core::sog::{Splats, write_ply};
 use serde_json::Value;
 
@@ -16,6 +19,7 @@ fn scratch(name: &str) -> PathBuf {
 }
 
 /// Minimal LAS 1.4 PDRF 7 file with `n` points on a spiral.
+#[cfg(feature = "copc")]
 fn las(n: usize) -> Vec<u8> {
     let mut h = vec![0u8; 375];
     h[0..4].copy_from_slice(b"LASF");
@@ -42,6 +46,7 @@ fn las(n: usize) -> Vec<u8> {
     h
 }
 
+#[cfg(feature = "sog")]
 fn ply(n: usize) -> Vec<u8> {
     let mut s = Splats::default();
     for i in 0..n {
@@ -65,6 +70,7 @@ fn run(args: &[&str], dir: &Path) -> Output {
 }
 
 #[test]
+#[cfg(feature = "copc")]
 fn copc_reports_json_and_streams_ndjson_progress() {
     let dir = scratch("copc");
     std::fs::write(dir.join("in.las"), las(30_000)).unwrap();
@@ -113,6 +119,7 @@ fn copc_reports_json_and_streams_ndjson_progress() {
 }
 
 #[test]
+#[cfg(feature = "copc")]
 fn inspect_follows_child_hierarchy_pages() {
     let dir = scratch("multipage");
     std::fs::write(dir.join("in.las"), las(45_000)).unwrap();
@@ -151,6 +158,7 @@ fn inspect_follows_child_hierarchy_pages() {
 }
 
 #[test]
+#[cfg(feature = "sog")]
 fn cancellation_exits_130_and_removes_partial_outputs() {
     let dir = scratch("cancel");
     std::fs::write(dir.join("in.ply"), ply(20_000)).unwrap();
@@ -191,6 +199,7 @@ fn cancellation_exits_130_and_removes_partial_outputs() {
 }
 
 #[test]
+#[cfg(all(feature = "copc", feature = "sog", feature = "tiles"))]
 fn sog_auto_inspect_and_errors() {
     let dir = scratch("sog");
     std::fs::write(dir.join("in.ply"), ply(2_000)).unwrap();
@@ -227,6 +236,7 @@ fn sog_auto_inspect_and_errors() {
 }
 
 #[test]
+#[cfg(feature = "sog")]
 fn ply_inspect_reports_declared_sh_bands_without_decoding_vertices() {
     let dir = scratch("inspect-ply");
     let splats = Splats {
@@ -262,9 +272,13 @@ fn conversions_reject_overlapping_paths_before_staging() {
     std::fs::create_dir(dir.join("Cache")).unwrap();
     std::fs::create_dir(dir.join("Cache/v1.partial-desktop")).unwrap();
     let pipelines = [
+        #[cfg(feature = "sog")]
         ("sog", "source.ply", ply(32), vec!["--mode", "bundle"]),
+        #[cfg(feature = "sog")]
         ("sog", "streamed.ply", ply(32), vec!["--mode", "streamed"]),
+        #[cfg(feature = "copc")]
         ("copc", "source.las", las(32), vec!["--hierarchy-page-limit", "8"]),
+        #[cfg(feature = "tiles")]
         ("tiles", "source.glb", b"input must not be opened".to_vec(), vec![]),
     ];
     for (pipeline, name, bytes, options) in pipelines {
