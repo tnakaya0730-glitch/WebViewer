@@ -234,7 +234,7 @@ fn asymmetric_sh_records_preserve_channel_major_order_with_and_without_mass() {
         let mut bytes = [0; super::super::spill::MAX_RECORD_BYTES];
         let mut decoded = record;
         src.record(5, &mut record);
-        let mass = [0.053, 0.061];
+        let mass = [0.053, 0.061, 0.072];
         for value in [None, Some(mass)] {
             let packed = codec.pack(&record, value, &mut bytes);
             assert_eq!(codec.unpack(packed, &mut decoded), value.unwrap_or_default());
@@ -403,21 +403,123 @@ fn per_level_limits_flush_only_the_triggering_chunk() {
         open: BTreeMap::new(),
         per_level: BTreeMap::new(),
         names: Vec::new(),
+        means: Vec::new(),
         bytes: 0,
         schedule: &mut schedule,
         plan: &plan,
         min_node_splats: options.min_node_splats,
     };
-    packer.add(0, &points(12), ([0.0; 3], [1.0; 3])).unwrap();
-    let a = packer.add(1, &points(2), ([0.0; 3], [1.0; 3])).unwrap();
-    let b = packer.add(1, &points(1), ([2.0; 3], [2.0; 3])).unwrap();
-    assert_eq!(a.file, b.file, "small nearby node fits relative to the largest node extent");
-    let c = packer.add(1, &points(3), ([8.0; 3], [9.0; 3])).unwrap();
+    let near = ([0.0; 3], [1.0; 3]);
+    let far = ([8.0; 3], [9.0; 3]);
+    packer.add(0, &points(12), near, near).unwrap();
+    let a = packer.add(1, &points(2), near, near).unwrap();
+    let b = packer.add(1, &points(1), ([2.0; 3], [2.0; 3]), ([1.9; 3], [2.1; 3])).unwrap();
+    assert_eq!(a.file, b.file, "small nearby node fits within the quantization tolerance");
+    let c = packer.add(1, &points(3), far, far).unwrap();
     assert_ne!(a.file, c.file);
-    let d = packer.add(1, &points(14), ([8.0; 3], [9.0; 3])).unwrap();
+    let d = packer.add(1, &points(14), far, far).unwrap();
     assert_ne!(c.file, d.file);
     assert_eq!(packer.open[&0].count, 12);
     assert_eq!(flushed, ["lod1_0", "lod1_1"]);
+}
+
+#[test]
+fn reports_when_maximum_leaf_siblings_exceed_default_viewer_staging() {
+    let dir = TestDir::new();
+    let input = dir.path().join("in.ply");
+    fs::write(&input, write_ply(&fixture(0))).unwrap();
+    let options = SogOptions { mode: SogMode::Streamed, min_node_splats: 16_385, ..SogOptions::default() };
+    let report = super::super::convert(&input, &dir.path().join("out"), &options, &OptimizeContext::new(Pipeline::Sog)).unwrap();
+    assert!(report.warnings.iter().any(|warning| warning.contains("136 subpages") && warning.contains("512 MiB")));
+}
+
+#[test]
+fn distant_small_leaves_keep_decoded_means_in_bounds_and_within_tolerance() {
+    let mut splats = Splats::with_capacity(0, 33);
+    let cluster = (0..31).map(|i| [2_000_000.0, if i < 16 { 0.1 + 0.001 * i as f32 } else { 0.9 - 0.001 * i as f32 }, 1.0]);
+    for p in [[1.0, 0.0, 0.0], [999_900.0, 1.0, 0.0]].into_iter().chain(cluster) {
+        splats.position.push(p);
+        splats.scale.push([-3.0; 3]);
+        splats.rotation.push([1.0, 0.0, 0.0, 0.0]);
+        splats.dc.push([0.0; 3]);
+        splats.opacity.push(1.0);
+    }
+    let options = SogOptions { min_node_splats: 8, ..SogOptions::default() };
+    let output = super::super::encode_streamed(&splats, &options, &OptimizeContext::new(Pipeline::Sog)).unwrap();
+    let files = output.files.into_iter().collect::<BTreeMap<_, _>>();
+    let mut source = splats.position;
+    let names = output.lod_meta["filenames"].as_array().unwrap();
+    let mut stack = vec![&output.lod_meta["tree"]];
+    let mut isolated = Vec::new();
+    while let Some(node) = stack.pop() {
+        let range = node["lods"].as_object().unwrap().values().next().unwrap();
+        let file = range["file"].as_u64().unwrap() as usize;
+        let offset = range["offset"].as_u64().unwrap() as usize;
+        let count = range["count"].as_u64().unwrap() as usize;
+        let name = names[file].as_str().unwrap();
+        let dir = name.strip_suffix("meta.json").unwrap();
+        let metadata: Value = serde_json::from_slice(&files[name]).unwrap();
+        let means = &metadata["means"];
+        let plane = |i| {
+            let name = means["files"].get(i).and_then(Value::as_str).unwrap();
+            decode_webp(&files[&format!("{dir}{name}")]).unwrap().2
+        };
+        let (low, high) = (plane(0usize), plane(1usize));
+        let bounds = |node: &Value, name: &str, axis| node["bound"][name].get(axis).and_then(Value::as_f64).unwrap();
+        let radius = 3.0 * (-3.0_f64).exp();
+        let mut original_bound = EMPTY_BOUNDS;
+        for i in offset..offset + count {
+            let p: [f64; 3] = std::array::from_fn(|axis| {
+                let q = u16::from_le_bytes([low[i * 4 + axis], high[i * 4 + axis]]);
+                let t = f64::from(q) / 65535.0;
+                let v = means["mins"][axis].as_f64().unwrap() * (1.0 - t) + means["maxs"][axis].as_f64().unwrap() * t;
+                f64::from((v.signum() * v.abs().exp_m1()) as f32)
+            });
+            for (axis, value) in p.into_iter().enumerate() {
+                assert!(value >= bounds(node, "min", axis) && value <= bounds(node, "max", axis), "{p:?}: {node}");
+            }
+            if node["children"].is_null() {
+                let distance =
+                    |point: [f32; 3]| p.into_iter().zip(point.map(f64::from)).map(|(a, b)| (a - b).powi(2)).sum::<f64>();
+                let (matched, _) =
+                    source.iter().enumerate().min_by(|(_, a), (_, b)| distance(**a).total_cmp(&distance(**b))).unwrap();
+                let original = source.swap_remove(matched);
+                extend_bounds(
+                    &mut original_bound,
+                    (original.map(|x| f64::from(x) - radius), original.map(|x| f64::from(x) + radius)),
+                );
+                for (decoded, original) in p.into_iter().zip(original.map(f64::from)) {
+                    let tolerance = (6.0 * (-3.0_f64).exp() * 0.005).max(original.abs() / 1_048_576.0).max(1e-4);
+                    assert!((decoded - original).abs() <= tolerance, "{decoded} vs {original}: tolerance {tolerance}");
+                }
+                if original[0] < 1_000_000.0 {
+                    isolated.push(file);
+                }
+            }
+        }
+        if let Some(children) = node["children"].as_array() {
+            for child in children {
+                for axis in 0..3 {
+                    assert!(bounds(node, "min", axis) <= bounds(child, "min", axis));
+                    assert!(bounds(node, "max", axis) >= bounds(child, "max", axis));
+                }
+                stack.push(child);
+            }
+        } else {
+            for axis in 0..3 {
+                let (min, max) = (means["mins"][axis].as_f64().unwrap(), means["maxs"][axis].as_f64().unwrap());
+                let (lo, hi) = (original_bound.0[axis], original_bound.1[axis]);
+                let max_abs = lo.abs().max(hi.abs());
+                let pad = if min == max { 0.0 } else { world_half_step(min, max, max_abs) + max_abs / 16_777_216.0 + 1e-6 };
+                assert!((bounds(node, "min", axis) - (lo - pad)).abs() < 1e-9);
+                assert!((bounds(node, "max", axis) - (hi + pad)).abs() < 1e-9);
+            }
+        }
+    }
+    assert!(source.is_empty());
+    assert_eq!(isolated.len(), 2);
+    assert_ne!(isolated[0], isolated[1], "even underfilled chunks must observe the precision limit");
+    assert_eq!(output.chunk_files, 4, "nearby far leaves still share one chunk");
 }
 
 #[test]

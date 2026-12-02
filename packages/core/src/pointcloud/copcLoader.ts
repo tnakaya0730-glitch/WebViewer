@@ -1,7 +1,7 @@
 import { SceneAssetError } from '../scene/assetError';
 import { boundingSphere, boundsFromZUp, type Bounds, type Vec3 } from '../scene/streamingGeometry';
 import type { PointNode, PointOctree } from './pointOctree';
-import { packPoint, quantizePoint, rgba8 } from './pointPacking';
+import { clearProvisionalPointColors, lasChannel8, packPoint, quantizePoint, rgba8 } from './pointPacking';
 
 const decoder = new TextDecoder();
 const text = (bytes: Uint8Array, start: number, count: number) =>
@@ -23,8 +23,11 @@ export interface CopcHeader {
   vlrCount: number;
   wkt?: string;
   lazVlr?: Uint8Array<ArrayBuffer>;
-  colorShift?: 0 | 8;
+  colorShift: 0 | 8;
+  colorShiftSettled: boolean;
 }
+
+export interface CopcLoadOptions { colorWidth?: 'auto' | '16' | '8' }
 
 export interface CopcEntry {
   depth: number;
@@ -49,6 +52,8 @@ export interface CopcPage extends Readonly<CopcKey> {
 
 export const MAX_COPC_NODES = 250_000;
 const MAX_ROOT_PAGE_ENTRIES = 1_000_000;
+const MAX_ROOT_MATERIALIZED_NODES = 1_250_000;
+const rootNodeLimit = () => new SceneAssetError('too_large', 'COPC root hierarchy exceeds 1,250,000 materialized nodes.');
 
 export interface CopcChunk {
   kind: 'copc';
@@ -56,6 +61,19 @@ export interface CopcChunk {
   entry: CopcEntry;
   header: CopcHeader;
   sample?: Uint32Array<ArrayBuffer>;
+}
+
+export interface CopcDecodedChunk {
+  points: Uint32Array<ArrayBuffer>;
+  packedShift: 0 | 8;
+  observedShift: 0 | 8;
+}
+
+const rootSamples = new WeakMap<CopcHeader, CopcChunk>();
+
+export function rememberCopcRoot(tree: PointOctree): void {
+  const root = tree.root.content;
+  if (root?.kind === 'copc') rootSamples.set(root.header, root);
 }
 
 export interface LazChunkDecoder {
@@ -100,6 +118,7 @@ export function parseCopcHeader(bytes: Uint8Array): CopcHeader {
     rootOffset: safeInteger(v.getBigUint64(469, true)), rootSize: safeInteger(v.getBigUint64(477, true)),
     count: safeInteger(v.getBigUint64(247, true)), pointFormat, recordLength: v.getUint16(105, true),
     scale: vector(131), offset: vector(155), pointOffset: v.getUint32(96, true), vlrCount: v.getUint32(100, true),
+    colorShift: 0, colorShiftSettled: pointFormat === 6,
   };
   if (![...header.center, ...header.offset].every(Number.isFinite) ||
       ![header.halfSize, header.spacing, ...header.scale].every((n) => n > 0 && Number.isFinite(n)) ||
@@ -239,14 +258,36 @@ export async function readCopcPage(page: CopcPage, signal?: AbortSignal, read = 
 
 export function materializeCopcPage(page: CopcPage, entries: readonly CopcEntry[]) {
   const { source, header } = page;
-  // The root page is already bounded by its entry limit. Only lazy descendants count against the expansion limit.
-  const nodeLimit = page.depth === 0 ? Infinity : MAX_COPC_NODES + 1;
+  const isRoot = page.depth === 0;
+  const nodeLimit = isRoot ? MAX_ROOT_MATERIALIZED_NODES : MAX_COPC_NODES + 1;
+  if (isRoot && entries.reduce((upper, { depth }) => upper + depth + 1, 1) > nodeLimit) {
+    // Count a potentially sparse root one depth at a time before constructing the tree.
+    const byDepth = Array.from({ length: 32 }, () => [] as CopcKey[]);
+    for (const entry of entries) byDepth[entry.depth]!.push(entry);
+    let level = new Map<string, CopcKey>();
+    let count = 0;
+    for (let depth = byDepth.length - 1; depth >= 0; depth--) {
+      for (const entry of byDepth[depth]!) level.set(nodeId(depth, entry.x, entry.y, entry.z), entry);
+      count += level.size;
+      if (count > nodeLimit) throw rootNodeLimit();
+      if (depth === 0) break;
+      const parents = new Map<string, CopcKey>();
+      for (const key of level.values()) {
+        const x = key.x >>> 1, y = key.y >>> 1, z = key.z >>> 1;
+        parents.set(nodeId(depth - 1, x, y, z), { depth: depth - 1, x, y, z });
+      }
+      level = parents;
+    }
+  }
   const nodes = new Map<string, PointNode>();
   function node(depth: number, x: number, y: number, z: number): PointNode {
     const id = nodeId(depth, x, y, z);
     const existing = nodes.get(id);
     if (existing) return existing;
-    if (nodes.size >= nodeLimit) throw new SceneAssetError('too_large', `COPC hierarchy exceeds ${MAX_COPC_NODES} nodes.`);
+    if (nodes.size >= nodeLimit) {
+      if (isRoot) throw rootNodeLimit();
+      throw new SceneAssetError('too_large', `COPC hierarchy exceeds ${MAX_COPC_NODES} nodes.`);
+    }
     const bounds = boundsFromZUp(copcBounds(header, { depth, x, y, z }));
     const result: PointNode = { id, lodLevel: depth, bounds, sphere: boundingSphere(bounds),
       error: header.spacing / 2 ** depth, content: null, children: [] };
@@ -269,13 +310,18 @@ export function materializeCopcPage(page: CopcPage, entries: readonly CopcEntry[
   return { root, nodeCount: nodes.size };
 }
 
-export async function loadCopc(input: string | CopcSource, signal?: AbortSignal, reader?: RangeReader): Promise<PointOctree> {
+export async function loadCopc(input: string | CopcSource, signal?: AbortSignal, reader?: RangeReader,
+  { colorWidth = 'auto' }: CopcLoadOptions = {}): Promise<PointOctree> {
   const source: CopcSource = typeof input === 'string' ? { kind: 'url', url: input } : input;
   const read = reader ?? sourceReader(source);
   const readHeader = !reader && source.kind === 'url' ? httpRangeReader(source.url, true) : read;
   const bytes = source.kind === 'blob' && source.blob.size === 0
     ? new Uint8Array() : await readHeader(0, source.kind === 'blob' ? Math.min(source.blob.size, 589) : 589, signal);
   const header = parseCopcHeader(bytes);
+  if (header.pointFormat !== 6 && colorWidth !== 'auto') {
+    header.colorShift = colorWidth === '16' ? 8 : 0;
+    header.colorShiftSettled = true;
+  }
   let position = 589;
   for (let i = 1; i < header.vlrCount; i++) {
     if (position + 54 > header.pointOffset) throw new SceneAssetError('bad_header', 'COPC VLR exceeds point data offset.');
@@ -292,7 +338,9 @@ export async function loadCopc(input: string | CopcSource, signal?: AbortSignal,
 
   const page = { offset: header.rootOffset, size: header.rootSize, source, header, depth: 0, x: 0, y: 0, z: 0 };
   const { root } = materializeCopcPage(page, await readCopcPage(page, signal, read));
-  return { root, count: header.count, copcHeader: header };
+  const tree = { root, count: header.count, copcHeader: header };
+  rememberCopcRoot(tree);
+  return tree;
 }
 
 async function decodeRecords(chunk: CopcChunk, laz: LazChunkDecoder, signal?: AbortSignal): Promise<DataView> {
@@ -313,22 +361,20 @@ function colorShift(records: DataView, count: number, stride: number): 0 | 8 {
 
 export async function resolveCopcColorShift(tree: PointOctree, laz: LazChunkDecoder, signal?: AbortSignal): Promise<void> {
   const header = tree.copcHeader;
-  if (!header) return;
-  if (header.pointFormat === 6 || laz.colorShift !== undefined) {
-    header.colorShift = laz.colorShift ?? 0;
+  if (!header || header.colorShiftSettled) return;
+  rememberCopcRoot(tree);
+  if (laz.colorShift !== undefined) {
+    if (laz.colorShift === 8) observeCopcColorShift(header, 8);
+    header.colorShiftSettled = true;
     return;
   }
   let rootRecords: DataView | undefined;
-  header.colorShift = 0;
   for (const node of [tree.root, ...tree.root.children.slice(0, 8)]) {
     if (node.copcPage || node.content?.kind !== 'copc') continue;
     const chunk = node.content;
     const records = await decodeRecords(chunk, laz, signal);
     if (node === tree.root) rootRecords = records;
-    if (colorShift(records, chunk.entry.pointCount, header.recordLength) === 8) {
-      header.colorShift = 8;
-      break;
-    }
+    if (observeCopcColorShift(header, colorShift(records, chunk.entry.pointCount, header.recordLength))) break;
   }
   const root = tree.root.content;
   if (rootRecords && root?.kind === 'copc') {
@@ -336,13 +382,33 @@ export async function resolveCopcColorShift(tree: PointOctree, laz: LazChunkDeco
   }
 }
 
-export async function decodeCopcChunk(chunk: CopcChunk, bounds: Bounds, laz: LazChunkDecoder, signal?: AbortSignal): Promise<Uint32Array<ArrayBuffer>> {
+export function observeCopcColorShift(header: CopcHeader, observed: 0 | 8): boolean {
+  if (header.colorShiftSettled || observed !== 8) return false;
+  header.colorShift = 8;
+  header.colorShiftSettled = true;
+  const root = rootSamples.get(header);
+  if (root) root.sample = undefined;
+  return true;
+}
+
+export async function decodeCopcChunkResult(chunk: CopcChunk, bounds: Bounds, laz: LazChunkDecoder,
+  signal?: AbortSignal): Promise<CopcDecodedChunk> {
   signal?.throwIfAborted();
-  if (chunk.sample) return chunk.sample;
   const { header, entry } = chunk;
+  if (chunk.sample) return { points: chunk.sample, packedShift: header.colorShift, observedShift: header.colorShift };
   const v = await decodeRecords(chunk, laz, signal);
-  const shift = header.colorShift ?? laz.colorShift ?? (header.pointFormat !== 6 ? colorShift(v, entry.pointCount, header.recordLength) : 0);
-  return packRecords(chunk, bounds, v, shift);
+  signal?.throwIfAborted();
+  const observedShift = header.colorShiftSettled ? header.colorShift :
+    laz.colorShift ?? colorShift(v, entry.pointCount, header.recordLength);
+  return { points: packRecords(chunk, bounds, v, observedShift), packedShift: observedShift, observedShift };
+}
+
+export async function decodeCopcChunk(chunk: CopcChunk, bounds: Bounds, laz: LazChunkDecoder,
+  signal?: AbortSignal): Promise<Uint32Array<ArrayBuffer>> {
+  const decoded = await decodeCopcChunkResult(chunk, bounds, laz, signal);
+  observeCopcColorShift(chunk.header, decoded.observedShift);
+  if (chunk.header.colorShift === 8 && decoded.packedShift === 0) clearProvisionalPointColors(decoded.points);
+  return decoded.points;
 }
 
 function packRecords({ header, entry }: CopcChunk, bounds: Bounds, v: DataView, shift: 0 | 8): Uint32Array<ArrayBuffer> {
@@ -357,7 +423,8 @@ function packRecords({ header, entry }: CopcChunk, bounds: Bounds, v: DataView, 
       v.getInt32(base + 8, true) * header.scale[2] + header.offset[2],
     ], bounds);
     const rgb = colored
-      ? rgba8(v.getUint16(base + 30, true) >> shift, v.getUint16(base + 32, true) >> shift, v.getUint16(base + 34, true) >> shift)
+      ? rgba8(lasChannel8(v.getUint16(base + 30, true), shift), lasChannel8(v.getUint16(base + 32, true), shift),
+        lasChannel8(v.getUint16(base + 34, true), shift))
       : rgba8(190, 198, 206);
     packPoint(packed, i, x, y, z, v.getUint8(base + 16), v.getUint8(base + 15), rgb);
   }

@@ -1,6 +1,14 @@
 import type { Camera64 } from '../camera/camera64';
 import { screenSpaceError, sphereInFrustum, type LodNode } from '../scene/streamingGeometry';
 import { SceneAssetError } from '../scene/assetError';
+import { CHUNK_TABLE_BYTES } from '../gpu/chunkTableManager';
+import { arenaByteLimit, PAGE_ELEMENTS } from '../gpu/arenaAllocator';
+import { INITIAL_FEATURE_BUFFER_BYTES } from '../mesh/featureState';
+import { meshArenaCapacity } from '../mesh/meshArena';
+import { MESH_MATERIAL_TABLE_BYTES, MESH_TEXTURE_OVERAGE_BYTES, meshTextureBudgetBytes } from '../mesh/meshTextures';
+import { POINT_PAGE_BYTES, pointArenaPages } from '../pointcloud/pointPacking';
+import { fixedSplatCount, streamingSplatAllocationBytes, streamingSplatPageCapacity } from '../splat/subPageAllocator';
+import { SplatLayoutConstants } from '../contracts/splat';
 
 export const HIGH_WATERMARK = 0.90;
 export const LOW_WATERMARK = 0.75;
@@ -9,6 +17,73 @@ const MAX_LOADS = 6;
 const MAX_STAGED_LOADS = MAX_LOADS * 3;
 export const RETRY_DELAY_MS = 5_000;
 export const MAX_RETRIES = 3;
+
+const mib = 1024 * 1024;
+
+export function vramBudgetUsage(physicalBytes: number, budgetMb: number) {
+  return { physicalBytes, vramBudgetBytes: Math.round(budgetMb * mib) };
+}
+
+interface VramPlanInput {
+  budgetMb: number;
+  width: number;
+  height: number;
+  targetBytesPerPixel: number;
+  fixedBytes: number;
+  geometry: boolean;
+  streamingSplats: boolean;
+  staticSplatChunks: number;
+  limits: Parameters<typeof arenaByteLimit>[0];
+}
+
+export interface VramPlan {
+  geometryBudgetMb: number;
+  splatPages: number;
+  aggregate?: { bytes: number; geometryBytes: number; featureBytes: number };
+}
+
+export function planVramAllocation(input: VramPlanInput): VramPlan {
+  const { budgetMb, limits } = input;
+  let geometryBudgetMb = Math.floor(budgetMb);
+  const maximumPages = input.streamingSplats ? streamingSplatPageCapacity(fixedSplatCount(budgetMb), limits) : 0;
+  if (!input.geometry || !input.streamingSplats) return { geometryBudgetMb, splatPages: maximumPages };
+
+  const { vramBudgetBytes } = vramBudgetUsage(input.fixedBytes, budgetMb);
+  // Targets stay at canvas resolution even when the internal viewport is scaled.
+  const base = input.fixedBytes + input.width * input.height * input.targetBytesPerPixel;
+  const available = vramBudgetBytes - base;
+  const featureBytes = Math.max(INITIAL_FEATURE_BUFFER_BYTES, Math.floor(vramBudgetBytes / 128));
+  const geometryUsage = (budget: number) => pointArenaPages(budget, limits) * POINT_PAGE_BYTES +
+    meshArenaCapacity(budget, limits).bytes + meshTextureBudgetBytes(budget) + MESH_TEXTURE_OVERAGE_BYTES +
+    CHUNK_TABLE_BYTES + MESH_MATERIAL_TABLE_BYTES + 4 + 3 * featureBytes;
+  const splatUsage = (pages: number) => streamingSplatAllocationBytes(pages, input.staticSplatChunks);
+  const streamCPageBytes = PAGE_ELEMENTS * SplatLayoutConstants.streamCSh3StrideBytes;
+  // Streaming divides SH3 between at most two storage bindings.
+  const maxPages = Math.min(maximumPages, 2 * Math.floor(arenaByteLimit(limits) / streamCPageBytes));
+  if (maxPages < 1 || geometryUsage(0) + splatUsage(1) > available) {
+    throw new SceneAssetError('too_large', 'The canvas targets and minimum streaming arenas exceed the aggregate VRAM budget.');
+  }
+  // Keep the existing geometry proportions and reduce that arena only if a splat page would otherwise not fit.
+  if (geometryUsage(geometryBudgetMb) + splatUsage(1) > available) {
+    let lower = 0, upper = geometryBudgetMb + 1;
+    while (lower + 1 < upper) {
+      const middle = Math.floor((lower + upper) / 2);
+      if (geometryUsage(middle) + splatUsage(1) <= available) lower = middle;
+      else upper = middle;
+    }
+    geometryBudgetMb = lower;
+  }
+  const geometryBytes = geometryUsage(geometryBudgetMb);
+  let splatPages = 1, upper = maxPages + 1;
+  while (splatPages + 1 < upper) {
+    const middle = Math.floor((splatPages + upper) / 2);
+    if (geometryBytes + splatUsage(middle) <= available) splatPages = middle;
+    else upper = middle;
+  }
+  return { geometryBudgetMb, splatPages, aggregate: {
+    bytes: base + geometryBytes + splatUsage(splatPages), geometryBytes, featureBytes,
+  } };
+}
 
 export type StreamKind = 'point' | 'mesh';
 interface Root<T> { node: LodNode<T>; kind: StreamKind }

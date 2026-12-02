@@ -309,7 +309,7 @@ describe('streaming page lifetime and selection', () => {
 
   it('counts a budget-blocked refinement once until the camera leaves and requests it again', async () => {
     const parsed = parseStreamedSog({ hierarchical: true, lodLevels: 2, filenames: ['lod.json'],
-      tree: { bound, level: 1, lods: { 1: range(1) }, children: Array.from({ length: 5 }, () =>
+      tree: { bound, level: 1, lods: { 1: range(1) }, children: Array.from({ length: 8 }, () =>
         ({ bound, level: 0, lods: { 0: range(1) } })) } }, base.href);
     const layer = makeLayer(0, 1);
     Object.assign(layer.dataset, parsed);
@@ -330,6 +330,79 @@ describe('streaming page lifetime and selection', () => {
       plan();
       expect(stream.telemetry().refineBlockedByBudget).toBe(2);
     } finally { stream.dispose(); }
+  });
+
+  it('refines eight 16-subpage leaves with one static physical page in a 256-subpage arena', async () => {
+    const layer = makeLayer(0, 1);
+    Object.assign(layer.dataset, parseStreamedSog({ hierarchical: true, lodLevels: 2, filenames: ['lod.json'],
+      tree: { bound, level: 1, lods: { 1: range(1) }, children: Array.from({ length: 8 }, () =>
+        ({ bound, level: 0, lods: { 0: range(16 * SUB_PAGE_ELEMENTS) } })) } }, base.href));
+    const decode = vi.fn(async (request: FileRequest) => slicesFor(request));
+    const stream = new SplatStreaming([layer], 256, SUB_PAGES_PER_PAGE, 1, PAGE_ELEMENTS,
+      { decode } as unknown as DecodePool, () => {}, () => {});
+    const camera = new Camera64();
+    const tick = async () => {
+      stream.plan(camera, 512, 1, undefined);
+      await flush();
+      stream.uploadStreamingPages(Infinity, 32, () => {});
+      const changed = stream.applyStreamingPlan(() => {});
+      const epoch = stream.takeSortEpoch();
+      if (epoch) stream.completeSort(epoch);
+      return changed;
+    };
+    try {
+      expect(await tick()).toBe(true);
+      expect(stream.telemetry().activePages).toBe(2);
+      expect(await tick()).toBe(true);
+      expect(await tick()).toBe(false);
+      expect(stream.telemetry()).toMatchObject({ activePages: 129, ancestorDescendantOverlaps: 0,
+        refineBlockedByBudget: 0, streamingBudgetSplats: 224 * SUB_PAGE_ELEMENTS, streamingState: 'max-detail' });
+      camera.reset([0, 0, 0], 50_000);
+      expect(await tick()).toBe(true);
+      expect(stream.telemetry().activePages).toBe(2);
+    } finally { stream.dispose(); }
+  });
+
+  it('reuses stationary priorities and invalidates on cutover, failure, retry, visibility and resize', async () => {
+    vi.useFakeTimers();
+    const layers = [makeLayer(0, 1), makeLayer(1, 1)];
+    const states = new Map(layers.map((layer) => [layer.layerSlot, state(layer, true)]));
+    let reject: (error: Error) => void = () => {};
+    const decode = vi.fn((request: FileRequest) => request.url.endsWith('/1.json')
+      ? new Promise<ReturnType<typeof slicesFor>>((_, rejectRequest) => { reject = rejectRequest; })
+      : Promise.resolve(slicesFor(request)));
+    const stream = new SplatStreaming(layers, 16, 0, 0, 0, { decode } as unknown as DecodePool, () => {}, () => {});
+    const camera = new Camera64();
+    const depth = vi.spyOn(camera, 'forwardDepth');
+    const plan = (height = 512) => stream.plan(camera, height, 1, states);
+    const expectRefresh = (height = 512) => {
+      depth.mockClear();
+      plan(height);
+      expect(depth).toHaveBeenCalled();
+      depth.mockClear();
+      plan(height);
+      expect(depth).not.toHaveBeenCalled();
+    };
+    try {
+      expectRefresh();
+      await flush();
+      stream.uploadStreamingPages(32, 32, () => {});
+      expect(stream.applyStreamingPlan(() => {})).toBe(true);
+      expectRefresh();
+      reject(new Error('transient download error'));
+      await flush();
+      expectRefresh();
+      await vi.advanceTimersByTimeAsync(RETRY_DELAY_MS);
+      expectRefresh();
+      states.set(1, { ...states.get(1)!, visible: false });
+      expectRefresh();
+      expectRefresh(640);
+      states.set(0, { ...states.get(0)!, transform: identityLayerTransform() });
+      expectRefresh(640);
+    } finally {
+      stream.dispose();
+      vi.useRealTimers();
+    }
   });
 
   it.each([[12, 7, 'budget-capped'], [16, 9, 'max-detail']] as const)(
@@ -570,8 +643,9 @@ describe('streaming page lifetime and selection', () => {
     const stream = new SplatStreaming(layers, 15, 0, 0, 0, { decode } as unknown as DecodePool, () => {}, () => {});
     const camera = new Camera64();
     const written = new Map<number, number>(), active = new Map<number, number>();
+    let height = 512;
     const tick = async () => {
-      stream.plan(camera, 512, 4, undefined);
+      stream.plan(camera, height, 4, undefined);
       await flush();
       stream.uploadStreamingPages(count * 32, 32, (page, _, __, ___, layer) => { written.set(page.logical, layer); });
       const changed = stream.applyStreamingPlan((page, selected) => {
@@ -601,12 +675,125 @@ describe('streaming page lifetime and selection', () => {
       for (let frame = 0; frame < 10; frame++) expect(await tick()).toBe(false);
       expect([...active.values()].filter((slot) => slot === 0)).toHaveLength(6);
       closer.error = highError;
+      height++;
       expect(await tick()).toBe(true);
       expect(await tick()).toBe(true);
       expect([...active.values()].filter((slot) => slot === 1)).toHaveLength(6);
       expect(stream.elements).toBe(count + 1);
       for (let frame = 0; frame < 20; frame++) expect(await tick()).toBe(false);
       expect(stream.telemetry()).toMatchObject({ cutoversTotal: 6, ancestorDescendantOverlaps: 0, pendingRetirePages: 0 });
+    } finally { stream.dispose(); }
+  });
+
+  it('falls back to an uploadable inner donor when the outermost donor cannot stage its pages', async () => {
+    const donor = makeLayer(0, 1), pressured = makeLayer(1, 1), filler = makeLayer(2, 4 * SUB_PAGE_ELEMENTS);
+    const region = (x: number) => ({ min: [x - 1, -1, -1], max: [x + 1, 1, 1] });
+    const away = region(-5), focus = region(5);
+    Object.assign(donor.dataset, parseStreamedSog({ hierarchical: true, lodLevels: 4,
+      filenames: ['outer.json', 'inner.json', 'bridge.json', 'detail.json'],
+      tree: { bound: away, level: 3, lods: { 3: range(7 * SUB_PAGE_ELEMENTS) }, children: [
+        { bound: away, level: 2, lods: { 2: range(2 * SUB_PAGE_ELEMENTS, 1) }, children: [
+          { bound: away, level: 1, lods: { 1: range(12 * SUB_PAGE_ELEMENTS, 2) }, children: [
+            { bound: away, level: 0, lods: { 0: range(11 * SUB_PAGE_ELEMENTS, 3) } },
+          ] },
+        ] },
+      ] },
+    }, base.href));
+    Object.assign(pressured.dataset, parseStreamedSog({ hierarchical: true, lodLevels: 2,
+      filenames: ['focus.json', 'focus-fine.json'],
+      tree: { bound: focus, level: 1, lods: { 1: range(1) }, children: [
+        { bound: focus, level: 0, lods: { 0: range(4 * SUB_PAGE_ELEMENTS, 1) } },
+      ] },
+    }, base.href));
+    const wanted = pressured.dataset.roots[0]!;
+    const highError = wanted.error;
+    wanted.error = 0;
+    const states = new Map([[0, state(donor, true)], [1, state(pressured, false)], [2, state(filler, false)]]);
+    const decode = vi.fn(async (request: FileRequest) => slicesFor(request));
+    const stream = new SplatStreaming([donor, pressured, filler], 20, 0, 0, 0,
+      { decode } as unknown as DecodePool, () => {}, () => {});
+    const camera = new Camera64();
+    const tick = async (height = 512) => {
+      stream.plan(camera, height, 4, states);
+      await flush();
+      stream.uploadStreamingPages(Infinity, 32, () => {});
+      const changed = stream.applyStreamingPlan(() => {});
+      const epoch = stream.takeSortEpoch();
+      if (epoch) stream.completeSort(epoch);
+      return changed;
+    };
+    const requests = () => decode.mock.calls.map(([request]) => new URL(request.url).pathname);
+    try {
+      camera.reset([-5, 0, 0], 6);
+      expect(await tick()).toBe(true);
+      expect(await tick()).toBe(true);
+      expect(requests()).toEqual(['/outer.json', '/detail.json']);
+      states.set(1, { ...states.get(1)!, visible: true });
+      states.set(2, { ...states.get(2)!, visible: true });
+      camera.reset([5, 0, 0], 6);
+      await tick();
+      await tick();
+      expect(stream.telemetry().activePages).toBe(16);
+      expect(stream.allocator.free).toBe(4);
+      wanted.error = highError;
+      expect(await tick(513)).toBe(true);
+      expect(requests().at(-1)).toBe('/inner.json');
+      expect(await tick(513)).toBe(true);
+      expect(requests().at(-1)).toBe('/focus-fine.json');
+      expect(requests().filter((url) => url === '/outer.json')).toHaveLength(1);
+      expect(stream.telemetry().ancestorDescendantOverlaps).toBe(0);
+    } finally { stream.dispose(); }
+  });
+
+  it('keeps the cut stable when all eligible donors cannot cover the deficit', async () => {
+    const makeBranch = (slot: number, x: number, parentPages: number, childPages: number) => {
+      const layer = makeLayer(slot, 1);
+      const region = { min: [x - 1, -1, -1], max: [x + 1, 1, 1] };
+      Object.assign(layer.dataset, parseStreamedSog({ hierarchical: true, lodLevels: 2,
+        filenames: [`parent${slot}.json`, `fine${slot}.json`],
+        tree: { bound: region, level: 1, lods: { 1: range(parentPages * SUB_PAGE_ELEMENTS) }, children: [
+          { bound: region, level: 0, lods: { 0: range(childPages * SUB_PAGE_ELEMENTS, 1) } },
+        ] },
+      }, base.href));
+      return layer;
+    };
+    const donor = makeBranch(0, -5, 2, 3);
+    const focus = makeBranch(1, 5, 1, 5);
+    const filler = makeLayer(2, 7 * SUB_PAGE_ELEMENTS);
+    const layers = [donor, focus, filler];
+    const states = new Map(layers.map((layer) => [layer.layerSlot, state(layer, layer === donor)]));
+    const decode = vi.fn(async (request: FileRequest) => slicesFor(request));
+    const stream = new SplatStreaming(layers, 16, 0, 0, 0, { decode } as unknown as DecodePool, () => {}, () => {});
+    const camera = new Camera64();
+    const wanted = focus.dataset.roots[0]!;
+    const targetError = wanted.error;
+    wanted.error = 0;
+    const tick = async (height = 512) => {
+      stream.plan(camera, height, 4, states);
+      await flush();
+      stream.uploadStreamingPages(Infinity, 32, () => {});
+      const changed = stream.applyStreamingPlan(() => {});
+      const epoch = stream.takeSortEpoch();
+      if (epoch) stream.completeSort(epoch);
+      return changed;
+    };
+    const requests = () => decode.mock.calls.map(([request]) => new URL(request.url).pathname);
+    try {
+      camera.reset([-5, 0, 0], 6);
+      expect(await tick()).toBe(true);
+      expect(await tick()).toBe(true);
+      expect(requests()).toEqual(['/parent0.json', '/fine0.json']);
+      for (const layer of [focus, filler]) states.set(layer.layerSlot, { ...states.get(layer.layerSlot)!, visible: true });
+      camera.reset([5, 0, 0], 6);
+      expect(await tick()).toBe(true);
+      expect(stream.telemetry().activePages).toBe(11);
+      const { cutoversTotal } = stream.telemetry();
+      const initialRequests = requests();
+      wanted.error = targetError;
+      // The focused cut needs four more pages, but the only donor saves one.
+      for (let i = 0; i < 30; i++) expect(await tick(513)).toBe(false);
+      expect(stream.telemetry()).toMatchObject({ cutoversTotal, activePages: 11, refineBlockedByBudget: 1 });
+      expect(requests()).toEqual(initialRequests);
     } finally { stream.dispose(); }
   });
 

@@ -1,4 +1,6 @@
-import { MAX_SCAN_ELEMENTS, PAGE_ELEMENTS } from '../gpu/arenaAllocator';
+import { SplatLayoutConstants } from '../contracts/splat';
+import { MAX_SCAN_ELEMENTS, MAX_STATIC_SCAN_ELEMENTS, PAGE_ELEMENTS, SCAN_TILE } from '../gpu/arenaAllocator';
+import { CONTROL_BYTES, SPLAT_TILE } from './gpuRadixSort';
 import { PROJECTED_SPLAT } from './splatPacking';
 
 export const SUB_PAGE_ELEMENTS = 4096;
@@ -16,6 +18,20 @@ export function streamingSplatPageCapacity(count: number,
   const bytes = Math.min(limits.maxStorageBufferBindingSize, limits.maxBufferSize);
   return Math.min(Math.ceil(count / PAGE_ELEMENTS), MAX_SCAN_ELEMENTS / PAGE_ELEMENTS,
     Math.floor(bytes / (PAGE_ELEMENTS * PROJECTED_SPLAT.stride)));
+}
+
+export function streamingSplatAllocationBytes(pages: number, staticChunks: number): number {
+  const capacity = pages * PAGE_ELEMENTS;
+  const blocks = MAX_ACTIVE_PAGES * SUB_PAGE_ELEMENTS / SPLAT_TILE;
+  // Reserve SH3 even at SH0. Toggling SH3 can allocate Stream C in place.
+  const streams = capacity * (SplatLayoutConstants.coreBytes + SplatLayoutConstants.streamCSh3StrideBytes);
+  const radix = capacity * 20 + Math.ceil(capacity / SCAN_TILE) * 4 + 4 * 32;
+  const cull = blocks * 40 + Math.ceil(blocks / SCAN_TILE) * 4;
+  const tables = MAX_LOGICAL_PAGES * 16 + MAX_ACTIVE_PAGES * 16 + 256 * 16 +
+    Math.max(MAX_ACTIVE_PAGES, staticChunks + pages * SUB_PAGES_PER_PAGE) * 48;
+  const uniforms = 96 + 32 + 32 + 4 + 4 * CONTROL_BYTES;
+  const pick = capacity > MAX_STATIC_SCAN_ELEMENTS ? capacity / SPLAT_TILE * 4 : 0;
+  return streams + radix + cull + tables + uniforms + capacity * PROJECTED_SPLAT.stride + pick;
 }
 
 export interface SubPage {

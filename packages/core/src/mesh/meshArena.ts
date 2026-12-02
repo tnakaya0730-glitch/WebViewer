@@ -12,6 +12,14 @@ export const INDIRECT_BYTES = 20;
 const vertexPageBytes = MESH_VERTICES_PER_PAGE * MESH_VERTEX_BYTES;
 const indexPageBytes = MESH_INDICES_PER_PAGE * 4;
 
+export function meshArenaCapacity(budgetMb: number, limits: Parameters<typeof arenaByteLimit>[0]) {
+  const limit = arenaByteLimit(limits);
+  const ratio = budgetMb / 512;
+  const vertexPages = Math.max(1, Math.floor(Math.min(64e6 * ratio * (MESH_VERTEX_BYTES / 28), limit) / vertexPageBytes));
+  const indexPages = Math.max(1, Math.floor(Math.min(32e6 * ratio, limit) / indexPageBytes));
+  return { vertexPages, indexPages, bytes: vertexPages * (vertexPageBytes + INDIRECT_BYTES) + indexPages * indexPageBytes };
+}
+
 export interface MeshPage {
   vertices: Uint32Array<ArrayBuffer>;
   indices: Uint32Array<ArrayBuffer>;
@@ -99,10 +107,7 @@ export class MeshArena {
   ) {}
 
   static async create(device: GPUDevice, tracker: GpuResourceTracker, budgetMb: number): Promise<MeshArena> {
-    const limit = arenaByteLimit(device.limits);
-    const ratio = budgetMb / 512;
-    const vertexPages = Math.max(1, Math.floor(Math.min(64e6 * ratio * (MESH_VERTEX_BYTES / 28), limit) / vertexPageBytes));
-    const indexPages = Math.max(1, Math.floor(Math.min(32e6 * ratio, limit) / indexPageBytes));
+    const { vertexPages, indexPages } = meshArenaCapacity(budgetMb, device.limits);
     const vertices = new ArenaPageAllocator(device, tracker, 'Mesh vertex arena', MESH_VERTEX_BYTES, {
       pageElements: MESH_VERTICES_PER_PAGE,
       usage: GPUBufferUsage.VERTEX | GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST, category: 'scene-mesh', fixed: true,

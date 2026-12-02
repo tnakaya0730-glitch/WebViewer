@@ -39,7 +39,7 @@ describe('splat sorting', () => {
     const view = {
       rows: Float32Array.of(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0),
       view: Float32Array.of(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1),
-      near: 0.01, tanX: 1, tanY: 1, guardband: 1, l0: -8, l1: 10, keyBits: 16 as const,
+      near: 0.01, tanX: 1, tanY: 1, focalX: 128, focalY: 128, guardband: 1, l0: -8, l1: 10, keyBits: 16 as const,
     };
     expect([...sort.sort(view)]).toEqual([131073, 131072]);
     expect([...sort.sort({ ...view, guardband: 1.2 })]).toEqual([131073, 131074, 131072]);
@@ -60,9 +60,27 @@ describe('splat sorting', () => {
     const sorted = sort.sort({
       rows: Float32Array.of(2, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0),
       view: Float32Array.of(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1),
-      near: 0.01, tanX: 1, tanY: 1, guardband: 1, l0: -8, l1: 10, keyBits: 16,
+      near: 0.01, tanX: 1, tanY: 1, focalX: 128, focalY: 128, guardband: 1, l0: -8, l1: 10, keyBits: 16,
     });
     expect([...sorted]).toEqual([3 << 16, (3 << 16) + 1]);
+  });
+
+  it('retains splats whose filtered footprint reaches the viewport from outside the frustum', () => {
+    const streamA = new Uint32Array(8);
+    const streamB = new Uint32Array(8);
+    const positions = new Float32Array(streamA.buffer);
+    const solid = packColorOpacity([1, 0, 0], 1);
+    writeStreamA(streamA, positions, 0, [2 + 2 / 128, 0, -2], solid);
+    writeStreamA(streamA, positions, 1, [2.2, 0, -2], solid);
+    for (let i = 0; i < 2; i++) writeStreamB(streamB, i, 0xc0000000, [-7, -7, -7]);
+    const sort = new CpuSplatSort({ streamA, streamB, pageChunks: Uint32Array.of(0), pageSlots: Uint32Array.of(0) });
+    const view = {
+      rows: Float32Array.of(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0),
+      view: Float32Array.of(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1),
+      near: 0.01, tanX: 1, tanY: 1, focalX: 128, focalY: 128, guardband: 1, l0: -8, l1: 10, keyBits: 16 as const,
+    };
+    expect([...sort.sort(view)]).toEqual([0]);
+    expect([...sort.sort({ ...view, focalX: 512, focalY: 512 })]).toEqual([]);
   });
 });
 

@@ -117,6 +117,30 @@ describe('COPC 1.0', () => {
     expect(fetch).toHaveBeenCalledTimes(9);
     expect(fetch).not.toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ headers: { Range: 'bytes=616-623' } }));
     expect(tree.copcHeader?.colorShift).toBe(0);
+    expect(tree.copcHeader?.colorShiftSettled).toBe(false);
+  });
+
+  it('honors explicit LAS color width and saturates out-of-range eight-bit channels', async () => {
+    const bytes = singlePageFixture();
+    const source = { kind: 'blob', blob: new Blob([bytes]) } as const;
+    const laz = { decode: async (_data: Uint8Array, header: ReturnType<typeof parseCopcHeader>, count: number) => {
+      const raw = new Uint8Array(header.recordLength * count);
+      const view = new DataView(raw.buffer);
+      view.setUint16(30, 1000, true);
+      view.setUint16(32, 32, true);
+      view.setUint16(34, 65_535, true);
+      return raw;
+    } };
+    for (const [colorWidth, colorShift, color] of [
+      ['8', 0, rgba8(255, 32, 255)], ['16', 8, rgba8(3, 0, 255)],
+    ] as const) {
+      const tree = await loadCopc(source, undefined, undefined, { colorWidth });
+      const chunk = tree.root.content;
+      if (chunk?.kind !== 'copc') throw new Error('Expected COPC content.');
+      expect(chunk.header).toMatchObject({ colorShift, colorShiftSettled: true });
+      expect((await decodeCopcChunk(chunk, copcBounds(chunk.header, chunk.entry), laz))[2]).toBe(color);
+      expect(chunk.header.colorShift).toBe(colorShift);
+    }
   });
 
   it('maps increasing LAS Z onto viewer Y and increasing LAS Y onto negative viewer Z', () => {

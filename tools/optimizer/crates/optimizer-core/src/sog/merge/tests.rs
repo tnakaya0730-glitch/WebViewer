@@ -39,7 +39,7 @@ fn single_splat_preserves_every_bit_and_additive_mass() {
     data.splats.dc[0][2] = -0.0;
     data.splats.opacity[0] = -0.0;
     data.splats.rest[44] = -0.0;
-    data.mass[0] = [0.12345, 0.56789];
+    data.mass[0] = [0.12345, 0.56789, 0.34567];
     let coarse = merge_indices(&data, &[0]);
     let mut before = [0.0; super::super::ply::MAX_FIELDS];
     let mut after = before;
@@ -97,9 +97,33 @@ fn additive_moments_and_sh_are_associative_without_outlier_caps() {
     }
     assert_covariance(covariance(a.scale[0], a.rotation[0]), covariance(b.scale[0], b.rotation[0]), 1e-6);
     close(sigmoid(a.opacity[0]), sigmoid(b.opacity[0]), 1e-6);
-    for i in 0..2 {
+    for i in 0..3 {
         close(nested.mass[0][i], direct.mass[0][i], 2e-15);
     }
+}
+
+#[test]
+fn intersecting_squares_preserve_the_optical_depth_cap_when_grouped() {
+    let mut data = source(0, 8);
+    for i in 0..8 {
+        let x = if i & 1 == 0 { -0.125 } else { 0.125 };
+        let v = if i & 2 == 0 { -0.125 } else { 0.125 };
+        data.splats.position[i] = if i < 4 { [x, v, 0.0] } else { [x, 0.0, v] };
+        data.splats.scale[i] = [0.0, 0.0, -7.0];
+        if i >= 4 {
+            data.splats.rotation[i] = [std::f32::consts::FRAC_1_SQRT_2, std::f32::consts::FRAC_1_SQRT_2, 0.0, 0.0];
+        }
+        data.mass[i] = leaf_mass(data.splats.scale[i], data.splats.opacity[i]);
+    }
+    let direct = merge_indices(&data, &[0, 1, 2, 3, 4, 5, 6, 7]);
+    let mut xy = merge_indices(&data, &[0, 1, 2, 3]);
+    let xz = merge_indices(&data, &[4, 5, 6, 7]);
+    xy.splats.extend(xz.splats);
+    xy.mass.extend(xz.mass);
+    let grouped = merge_indices(&xy, &[0, 1]);
+    let expected = 1.0 - (1.0 - sigmoid(data.splats.opacity[0])).powi(8);
+    close(sigmoid(direct.splats.opacity[0]), expected, 1e-6);
+    close(sigmoid(grouped.splats.opacity[0]), expected, 1e-6);
 }
 
 #[test]
@@ -166,8 +190,8 @@ fn extent_guard_keeps_exact_target_without_blending_a_distant_outlier() {
 fn outlier_weight_cap_does_not_change_additive_totals() {
     let mut data = source(0, 3);
     data.splats.position[2][0] = 1.0;
-    data.mass = vec![[1.0, 2.0], [1.0, 2.0], [10_000.0, 100.0]];
+    data.mass = vec![[1.0, 2.0, 0.2], [1.0, 2.0, 0.3], [10_000.0, 100.0, 0.5]];
     let merged = merge_indices(&data, &[0, 1, 2]);
     close(f64::from(merged.splats.position[0][0]), 16.0 / 18.0, 1e-7);
-    assert_eq!(merged.mass, [[10_002.0, 104.0]]);
+    assert_eq!(merged.mass, [[10_002.0, 104.0, 1.0]]);
 }

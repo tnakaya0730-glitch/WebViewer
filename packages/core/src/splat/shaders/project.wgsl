@@ -104,28 +104,56 @@ fn makeFootprint(a: vec4<u32>, b: vec4<u32>, linear: mat3x3<f32>, world: vec3<f3
   let logs = vec3(scaleXY, unpack2x16float(b.z).x);
   let scales = exp(clamp(logs, vec3(-40.0), vec3(20.0)));
   let rs = mat3x3(oriented[0]*scales.x, oriented[1]*scales.y, oriented[2]*scales.z);
-  let screenX = rowX * rs;
-  let screenY = rowY * rs;
+  var screenX = rowX * rs;
+  var screenY = rowY * rs;
+  let largest = max(abs(screenX), abs(screenY));
+  let maxAbs = max(largest.x, max(largest.y, largest.z));
+  var s = 1.0;
+  var filterVariance = 0.3;
+  var filterDet = 0.09;
+  var detFloor = 1e-12;
+  // Normalize before the fourth-power terms in the Gram determinant and eigenvalue calculation.
+  if (maxAbs > 4294967296.0) {
+    s = ldexp(1.0, i32(ceil(log2(maxAbs))));
+    screenX /= s;
+    screenY /= s;
+    let invS = 1.0 / s;
+    filterVariance = (0.3 * invS) * invS;
+    filterDet = (((0.09 * invS) * invS) * invS) * invS;
+    detFloor = (((1e-12 * invS) * invS) * invS) * invS;
+  }
   let rawX = dot(screenX, screenX);
   let rawY = dot(screenY, screenY);
   let crossXY = dot(screenX, screenY);
-  let covX = rawX + 0.3;
-  let covY = rawY + 0.3;
+  let covX = rawX + filterVariance;
+  let covY = rawY + filterVariance;
 
   // The squared Gram determinant avoids cancellation for very elongated splats.
   let crossScreen = cross(screenX, screenY);
-  let detRaw = dot(crossScreen, crossScreen);
-  let detFiltered = detRaw + 0.3*(rawX + rawY) + 0.09;
+  var detRaw = dot(crossScreen, crossScreen);
+  var detFiltered = detRaw + filterVariance*(rawX + rawY) + filterDet;
+  var minorScale = s;
+  var minorFloor = filterVariance;
+  if (s > 1.0 && detRaw < 1e-36) {
+    // Preserve very thin splats whose normalized squared cross product is subnormal.
+    // Move two powers of the scale into the determinant before squaring.
+    let crossWorld = crossScreen * s;
+    detRaw = dot(crossWorld, crossWorld);
+    detFiltered = detRaw + 0.3*(rawX + rawY) + (0.09 / s) / s;
+    detFloor = (1e-12 / s) / s;
+    minorScale = 1.0;
+    minorFloor = 0.3;
+  }
   var opacity = alpha;
-  if ((b.w & 1u) != 0u) { opacity *= sqrt(detRaw / max(detFiltered, 1e-12)); }
+  if ((b.w & 1u) != 0u) { opacity *= sqrt(detRaw / max(detFiltered, detFloor)); }
   if (opacity < 1.0 / 255.0) { return result; }
   let cutoff = sqrt(max(0.0, 2.0 * log(255.0 * opacity)));
   let delta = 0.5*(covX - covY);
   let mid = 0.5*(covX + covY);
   let spread = length(vec2(delta, crossXY));
   let eigenMajor = mid + spread;
-  let sigmaMajor = sqrt(eigenMajor);
-  let sigmaMinor = sqrt(max(0.3, detFiltered / eigenMajor));
+  let sigmaMajor = sqrt(eigenMajor) * s;
+  let sigmaMinor = sqrt(max(minorFloor, detFiltered / eigenMajor)) * minorScale;
   // Bound each quad axis independently and preserve its Gaussian coordinates.
   let major = min(cutoff * sigmaMajor, uSplat.maxRadius);
   if (major < 0.5) { return result; }

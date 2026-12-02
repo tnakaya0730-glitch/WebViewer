@@ -1,6 +1,6 @@
 import type { SplatSortKeyBits } from '../api/types';
 import { PAGE_ELEMENTS } from '../gpu/arenaAllocator';
-import { decodeF16 } from './splatPacking';
+import { decodeF16, MAX_SPLAT_CUTOFF } from './splatPacking';
 
 export function keyRange(near: number, farBoundSq: number): [number, number] {
   return [Math.fround(Math.log2(Math.max(near * near, 1e-6))),
@@ -77,6 +77,8 @@ export interface CpuSortView {
   near: number;
   tanX: number;
   tanY: number;
+  focalX: number;
+  focalY: number;
   guardband: number;
   l0: number;
   l1: number;
@@ -130,12 +132,15 @@ export class CpuSplatSort {
     this.radix = new CpuRadixSort(words.length / 4);
   }
 
-  sort({ rows, view, near, tanX, tanY, guardband, l0, l1, keyBits, pageVisibility, pageCounts }: CpuSortView): Uint32Array {
+  sort({ rows, view, near, tanX, tanY, focalX, focalY, guardband, l0, l1, keyBits, pageVisibility, pageCounts }: CpuSortView): Uint32Array {
     const { streamA, streamB, pageSlots, pageChunks, pageBases } = this.data;
     const slopeX = f(tanX * guardband);
     const slopeY = f(tanY * guardband);
     const normalX = f(Math.sqrt(f(1 + f(tanX * tanX))));
     const normalY = f(Math.sqrt(f(1 + f(tanY * tanY))));
+    const cutoff = f(MAX_SPLAT_CUTOFF);
+    const filter = f(cutoff * f(Math.sqrt(f(0.3))));
+    const focal = Math.min(focalX, focalY);
     let count = 0;
     for (let page = 0; page < pageSlots.length; page++) {
       if (pageVisibility?.[page] === 0) continue;
@@ -161,7 +166,9 @@ export class CpuSplatSort {
         if (Math.abs(cx) > extentX || Math.abs(cy) > extentY) {
           const scaleXY = streamB[i + 1]!;
           const logScale = Math.max(decodeF16(scaleXY), decodeF16(scaleXY >>> 16), decodeF16(streamB[i + 2]!));
-          const radius = f(f(3 * f(Math.exp(Math.max(-40, Math.min(20, logScale))))) * maxScale);
+          const worldRadius = f(f(cutoff * f(Math.exp(Math.max(-40, Math.min(20, logScale))))) * maxScale);
+          const filterRadius = f(f(filter * distance) / focal);
+          const radius = f(worldRadius + filterRadius);
           if (Math.abs(cx) > f(extentX + f(radius * normalX)) || Math.abs(cy) > f(extentY + f(radius * normalY))) continue;
         }
         this.keys[count] = splatSortKey(dot3(cx, cy, cz, cx, cy, cz), l0, l1, keyBits);

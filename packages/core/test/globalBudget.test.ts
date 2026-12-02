@@ -1,6 +1,15 @@
 import { describe, expect, it, vi } from 'vitest';
-import { GlobalBudgetManager, UPLOAD_BYTES_PER_FRAME, type StreamKind } from '../src/budget/globalBudgetManager';
+import { GlobalBudgetManager, planVramAllocation, UPLOAD_BYTES_PER_FRAME, vramBudgetUsage,
+  type StreamKind } from '../src/budget/globalBudgetManager';
 import { Camera64 } from '../src/camera/camera64';
+import { initialSettings } from '../src/api/settings';
+import { Renderer } from '../src/gpu/renderer';
+import { PAGE_ELEMENTS } from '../src/gpu/arenaAllocator';
+import { SplatLayoutConstants } from '../src/contracts/splat';
+import { FEATURE_BYTES, FeatureState, INITIAL_FEATURE_BUFFER_BYTES } from '../src/mesh/featureState';
+import type { GpuResourceTracker } from '../src/gpu/resourceTracker';
+import type { SplatRenderLayer } from '../src/scene/layerManager';
+import { fixedSplatCount, streamingSplatAllocationBytes, streamingSplatPageCapacity } from '../src/splat/subPageAllocator';
 import { screenSpaceError, type LodNode } from '../src/scene/streamingGeometry';
 
 function node(id: string, lodLevel: number, error: number, children: LodNode<string>[] = []): LodNode<string> {
@@ -10,6 +19,109 @@ function node(id: string, lodLevel: number, error: number, children: LodNode<str
 const tick = async () => { await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); };
 const camera = new Camera64();
 const view = (now = 0, threshold = 1) => ({ camera, width: 600, height: 400, now, pointThreshold: threshold, tileThreshold: threshold });
+
+const mib = 1024 ** 2;
+const limits = { maxStorageBufferBindingSize: 256 * mib, maxBufferSize: 512 * mib };
+const integrated = { width: 3840, height: 2160, fixedBytes: 2 * mib, targetBytesPerPixel: 12, staticSplatChunks: 4,
+  geometry: true, streamingSplats: true, limits };
+
+describe('aggregate streaming VRAM planning', () => {
+  it.each([256, 512, 2048])('fits both subsystems, fixed work and full canvas targets in %i MiB', (budgetMb) => {
+    const plan = planVramAllocation({ ...integrated, budgetMb });
+    const { aggregate, splatPages, geometryBudgetMb } = plan;
+    expect(Number.isInteger(geometryBudgetMb)).toBe(true);
+    expect(geometryBudgetMb).toBeGreaterThan(0);
+    expect(geometryBudgetMb).toBeLessThanOrEqual(budgetMb);
+    expect(splatPages).toBeGreaterThan(0);
+    const full = streamingSplatPageCapacity(fixedSplatCount(budgetMb), limits);
+    expect(splatPages).toBeLessThanOrEqual(full);
+    const fixed = integrated.fixedBytes + integrated.width * integrated.height * integrated.targetBytesPerPixel;
+    expect(aggregate!.bytes).toBe(fixed + aggregate!.geometryBytes + streamingSplatAllocationBytes(splatPages, 4));
+    expect(aggregate!.bytes).toBeLessThanOrEqual(budgetMb * mib);
+    if (splatPages < full) expect(fixed + aggregate!.geometryBytes + streamingSplatAllocationBytes(splatPages + 1, 4))
+      .toBeGreaterThan(budgetMb * mib);
+  });
+
+  it('preserves the legacy allocations for either streaming subsystem alone', () => {
+    expect(planVramAllocation({ ...integrated, budgetMb: 256, streamingSplats: false }))
+      .toEqual({ geometryBudgetMb: 256, splatPages: 0 });
+    for (const budgetMb of [256, 512, 2048]) {
+      expect(planVramAllocation({ ...integrated, budgetMb, geometry: false })).toEqual({
+        geometryBudgetMb: budgetMb, splatPages: streamingSplatPageCapacity(fixedSplatCount(budgetMb), limits),
+      });
+    }
+  });
+
+  it('rejects a canvas and minimum arena configuration that cannot fit', () => {
+    expect(() => planVramAllocation({ ...integrated, width: 8192, height: 8192, budgetMb: 256 }))
+      .toThrow(expect.objectContaining({ code: 'too_large' }));
+  });
+
+  it('reports tracked render targets once as part of physical allocation', () => {
+    const canvasTargets = integrated.width * integrated.height * integrated.targetBytesPerPixel;
+    const tracked = 125 * mib + canvasTargets;
+    expect(vramBudgetUsage(tracked, 256)).toEqual({ physicalBytes: tracked, vramBudgetBytes: 256 * mib });
+  });
+
+  it('keeps live arenas when resizing across a splat page threshold in either direction', async () => {
+    const small = { width: 1920, height: 1080 }, large = { width: 2560, height: 1440 };
+    const settings = initialSettings({ scene: 'integrated', vramBudgetMb: 256 });
+    const input = { ...integrated, budgetMb: settings.vramBudgetMb, staticSplatChunks: 0 };
+    const plan = planVramAllocation({ ...input, ...small });
+    expect(planVramAllocation({ ...input, ...large }).splatPages).toBeLessThan(plan.splatPages);
+    const geometryBytes = plan.aggregate!.geometryBytes;
+    const splatBytes = streamingSplatAllocationBytes(plan.splatPages, 0) -
+      plan.splatPages * PAGE_ELEMENTS * SplatLayoutConstants.streamCSh3StrideBytes;
+    expect(input.fixedBytes + geometryBytes + splatBytes + large.width * large.height * input.targetBytesPerPixel)
+      .toBeLessThan(input.budgetMb * mib);
+    let size = small;
+    const renderer = new Renderer({ limits } as GPUDevice, 'rgba8unorm', null, false, () => {});
+    vi.spyOn(renderer.tracker, 'localBytes', 'get').mockImplementation(() =>
+      input.fixedBytes + size.width * size.height * input.targetBytesPerPixel);
+    const streaming = { budgetMb: plan.geometryBudgetMb, featureBudgetBytes: plan.aggregate!.featureBytes,
+      allocationBytes: geometryBytes, dispose: vi.fn() };
+    const splats = { arenaBudgetMb: input.budgetMb, streamingMode: true, plannedStreamingPages: plan.splatPages,
+      prepareStatic: vi.fn(), dispose: vi.fn() };
+    Object.assign(renderer, { targets: small, streaming, splats, ownedSplat: { tracker: { bytes: splatBytes }, sort: null } });
+    renderer['ensureTargets'] = vi.fn(async (width, height) => {
+      size = { width, height };
+      Object.assign(renderer, { targets: size });
+      return true;
+    });
+    const canvas = { ...small, getContext: () => null };
+    const loaded = [{ dataset: { kind: 'streamed-sog' } }] as SplatRenderLayer[];
+    await renderer.prepare(small.width, small.height, settings, canvas, loaded, []);
+    const allocated = renderer['activeVramPlan']!.value;
+    await renderer.prepare(large.width, large.height, settings, canvas, loaded, []);
+    expect(renderer['activeVramPlan']?.value).toBe(allocated);
+    await renderer.prepare(small.width, small.height, settings, canvas, loaded, []);
+    expect(renderer['activeVramPlan']?.value).toBe(allocated);
+    expect(renderer['streaming']).toBe(streaming);
+    expect(renderer['splats']).toBe(splats);
+    expect(streaming.dispose).not.toHaveBeenCalled();
+    expect(splats.dispose).not.toHaveBeenCalled();
+    expect(renderer.arenaReallocationCount).toBe(0);
+  });
+
+  it('reports the mixed VRAM feature limit separately from the device limit', async () => {
+    vi.stubGlobal('GPUBufferUsage', { STORAGE: 1, COPY_DST: 2 });
+    try {
+      const device = { limits } as GPUDevice;
+      const allocate = vi.fn(async () => ({} as GPUBuffer));
+      const tracker = { createBuffer: allocate } as unknown as GpuResourceTracker;
+      const mixed = await FeatureState.create(device, tracker, () => {}, INITIAL_FEATURE_BUFFER_BYTES);
+      await expect(mixed.reserve(INITIAL_FEATURE_BUFFER_BYTES / FEATURE_BYTES + 1)).rejects.toMatchObject({
+        code: 'too_large', message: expect.stringContaining('VRAM budget'),
+      });
+      const ordinary = await FeatureState.create(device, tracker, () => {});
+      await expect(ordinary.reserve(limits.maxStorageBufferBindingSize / FEATURE_BYTES + 1))
+        .rejects.toThrow('FeatureState exceeds the storage buffer limit.');
+      expect(allocate).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});
 
 function setup(root: LodNode<string>, kind: StreamKind, capacity = 12, bytes = 4,
   preferEviction?: (kind: StreamKind, id: string) => boolean) {

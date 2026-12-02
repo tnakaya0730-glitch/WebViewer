@@ -33,7 +33,9 @@ fn intersectsSidePlanes(p: vec3<f32>, chunk: Chunk, index: u32) -> bool {
   let b = streamB[index];
   let scaleXY = unpack2x16float(b.y);
   let logScale = max(max(scaleXY.x, scaleXY.y), unpack2x16float(b.z).x);
-  let radius = (3.0 * exp(clamp(logScale, -40.0, 20.0))) * chunkLinearMaxScale(chunk);
+  let worldRadius = (MAX_SPLAT_CUTOFF * exp(clamp(logScale, -40.0, 20.0))) * chunkLinearMaxScale(chunk);
+  let filterRadius = ((MAX_SPLAT_CUTOFF * sqrt(0.3)) * -p.z) / min(uFrame.focal.x, uFrame.focal.y);
+  let radius = worldRadius + filterRadius;
   return all(abs(p.xy) <= extent + radius * sqrt(1.0 + tanHalfFov * tanHalfFov));
 }
 

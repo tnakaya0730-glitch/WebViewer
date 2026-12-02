@@ -1,10 +1,11 @@
 mod common;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use common::scratch;
 use optimizer_core::tiles::{self, TilesOptions, encode_tiles, parse_glb, read_accessor, write_glb};
-use optimizer_core::{CancelToken, OptimizeContext, OptimizerError, Pipeline};
+use optimizer_core::{CancelToken, OptimizeContext, OptimizeProgress, OptimizerError, Pipeline, ProgressReporter, Stage};
 use serde_json::{Value, json};
 
 const FAKE_PNG: &[u8] = b"\x89PNG\r\n\x1a\nfake-texture-bytes-for-copy-check";
@@ -525,5 +526,41 @@ fn convert_is_atomic_and_cancellable() {
     assert!(report.nodes > 1);
     assert!(output.join("tileset.json").exists());
     assert!(matches!(tiles::convert(&input, &output, &TilesOptions::default(), &ctx()), Err(OptimizerError::OutputExists(_))));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn cancelling_at_finalize_keeps_the_previous_output_and_cleans_up() {
+    let dir = scratch("tiles-cancel-finalize");
+    let input = dir.join("city.glb");
+    let bytes = city(0.0);
+    std::fs::write(&input, &bytes).unwrap();
+    let output = dir.join("tiles");
+    for force in [false, true] {
+        if force {
+            std::fs::create_dir(&output).unwrap();
+            std::fs::write(output.join("old.txt"), b"previous tiles").unwrap();
+        }
+        let cancel = CancelToken::new();
+        let token = cancel.clone();
+        let progress = ProgressReporter::new(
+            Pipeline::Tiles,
+            Arc::new(move |event: &OptimizeProgress| {
+                if event.stage == Stage::Finalize {
+                    token.cancel();
+                }
+            }),
+        );
+        let ctx = OptimizeContext { cancel, progress, force };
+        assert!(matches!(tiles::convert(&input, &output, &TilesOptions::default(), &ctx), Err(OptimizerError::Cancelled)));
+        if force {
+            assert_eq!(std::fs::read(output.join("old.txt")).unwrap(), b"previous tiles");
+            assert_eq!(std::fs::read_dir(&output).unwrap().count(), 1);
+        } else {
+            assert!(!output.exists());
+        }
+        assert_eq!(std::fs::read(&input).unwrap(), bytes);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1 + usize::from(force));
+    }
     std::fs::remove_dir_all(dir).unwrap();
 }

@@ -56,6 +56,30 @@ struct Node {
     children: Vec<Node>,
 }
 
+impl Node {
+    fn pad_decoded_bounds(&mut self, means: &[Bounds]) {
+        let (min, max) = means[self.lods.range.file];
+        for axis in 0..3 {
+            if min[axis] != max[axis] {
+                let max_abs = self.bound.min[axis].abs().max(self.bound.max[axis].abs());
+                let pad = world_half_step(min[axis], max[axis], max_abs) + max_abs / 16_777_216.0 + 1e-6;
+                self.bound.min[axis] -= pad;
+                self.bound.max[axis] += pad;
+            }
+        }
+        let mut bounds = (self.bound.min, self.bound.max);
+        for child in &mut self.children {
+            child.pad_decoded_bounds(means);
+            extend_bounds(&mut bounds, (child.bound.min, child.bound.max));
+        }
+        (self.bound.min, self.bound.max) = bounds;
+    }
+}
+
+fn world_half_step(log_min: f64, log_max: f64, max_abs: f64) -> f64 {
+    (1.0 + max_abs) * (0.5 * (log_max - log_min) / 65535.0).exp_m1()
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Manifest {
@@ -79,8 +103,9 @@ struct Chunk {
     file: usize,
     points: Vec<Splats>,
     count: usize,
-    bounds: Bounds,
+    positions: Bounds,
     max_node_extent: f64,
+    min_node_extent: f64,
 }
 
 type Schedule<'a> = dyn FnMut(String, Vec<Splats>, usize) -> Result<()> + 'a;
@@ -89,6 +114,7 @@ struct Packer<'a> {
     open: BTreeMap<usize, Chunk>,
     per_level: BTreeMap<usize, usize>,
     names: Vec<String>,
+    means: Vec<Bounds>,
     bytes: u64,
     schedule: &'a mut Schedule<'a>,
     plan: &'a SogMemoryPlan,
@@ -96,7 +122,7 @@ struct Packer<'a> {
 }
 
 impl Packer<'_> {
-    fn add(&mut self, level: usize, splats: &Splats, bounds: Bounds) -> Result<Range> {
+    fn add(&mut self, level: usize, splats: &Splats, positions: Bounds, bound: Bounds) -> Result<Range> {
         let count = splats.len();
         let bytes = record_bytes(splats.coefficients) * count as u64;
         if count > self.plan.max_file_splats || bytes > self.plan.packer_budget {
@@ -104,13 +130,20 @@ impl Packer<'_> {
                 "LOD node with {count} splats exceeds the chunk or packer limit; increase --max-file-splats or reduce --min-node-splats"
             )));
         }
-        let incoming_extent = extent(bounds);
+        let incoming_extent = extent(bound);
         if self.open.get(&level).is_some_and(|chunk| {
-            let mut combined = chunk.bounds;
-            extend_bounds(&mut combined, bounds);
+            let mut combined = chunk.positions;
+            extend_bounds(&mut combined, positions);
+            let min_extent = chunk.min_node_extent.min(incoming_extent);
             chunk.count + count > self.plan.max_file_splats
                 || (chunk.count >= self.min_node_splats
                     && extent(combined) > 4.0 * chunk.max_node_extent.max(incoming_extent).max(1e-4))
+                || (0..3).any(|axis| {
+                    let (min, max) = (combined.0[axis], combined.1[axis]);
+                    let max_abs = min.abs().max(max.abs());
+                    let tolerance = (min_extent * 0.005).max(max_abs / 1_048_576.0).max(1e-4);
+                    world_half_step(super::signed_log(min), super::signed_log(max), max_abs) > tolerance
+                })
         }) {
             self.flush_level(level)?;
         }
@@ -123,13 +156,22 @@ impl Packer<'_> {
             let name = format!("lod{level}_{index}");
             *index += 1;
             self.names.push(name);
-            Chunk { file, points: Vec::new(), count: 0, bounds: EMPTY_BOUNDS, max_node_extent: 0.0 }
+            self.means.push(EMPTY_BOUNDS);
+            Chunk {
+                file,
+                points: Vec::new(),
+                count: 0,
+                positions: EMPTY_BOUNDS,
+                max_node_extent: 0.0,
+                min_node_extent: f64::INFINITY,
+            }
         });
         let range = Range { file: chunk.file, offset: chunk.count, count };
         chunk.count += count;
         self.bytes += bytes;
-        extend_bounds(&mut chunk.bounds, bounds);
+        extend_bounds(&mut chunk.positions, positions);
         chunk.max_node_extent = chunk.max_node_extent.max(incoming_extent);
+        chunk.min_node_extent = chunk.min_node_extent.min(incoming_extent);
         chunk.points.push(splats.clone());
         Ok(range)
     }
@@ -145,8 +187,9 @@ impl Packer<'_> {
     }
 
     fn flush_level(&mut self, level: usize) -> Result<()> {
-        let Chunk { file, count, points, .. } = self.open.remove(&level).unwrap();
+        let Chunk { file, count, points, positions, .. } = self.open.remove(&level).unwrap();
         self.bytes -= record_bytes(points[0].coefficients) * count as u64;
+        self.means[file] = (positions.0.map(super::signed_log), positions.1.map(super::signed_log));
         (self.schedule)(self.names[file].clone(), points, count)
     }
 }
@@ -506,7 +549,7 @@ impl Builder<'_, '_> {
         for child in &children {
             extend_bounds(&mut bounds, (child.bound.min, child.bound.max));
         }
-        let range = self.packer.add(level, splats, positions)?;
+        let range = self.packer.add(level, splats, positions, bounds)?;
         self.limits.lod_splats += range.count as u64;
         if children.is_empty() {
             self.processed_leaves += range.count as u64;
@@ -584,6 +627,7 @@ pub(super) fn encode(
                 open: BTreeMap::new(),
                 per_level: BTreeMap::new(),
                 names: Vec::new(),
+                means: Vec::new(),
                 bytes: 0,
                 schedule: &mut schedule,
                 plan,
@@ -608,7 +652,7 @@ pub(super) fn encode(
             total_leaves,
             last_simplify_report: None,
         };
-        let built = match source {
+        let mut built = match source {
             Source::Resident(splats) => {
                 ctx.progress.report(Stage::Index, 1, 1);
                 ctx.progress.report(Stage::Simplify, 0, total_leaves);
@@ -629,6 +673,7 @@ pub(super) fn encode(
         while let Some((&level, _)) = builder.packer.open.first_key_value() {
             builder.packer.flush_level(level)?;
         }
+        built.node.pad_decoded_bounds(&builder.packer.means);
         let manifest = Manifest {
             version: 1,
             lod_levels: built.node.level + 1,

@@ -6,6 +6,8 @@ import { Camera64 } from '../src/camera/camera64';
 import { loadCopc, materializeCopcPage, MAX_COPC_NODES, readCopcPage, resolveCopcColorShift,
   type CopcEntry, type CopcSource } from '../src/pointcloud/copcLoader';
 import type { PointNode, PointOctree } from '../src/pointcloud/pointOctree';
+import { clearProvisionalPointColors, rgba8 } from '../src/pointcloud/pointPacking';
+import type { PointBatch } from '../src/pointcloud/pointPipeline';
 import type { StreamLayer } from '../src/scene/layerManager';
 import { identityLayerTransform, worldPosition } from '../src/scene/layerTransform';
 import { StreamingScene, type StreamServices } from '../src/scene/streamingScene';
@@ -89,14 +91,26 @@ function serveRanges(bytes: Uint8Array<ArrayBuffer>) {
 function sceneFor(decoder: DecodePool, laz?: StreamServices['laz'], maxCopcNodes = MAX_COPC_NODES) {
   const allocate = vi.fn(() => 0);
   const errors = vi.fn();
+  const gpuPoints = new Map<PointBatch, Uint32Array<ArrayBuffer>>();
+  const reserve = vi.fn((data: Uint32Array<ArrayBuffer>) => {
+    const batch = { count: data.length / 3, pages: [] };
+    const uploaded = new Uint32Array(data.length);
+    gpuPoints.set(batch, uploaded);
+    return { batch, bytes: data.byteLength,
+      write: (offset: number, bytes: number) => uploaded.set(data.subarray(offset / 4, (offset + bytes) / 4), offset / 4),
+      release: () => gpuPoints.delete(batch) };
+  });
+  const recolor = vi.fn((batches: readonly PointBatch[]) => {
+    for (const batch of batches) clearProvisionalPointColors(gpuPoints.get(batch)!);
+  });
   const scene = Reflect.construct(StreamingScene, [
     {}, {}, { allocate, release() {} },
-    { capacity: 100, occupancy: 0, reserve: () => ({ batch: { count: 1 }, bytes: 12, write() {}, release() {} }) },
+    { capacity: 100, occupancy: 0, reserve, clearProvisionalColors: recolor },
     {}, { occupancy: 0 }, { covers: () => true, activate() {}, discard() {} },
     { capacity: () => 1, used: () => 0, releaseUnused() {} },
     { decoder, laz, ready() {}, error: errors }, 64, maxCopcNodes,
   ]) as StreamingScene;
-  return { scene, allocate, errors };
+  return { scene, allocate, errors, gpuPoints, reserve, recolor };
 }
 
 function layerFor(dataset: PointOctree) {
@@ -131,7 +145,7 @@ describe('lazy COPC hierarchy pages', () => {
     bytes.set(fixture().subarray(0, rootOffset));
     const view = new DataView(bytes.buffer);
     view.setBigUint64(477, BigInt(count * 32), true);
-  view.setBigUint64(247, 1n, true);
+    view.setBigUint64(247, 1n, true);
     let i = 0;
     for (let depth = 0; i < count; depth++) {
       const width = 2 ** depth;
@@ -150,6 +164,81 @@ describe('lazy COPC hierarchy pages', () => {
 
     view.setBigUint64(477, BigInt(1_000_001 * 32), true);
     await expect(loadCopc({ kind: 'blob', blob: new Blob([bytes.subarray(0, 589)]) })).rejects.toMatchObject({ code: 'too_large' });
+  });
+
+  it('caps materialized root nodes including the missing ancestors of sparse deep entries', async () => {
+    const count = 85_000;
+    const bytes = new Uint8Array(rootOffset + (count + 1) * 32);
+    bytes.set(fixture().subarray(0, rootOffset));
+    new DataView(bytes.buffer).setBigUint64(477, BigInt((count + 1) * 32), true);
+    writeEntry(bytes, rootOffset, root);
+    for (let i = 0; i < count; i++) {
+      // Each leaf has at least 16 levels with no shared ancestors.
+      writeEntry(bytes, rootOffset + (i + 1) * 32, { ...root, depth: 31, x: (i % 512) * 2 ** 15,
+        y: Math.floor(i / 512) * 2 ** 15, pointCount: 0 });
+    }
+    await expect(loadCopc({ kind: 'blob', blob: new Blob([bytes]) })).rejects.toMatchObject({
+      code: 'too_large', message: 'COPC root hierarchy exceeds 1,250,000 materialized nodes.',
+    });
+  });
+
+  it.each([false, true])('upgrades provisional colors from a bright lazy chunk and repacks residents (worker: %s)', async (worker) => {
+    const bytes = fixture();
+    writeEntry(bytes, rootOffset + 64, b);
+    bytes[leaf.offset] = 1;
+    const decoded = vi.fn(async (compressed: Uint8Array<ArrayBuffer>) => {
+      const raw = new Uint8Array(36);
+      const v = new DataView(raw.buffer);
+      v.setUint8(16, 42);
+      v.setUint16(30, compressed[0] === 1 ? 1000 : 21, true);
+      v.setUint16(32, 137, true);
+      v.setUint16(34, compressed[0] === 1 ? 65_535 : 255, true);
+      return raw;
+    });
+    const laz = { decode: decoded };
+    const channel = worker ? new MessageChannel() : undefined;
+    if (channel) processDecodePort(channel.port1, laz);
+    const decoder = new DecodePool(channel ? [channel.port2] : [], undefined, laz);
+    const { scene, gpuPoints, reserve, recolor } = sceneFor(decoder, worker ? undefined : laz);
+    const signal = new AbortController().signal;
+    try {
+      const dataset = await decoder.decode({ type: 'copc', source: { kind: 'blob', blob: new Blob([bytes]) } }, signal);
+      const header = dataset.copcHeader!;
+      expect(header).toMatchObject({ colorShift: 0, colorShiftSettled: false });
+      const rootChunk = dataset.root.content;
+      if (rootChunk?.kind !== 'copc') throw new Error('Missing root COPC chunk.');
+      expect(rootChunk.sample?.[2]).toBe(rgba8(21, 137, 255));
+      expect(decoded).toHaveBeenCalledTimes(2);
+      const { layer } = layerFor(dataset);
+      const live = scene['copyRoot'](layer);
+      const [lazy, dark] = live.children;
+      const upload = async (node: typeof live) => {
+        const staged = scene['reserve'](node, await scene['decode'](node, signal))!;
+        if (staged.value.kind !== 'point') throw new Error('Expected a point upload.');
+        staged.write(0, staged.bytes);
+        staged.commit?.(0);
+        return { batch: staged.value.batch, release: () => staged.release(0) };
+      };
+      const prior = [await upload(live), await upload(dark!)];
+      expect(prior.map(({ batch }) => gpuPoints.get(batch)?.[2])).toEqual(Array(2).fill(rgba8(21, 137, 255)));
+      await scene['expand'](lazy!, signal, scene['manager']);
+      expect(lazy?.externalState).toBe('expanded');
+      const bright = await upload(lazy!.children[0]!);
+      expect(header).toMatchObject({ colorShift: 8, colorShiftSettled: true });
+      expect(rootChunk.sample).toBeUndefined();
+      scene['refreshPointColors']();
+      scene['refreshPointColors']();
+      expect(recolor).toHaveBeenCalledExactlyOnceWith(prior.map(({ batch }) => batch));
+      expect(prior.map(({ batch }) => gpuPoints.get(batch)?.[2])).toEqual(Array(2).fill(rgba8(0, 0, 0)));
+      for (const { batch } of prior) expect((gpuPoints.get(batch)![1]! >>> 16) & 255).toBe(42);
+      expect(gpuPoints.get(bright.batch)?.[2]).toBe(rgba8(3, 0, 255));
+      expect(reserve).toHaveBeenCalledTimes(3);
+      for (const point of [...prior, bright]) point.release();
+    } finally {
+      scene.clear();
+      decoder.dispose();
+      channel?.port1.close();
+    }
   });
 
   it('reads and materializes every Rust-generated hierarchy page in the EVLR', async () => {

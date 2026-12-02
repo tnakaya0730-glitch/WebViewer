@@ -45,6 +45,10 @@ const MAX_LOG_SCALE: f32 = 20.0;
 const CANCEL_STRIDE: usize = 1 << 16;
 const SH_COEFFICIENTS: [usize; 4] = [0, 3, 8, 15];
 
+pub(crate) fn sh_bands(coefficients: usize) -> u8 {
+    SH_COEFFICIENTS.iter().position(|&n| n == coefficients).unwrap_or(0) as u8
+}
+
 fn bad(message: impl Into<String>) -> OptimizerError {
     OptimizerError::InvalidInput(message.into())
 }
@@ -77,7 +81,7 @@ impl Splats {
     }
 
     pub fn bands(&self) -> usize {
-        SH_COEFFICIENTS.iter().position(|&c| c == self.coefficients).unwrap_or(0)
+        usize::from(sh_bands(self.coefficients))
     }
 
     fn rest_of(&self, i: usize) -> &[f32] {
@@ -405,6 +409,10 @@ pub struct SogFiles {
     pub files: Vec<(String, Vec<u8>)>,
 }
 
+fn signed_log(v: f64) -> f64 {
+    v.signum() * v.abs().ln_1p()
+}
+
 /// Encodes splats as SOG v2, observing `cancel` per k-means iteration and per output file.
 pub fn encode_sog(splats: &Splats, max_palette: usize, cancel: &CancelToken) -> Result<SogFiles> {
     cancel.check()?;
@@ -416,7 +424,7 @@ pub fn encode_sog(splats: &Splats, max_palette: usize, cancel: &CancelToken) -> 
     let plane = |fill: [u8; 4]| -> Vec<u8> { fill.iter().copied().cycle().take(w * h * 4).collect() };
 
     // means: n = sign(v) * ln(1 + |v|), 16-bit per axis split in low/high planes.
-    let log = |v: f32| (v as f64).signum() * (v as f64).abs().ln_1p();
+    let log = |v: f32| signed_log(f64::from(v));
     let mut mins = [f64::INFINITY; 3];
     let mut maxs = [f64::NEG_INFINITY; 3];
     for p in &splats.position {
@@ -894,6 +902,7 @@ pub fn encode_bundle_cancellable(splats: &Splats, options: &SogOptions, cancel: 
 /// Converts a 3DGS `.ply` into a `.sog` bundle or a Streamed SOG directory.
 pub fn convert(input: &Path, output: &Path, options: &SogOptions, ctx: &OptimizeContext) -> Result<OptimizeReport> {
     let started = Instant::now();
+    crate::atomic::check_overlap(input, output, options.temp_dir.as_deref())?;
     crate::atomic::check_output(output, ctx.force)?;
     ctx.cancel.check()?;
     let mut ply = PlyFile::open(input)?;
@@ -905,7 +914,7 @@ pub fn convert(input: &Path, output: &Path, options: &SogOptions, ctx: &Optimize
         coarsen: (options.mode == SogMode::Streamed).then_some(options.coarsen),
         splats: 0,
         dropped_non_finite: 0,
-        sh_bands: SH_COEFFICIENTS.iter().position(|&n| n == coefficients).unwrap_or(0),
+        sh_bands: usize::from(sh_bands(coefficients)),
         lod_levels: 1,
         files: 1,
         lod_splats: 0,
@@ -931,6 +940,12 @@ pub fn convert(input: &Path, output: &Path, options: &SogOptions, ctx: &Optimize
         SogMode::Streamed => {
             let plan = SogMemoryPlan::new(options, coefficients, rayon::current_num_threads())?;
             spill::preflight(ply.layout.count, plan.leaf_capacity)?;
+            let sibling_subpages = 8 * plan.leaf_capacity.div_ceil(4096);
+            if sibling_subpages > 128 {
+                report.warnings.push(format!(
+                    "eight maximum-size LOD leaves need {sibling_subpages} subpages and may exceed staging capacity at the default 512 MiB viewer budget"
+                ));
+            }
             ctx.progress.report(Stage::Read, 0, ply.layout.count);
             if options.max_file_splats > plan.max_file_splats {
                 report

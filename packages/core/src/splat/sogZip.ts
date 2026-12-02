@@ -9,7 +9,7 @@ const nameOf = (bytes: Uint8Array) => new TextDecoder('utf-8', { fatal: true }).
 
 interface Entry { name: string; flags: number; size: number; packed: number; method: number; offset: number }
 
-export async function openSogZip(file: Blob, signal?: AbortSignal): Promise<(name: string) => Promise<Blob>> {
+export async function openSogZip(file: Blob, signal?: AbortSignal): Promise<(name: string, maxBytes?: number) => Promise<Blob>> {
   const read = async (offset: number, size: number) => {
     signal?.throwIfAborted();
     if (offset < 0 || offset + size > file.size) throw new SceneAssetError('truncated', 'Incomplete SOG ZIP section.');
@@ -95,7 +95,8 @@ export async function openSogZip(file: Blob, signal?: AbortSignal): Promise<(nam
       await reader.cancel().catch(() => {});
     }
   };
-  return (name) => {
+  return (name, maxBytes = LIMIT) => {
+    if ((entries.get(name)?.size ?? 0) > maxBytes) limit();
     let pending = loaded.get(name);
     if (!pending) loaded.set(name, pending = extract(name));
     return pending;

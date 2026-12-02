@@ -5,8 +5,13 @@ import { selectCompressedTextureFormat } from '../workers/ktx2Decoder';
 const mipLevels = 10;
 const tableSlots = 4096;
 const entryBytes = 32;
+export const MESH_MATERIAL_TABLE_BYTES = tableSlots * entryBytes;
 export const textureLayerBytes = Math.round(MESH_TEXTURE_SIZE ** 2 * 4 * (1 - 0.25 ** mipLevels) / 0.75);
 export const compressedTextureLayerBytes = 349_552;
+const minimumSecondAtlas = { rgba: 16, compressed: 32 };
+export const MESH_TEXTURE_OVERAGE_BYTES = Math.max(minimumSecondAtlas.rgba * textureLayerBytes,
+  minimumSecondAtlas.compressed * compressedTextureLayerBytes) + textureLayerBytes;
+export const meshTextureBudgetBytes = (budgetMb: number) => Math.floor(budgetMb * 1024 * 1024 * 0.125);
 export type TextureKind = MeshImage['kind'];
 type Kind = TextureKind;
 interface Atlas {
@@ -61,7 +66,7 @@ export class MeshTextures {
 
   static async create(device: GPUDevice, tracker: GpuResourceTracker, budgetMb: number, changed: () => void): Promise<MeshTextures> {
     const table = await tracker.createBuffer({
-      label: 'Mesh material table', size: tableSlots * entryBytes,
+      label: 'Mesh material table', size: MESH_MATERIAL_TABLE_BYTES,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
     }, 'scene-mesh');
     try {
@@ -69,7 +74,7 @@ export class MeshTextures {
         label: 'Mesh texture placeholder', format: 'rgba8unorm', size: [1, 1, 1],
         usage: GPUTextureUsage.COPY_DST | GPUTextureUsage.TEXTURE_BINDING,
       }, 'scene-texture', 4);
-      return new MeshTextures(device, tracker, table, dummy, Math.floor(budgetMb * 1024 * 1024 * 0.125), changed);
+      return new MeshTextures(device, tracker, table, dummy, meshTextureBudgetBytes(budgetMb), changed);
     } catch (error) {
       tracker.destroy(table);
       throw error;
@@ -115,7 +120,7 @@ export class MeshTextures {
       const layerBytes = rgba ? textureLayerBytes : compressedTextureLayerBytes;
       const other = this.atlases[rgba ? 'compressed' : 'rgba'];
       const remaining = this.budgetBytes - (other?.capacity ?? 0) * (rgba ? compressedTextureLayerBytes : textureLayerBytes);
-      const capacity = Math.min(this.device.limits.maxTextureArrayLayers, Math.max(other ? (rgba ? 16 : 32) : 1,
+      const capacity = Math.min(this.device.limits.maxTextureArrayLayers, Math.max(other ? minimumSecondAtlas[kind] : 1,
         Math.floor(remaining / layerBytes)));
       if (rgba) {
         const module = this.device.createShaderModule({ code: mipSource, label: 'Mesh texture mipmaps' });

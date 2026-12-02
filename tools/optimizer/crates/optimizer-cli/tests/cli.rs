@@ -202,8 +202,15 @@ fn sog_auto_inspect_and_errors() {
     assert_eq!(inspect["summary"]["count"], 2_000);
     let header = json(&run(&["inspect", "--header-only", "scene.sog"], &dir));
     assert_eq!(header["summary"]["splatCount"], 2_000);
-    let header = json(&run(&["inspect", "--header-only", "in.ply"], &dir));
-    assert_eq!(header["summary"]["vertexCount"], 2_000);
+    for args in [&["inspect", "in.ply"][..], &["inspect", "--header-only", "in.ply"][..]] {
+        let header = json(&run(args, &dir));
+        assert_eq!(header["summary"]["vertexCount"], 2_000);
+        assert_eq!(header["summary"]["splatCount"], 2_000);
+        assert_eq!(header["summary"]["splats"], 2_000);
+        assert_eq!(header["summary"]["shBands"], 0);
+        assert_eq!(header["summary"]["countSource"], "header");
+        assert_eq!(header["summary"].get("droppedNonFinite"), Some(&Value::Null));
+    }
     let streamed = run(&["sog", "in.ply", "-o", "streamed", "--mode", "streamed", "--min-node-splats", "100"], &dir);
     assert!(streamed.status.success());
     let inspect = json(&run(&["inspect", "streamed"], &dir));
@@ -216,5 +223,101 @@ fn sog_auto_inspect_and_errors() {
     let unknown = run(&["auto", "bad.txt", "-o", "x"], &dir);
     assert_eq!(unknown.status.code(), Some(2));
     assert_eq!(json(&unknown)["code"], "unsupported_input");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn ply_inspect_reports_declared_sh_bands_without_decoding_vertices() {
+    let dir = scratch("inspect-ply");
+    let splats = Splats {
+        coefficients: 3,
+        position: vec![[f32::NAN, 0.0, 0.0]],
+        scale: vec![[-3.0; 3]],
+        rotation: vec![[1.0, 0.0, 0.0, 0.0]],
+        dc: vec![[0.0; 3]],
+        opacity: vec![1.0],
+        rest: vec![0.0; 9],
+    };
+    std::fs::write(dir.join("sh.ply"), write_ply(&splats)).unwrap();
+    let sh = json(&run(&["inspect", "sh.ply"], &dir));
+    assert_eq!(sh["summary"]["splats"], 1);
+    assert_eq!(sh["summary"]["shBands"], 1);
+    std::fs::write(
+        dir.join("ascii.ply"),
+        "ply\nformat ascii 1.0\nelement vertex 1\nproperty float x\nproperty float y\nproperty float z\nend_header\n0 0 0\n",
+    )
+    .unwrap();
+    let ascii = json(&run(&["inspect", "ascii.ply"], &dir));
+    assert_eq!(ascii["summary"]["vertexCount"], 1);
+    assert_eq!(ascii["summary"].get("shBands"), Some(&Value::Null));
+    assert_eq!(ascii["summary"].get("splatCount"), Some(&Value::Null));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn conversions_reject_overlapping_paths_before_staging() {
+    let dir = scratch("overlap");
+    std::fs::create_dir(dir.join("Source")).unwrap();
+    std::fs::create_dir(dir.join("Source/Sub")).unwrap();
+    std::fs::create_dir(dir.join("Cache")).unwrap();
+    std::fs::create_dir(dir.join("Cache/v1.partial-desktop")).unwrap();
+    let pipelines = [
+        ("sog", "source.ply", ply(32), vec!["--mode", "bundle"]),
+        ("sog", "streamed.ply", ply(32), vec!["--mode", "streamed"]),
+        ("copc", "source.las", las(32), vec!["--hierarchy-page-limit", "8"]),
+        ("tiles", "source.glb", b"input must not be opened".to_vec(), vec![]),
+    ];
+    for (pipeline, name, bytes, options) in pipelines {
+        let input = format!("Source/{name}");
+        std::fs::write(dir.join(&input), &bytes).unwrap();
+        let check = |output, temp_dir| {
+            let mut args = vec![pipeline, input.as_str(), "-o", output, "--force"];
+            args.extend_from_slice(&options);
+            if let Some(temp_dir) = temp_dir {
+                args.extend(["--temp-dir", temp_dir]);
+            }
+            run(&args, &dir)
+        };
+        let alias = format!("Source/Sub/../{name}");
+        let mut outputs = vec![input.as_str(), "Source", "Source/Sub/..", ".", "Source/.", alias.as_str()];
+        let mixed_case = format!("source/Sub/../{}", name.to_uppercase());
+        if cfg!(windows) {
+            outputs.push(&mixed_case);
+        }
+        for output in outputs {
+            let result = check(output, None);
+            assert_eq!(json(&result)["code"], "invalid_input", "{pipeline}: {output}");
+        }
+        if pipeline == "copc" || name == "streamed.ply" {
+            let output = "Cache/v1.partial-desktop/optimized";
+            for temp_dir in [output, "Cache/v1.partial-desktop/optimized/sub", "Cache/v1.partial-desktop/Missing/../optimized"] {
+                assert_eq!(json(&check(output, Some(temp_dir)))["code"], "invalid_input", "{pipeline}: {temp_dir}");
+            }
+            if cfg!(any(windows, target_os = "macos")) {
+                let temp_dir = "Cache/v1.partial-desktop/OpTiMiZeD/Sub";
+                assert_eq!(json(&check(output, Some(temp_dir)))["code"], "invalid_input", "{pipeline}: {temp_dir}");
+            }
+            for ancestor in ["Cache", "Cache/v1.partial-desktop"] {
+                let result = check(output, Some(ancestor));
+                assert!(result.status.success(), "{pipeline}: {}", String::from_utf8_lossy(&result.stdout));
+            }
+            let output = dir.join(output);
+            if output.is_dir() {
+                std::fs::remove_dir_all(output).unwrap();
+            } else {
+                std::fs::remove_file(output).unwrap();
+            }
+        }
+        assert_eq!(std::fs::read(dir.join(&input)).unwrap(), bytes);
+    }
+    for folder in ["", "Source", "Source/Sub", "Cache", "Cache/v1.partial-desktop"] {
+        for entry in std::fs::read_dir(dir.join(folder)).unwrap() {
+            let name = entry.unwrap().file_name();
+            let name = name.to_str().unwrap();
+            assert!(name == "v1.partial-desktop" || !name.contains(".partial-"), "{name}");
+            assert!(!name.contains(".scratch-"), "{name}");
+        }
+    }
+    assert_eq!(std::fs::read_dir(dir.join("Cache/v1.partial-desktop")).unwrap().count(), 0);
     std::fs::remove_dir_all(dir).unwrap();
 }

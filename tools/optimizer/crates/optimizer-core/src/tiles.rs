@@ -1423,6 +1423,7 @@ pub fn encode_tiles(bytes: &[u8], options: &TilesOptions, ctx: &OptimizeContext)
 /// Converts a GLB into a 3D Tiles 1.1 directory.
 pub fn convert(input: &Path, output: &Path, options: &TilesOptions, ctx: &OptimizeContext) -> Result<OptimizeReport> {
     let started = Instant::now();
+    crate::atomic::check_overlap(input, output, None)?;
     let partial = PartialDir::new(output, ctx.force)?;
     let bytes = crate::read_input(input)?;
     let result = encode_tiles(&bytes, options, ctx)?;
@@ -1433,6 +1434,7 @@ pub fn convert(input: &Path, output: &Path, options: &TilesOptions, ctx: &Optimi
         ctx.progress.report(Stage::Write, i as u64 + 1, total);
     }
     ctx.progress.report(Stage::Finalize, 0, 1);
+    ctx.cancel.check()?;
     partial.commit()?;
     ctx.progress.report(Stage::Done, 1, 1);
     let mut report = OptimizeReport::new(Pipeline::Tiles, input, output);

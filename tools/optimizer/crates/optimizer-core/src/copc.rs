@@ -1281,6 +1281,7 @@ fn encode_input(
 /// Converts `input` (LAS/LAZ) into `output` (`.copc.laz`) atomically.
 pub fn convert(input: &Path, output: &Path, options: &CopcOptions, ctx: &OptimizeContext) -> Result<OptimizeReport> {
     let started = Instant::now();
+    crate::atomic::check_overlap(input, output, options.temp_dir.as_deref())?;
     let partial = PartialFile::new(output, ctx.force)?;
     ctx.progress.report(Stage::Read, 0, 1);
     let read_error = |error| OptimizerError::io(input, error);

@@ -77,7 +77,7 @@ struct Element {
     properties: Vec<(String, Scalar)>,
 }
 
-pub(super) struct Layout {
+pub(crate) struct Layout {
     pub count: u64,
     pub coefficients: usize,
     start: u64,
@@ -86,7 +86,7 @@ pub(super) struct Layout {
 }
 
 impl Layout {
-    fn parse(header: &[u8], file_len: u64) -> Result<Self> {
+    pub(crate) fn parse(header: &[u8], file_len: u64) -> Result<Self> {
         let mut lines = std::str::from_utf8(header).map_err(|_| bad("PLY header is not UTF-8"))?.lines();
         if lines.next() != Some("ply") {
             return Err(bad("not a PLY file"));

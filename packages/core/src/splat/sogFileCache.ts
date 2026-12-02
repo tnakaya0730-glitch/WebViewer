@@ -1,6 +1,6 @@
 import { SceneAssetError } from '../scene/assetError';
 import type { ChunkTransform64 } from '../contracts/coordinates';
-import { loadSog } from './sogLoader';
+import { loadSog, sogDecodeGate, type SogDecodeGate } from './sogLoader';
 import type { SogRange } from './streamedSog';
 import type { SplatDataset } from './syntheticSplats';
 import { addPosition, allocate, finish } from './loaders';
@@ -58,29 +58,14 @@ export class SogFileCache {
   private readonly files = new Map<string, { data: SplatDataset; bytes: number }>();
   private readonly loading = new Map<string, Loading>();
   private bytes = 0;
-  private fetching = 0;
-  private readonly waiting: (() => void)[] = [];
 
   constructor(private readonly loadOverride?: (url: string, signal: AbortSignal) => Promise<SplatDataset>,
-    private readonly decodeWebp?: WebpDecoder) {}
-
-  private async fetch<T>(task: () => Promise<T>, signal: AbortSignal): Promise<T> {
-    if (this.fetching >= 6) await new Promise<void>((resolve) => this.waiting.push(resolve));
-    else this.fetching++;
-    try {
-      signal.throwIfAborted();
-      return await task();
-    } finally {
-      const next = this.waiting.shift();
-      if (next) next();
-      else this.fetching--;
-    }
-  }
+    private readonly decodeWebp?: WebpDecoder, private readonly gate: SogDecodeGate = sogDecodeGate) {}
 
   private load(url: string, signal: AbortSignal): Promise<SplatDataset> {
     if (this.loadOverride) return this.loadOverride(url, signal);
     if (url.startsWith(syntheticPrefix)) return syntheticFile(url, signal);
-    return loadSog({ url }, url, signal, this.decodeWebp, undefined, (task) => this.fetch(task, signal));
+    return loadSog({ url }, url, signal, this.decodeWebp, undefined, this.gate);
   }
 
   get residentBytes(): number { return this.bytes; }

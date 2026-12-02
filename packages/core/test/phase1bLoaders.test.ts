@@ -15,7 +15,7 @@ import { imageDimensions } from '../src/scene/imageDimensions';
 import { sniffAssetJson } from '../src/scene/assetFormat';
 import type { LodNode } from '../src/scene/streamingGeometry';
 import { loadSplatFile } from '../src/splat/loaders';
-import { loadSog } from '../src/splat/sogLoader';
+import { decodeSog, loadSog, SogDecodeGate } from '../src/splat/sogLoader';
 import { SogFileCache } from '../src/splat/sogFileCache';
 import { openSogZip } from '../src/splat/sogZip';
 import { readStreamB } from '../src/splat/splatPacking';
@@ -232,6 +232,17 @@ const injectWebp: WebpDecoder = async (file, width, height) => {
   return { width, height, rgba };
 };
 
+function webpHeader(width: number, height: number): Blob {
+  // Only the dimensions are present. The decode tests supply pixels separately.
+  const bytes = Uint8Array.of(82, 73, 70, 70, 22, 0, 0, 0, 87, 69, 66, 80, 86, 80, 56, 88, 10, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+  for (const [i, side] of [width, height].entries()) {
+    bytes[24 + i * 3] = side - 1;
+    bytes[25 + i * 3] = (side - 1) >>> 8;
+  }
+  return new Blob([bytes]);
+}
+
 describe('SOG v2 and LOD v1', () => {
   it('matches equivalent PLY streams, angles, log scales and padded spherical harmonics', async () => {
     const sog = await loadSog({ blob: await blob('example.sog') }, 'example.sog', signal(), injectWebp);
@@ -251,12 +262,8 @@ describe('SOG v2 and LOD v1', () => {
     }
   });
 
-  it('retains file slices across REPLACE levels and respects the six-fetch cap', async () => {
-    let active = 0, peak = 0;
-    const fetch = vi.fn(async (value: string) => {
-      peak = Math.max(peak, ++active);
-      try { return new Response(await blob(new URL(value).pathname.slice(1))); } finally { active--; }
-    });
+  it('retains file slices across REPLACE levels', async () => {
+    const fetch = vi.fn(async (value: string) => new Response(await blob(new URL(value).pathname.slice(1))));
     vi.stubGlobal('fetch', fetch);
     const decode = vi.fn(injectWebp);
     const source = await createStreamedSplatSource(JSON.parse(await (await blob('lod-meta.json')).text()), assetUrl, 'lod', signal());
@@ -280,7 +287,76 @@ describe('SOG v2 and LOD v1', () => {
     expect(await read(coarse!)).toEqual(low);
     expect(fetch).not.toHaveBeenCalled();
     expect(decode).not.toHaveBeenCalled();
-    expect(peak).toBeLessThanOrEqual(6);
+  });
+
+  it('rejects excessive padding and mismatched SH palette or labels before calling any decoder', async () => {
+    const meta = JSON.parse(await (await blob('sog/meta.json')).text());
+    const decode = vi.fn(injectWebp);
+    const oversized = webpHeader(8192, 8192);
+    const normal = webpHeader(4, 2);
+    const [palette, labels] = meta.shN.files as [string, string];
+    await expect(decodeSog({ ...meta, shN: undefined }, async () => oversized, '', signal(), decode))
+      .rejects.toMatchObject({ code: 'bad_header' });
+    await expect(decodeSog(meta, async () => normal, '', signal(), decode)).rejects.toMatchObject({ code: 'bad_header' });
+    await expect(decodeSog(meta, async (name) => name === palette ? webpHeader(192, 1) : name === labels ? webpHeader(2, 4) : normal,
+      '', signal(), decode)).rejects.toMatchObject({ code: 'bad_header' });
+    expect(decode).not.toHaveBeenCalled();
+  });
+
+  it('holds a weighted reservation from plane fetch through decode and releases it after abort', async () => {
+    const { shN: _, ...meta } = JSON.parse(await (await blob('sog/meta.json')).text());
+    const fetched = new Set<string>();
+    vi.stubGlobal('fetch', vi.fn(async (input: string) => {
+      const [, file, plane] = new URL(input).pathname.split('/');
+      const large = file === 'large';
+      if (plane === 'meta.json') return Response.json({ ...meta, count: large ? 600_000 : 8 });
+      fetched.add(file!);
+      return new Response(large ? webpHeader(1000, 600) : webpHeader(4, 2));
+    }));
+    let releaseSmall!: () => void, releaseLarge!: () => void;
+    const small = new Promise<void>((resolve) => { releaseSmall = resolve; });
+    const large = new Promise<void>((resolve) => { releaseLarge = resolve; });
+    let smallDecodes = 0, largeDecodes = 0;
+    const decode: WebpDecoder = async (_file, width, height) => {
+      if (width === 1000) { largeDecodes++; await large; }
+      else { smallDecodes++; await small; }
+      const rgba = new Uint8Array(width * height * 4).fill(252);
+      return { width, height, rgba };
+    };
+    const cache = new SogFileCache(undefined, decode, new SogDecodeGate(20 * 1024 ** 2));
+    const read = (file: string, abort?: AbortSignal) =>
+      cache.slices(`https://fixtures.invalid/${file}/meta.json`, [{ offset: 0, count: 1 }], abort ?? signal());
+    const first = read('small-a'), second = read('small-b');
+    const abort = new AbortController();
+    try {
+      await vi.waitFor(() => expect(smallDecodes).toBe(2));
+      const big = read('large', abort.signal);
+      const stopped = expect(big).rejects.toMatchObject({ name: 'AbortError' });
+      await vi.waitFor(() => expect(fetch).toHaveBeenCalledWith(expect.stringContaining('/large/meta.json'), expect.anything()));
+      expect(fetched.has('large')).toBe(false);
+      releaseSmall();
+      await Promise.all([first, second]);
+      await vi.waitFor(() => expect(largeDecodes).toBe(1));
+      const queuedController = new AbortController();
+      const queued = read('queued', queuedController.signal);
+      await vi.waitFor(() => expect(fetch).toHaveBeenCalledWith(expect.stringContaining('/queued/meta.json'), expect.anything()));
+      expect(fetched.has('queued')).toBe(false);
+      const cancelled = expect(queued).rejects.toMatchObject({ name: 'AbortError' });
+      queuedController.abort();
+      await cancelled;
+      abort.abort();
+      await stopped;
+      const next = read('next');
+      await vi.waitFor(() => expect(fetch).toHaveBeenCalledWith(expect.stringContaining('/next/meta.json'), expect.anything()));
+      expect(fetched.has('next')).toBe(false);
+      releaseLarge();
+      await expect(next).resolves.toHaveLength(1);
+      expect(fetched).toEqual(new Set(['small-a', 'small-b', 'large', 'next']));
+    } finally {
+      abort.abort();
+      releaseSmall();
+      releaseLarge();
+    }
   });
 
   it('preflights oversized WebP and invalid image data', () => {

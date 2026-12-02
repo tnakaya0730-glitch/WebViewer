@@ -722,6 +722,7 @@ mod tests {
             vertex_count: None,
             point_count: None,
             splat_count: None,
+            sh_bands: None,
         };
         assert_eq!(preview(&header), (true, false));
         header.size_bytes += 1;

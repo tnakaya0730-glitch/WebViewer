@@ -1,11 +1,20 @@
 import { DepthContractConstants as depth } from '../contracts/coordinates';
-import { ArenaPageAllocator, arenaByteLimit } from '../gpu/arenaAllocator';
+import { ArenaPageAllocator } from '../gpu/arenaAllocator';
 import { bufferUpload } from '../gpu/bufferUpload';
 import type { GpuResourceTracker } from '../gpu/resourceTracker';
 import { SceneAssetError } from '../scene/assetError';
-import { POINT_BYTES, POINT_PAGE_BYTES, POINTS_PER_PAGE } from './pointPacking';
+import { POINT_BYTES, POINTS_PER_PAGE, pointArenaPages } from './pointPacking';
 import { pickBindGroupLayout } from '../picking/pickLayout';
 import wgsl from './points.wgsl?raw';
+
+const clearColorsShader = `
+@group(0) @binding(0) var<storage, read_write> points: array<u32>;
+@compute @workgroup_size(256)
+fn clearProvisionalColors(@builtin(global_invocation_id) id: vec3u) {
+  let color = id.x * 3u + 2u;
+  if (color < arrayLength(&points)) { points[color] &= 0xff000000u; }
+}
+`;
 
 interface PointPage { base: number; count: number }
 export interface PointBatch { pages: PointPage[]; count: number }
@@ -17,6 +26,7 @@ export class PointPipeline {
     private readonly pipeline: GPURenderPipeline,
     private readonly group: GPUBindGroup,
     private readonly pick: GPURenderPipeline,
+    private readonly clearColorsPipeline: GPUComputePipeline,
   ) {}
 
   static async create(device: GPUDevice, tracker: GpuResourceTracker, frame: GPUBuffer, chunks: GPUBuffer, meta: GPUBuffer, budgetMb: number, color: GPUTextureFormat) {
@@ -35,19 +45,21 @@ export class PointPipeline {
       fragment: { module, entryPoint: picking ? 'fsPointsPick' : 'fsPoints', targets: [{ format: picking ? 'rg32uint' : color }] },
       depthStencil: { format: depth.format, depthCompare: depth.compare, depthWriteEnabled: true },
     });
-    const [pipeline, pick] = await Promise.all([build(false), build(true)]);
+    const [pipeline, pick, clearColors] = await Promise.all([build(false), build(true), device.createComputePipelineAsync({
+      label: 'Normalize provisional COPC colors', layout: 'auto',
+      compute: { module: device.createShaderModule({ code: clearColorsShader }), entryPoint: 'clearProvisionalColors' },
+    })]);
     const arena = new ArenaPageAllocator(device, tracker, 'Packed point arena', POINT_BYTES, {
       pageElements: POINTS_PER_PAGE, category: 'scene-points',
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST, fixed: true,
     });
     try {
-      const bytes = Math.min(96 * 1024 * 1024 * budgetMb / 512, arenaByteLimit(device.limits));
-      await arena.reserve(Math.max(1, Math.floor(bytes / POINT_PAGE_BYTES)));
+      await arena.reserve(pointArenaPages(budgetMb, device.limits));
       const group = device.createBindGroup({
         layout,
         entries: [frame, chunks, arena.buffer, meta].map((buffer, binding) => ({ binding, resource: { buffer } })),
       });
-      return new PointPipeline(device, arena, pipeline, group, pick);
+      return new PointPipeline(device, arena, pipeline, group, pick, clearColors);
     } catch (error) {
       arena.dispose();
       throw error;
@@ -76,6 +88,24 @@ export class PointPipeline {
         for (const { pageSlot } of slots) this.arena.releaseImmediately(pageSlot);
       },
     };
+  }
+
+  clearProvisionalColors(batches: readonly PointBatch[]): void {
+    if (!batches.length) return;
+    const encoder = this.device.createCommandEncoder({ label: 'Normalize resident COPC colors' });
+    const pass = encoder.beginComputePass();
+    const pipeline = this.clearColorsPipeline;
+    const layout = pipeline.getBindGroupLayout(0);
+    pass.setPipeline(pipeline);
+    for (const { pages } of batches) for (const { base, count } of pages) {
+      pass.setBindGroup(0, this.device.createBindGroup({
+        layout,
+        entries: [{ binding: 0, resource: { buffer: this.arena.buffer, offset: base * POINT_BYTES, size: count * POINT_BYTES } }],
+      }));
+      pass.dispatchWorkgroups(Math.ceil(count / 256));
+    }
+    pass.end();
+    this.device.queue.submit([encoder.finish()]);
   }
 
   draw(pass: GPURenderPassEncoder, batches: readonly { slot: number; batch: PointBatch }[], matrix?: GPUBindGroup): number {

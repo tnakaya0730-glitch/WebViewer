@@ -179,10 +179,12 @@ export class SplatPipeline {
     private readonly streamingError?: (layer: StreamedSplatLayer, error: unknown) => void,
     reallocated?: () => void,
     readonly residentCountLimit?: number,
+    readonly plannedStreamingPages?: number,
   ) {
     const requestedCount = residentCountLimit ?? (arenaBudgetMb === null ? null : fixedSplatCount(arenaBudgetMb));
     this.fixedCount = requestedCount === null ? null : Math.min(requestedCount, streamingMode
-      ? streamingSplatPageCapacity(requestedCount, device.limits) * PAGE_ELEMENTS : 2_500_000);
+      ? Math.min(plannedStreamingPages ?? Infinity, streamingSplatPageCapacity(requestedCount, device.limits)) * PAGE_ELEMENTS
+      : 2_500_000);
     this.shNeutral = streamingMode ? new Uint8Array(SUB_PAGE_ELEMENTS * 48).fill(0x80) : null;
     this.streamingActive = streamingMode ? new Uint8Array(MAX_LOGICAL_PAGES) : null;
     this.streamingTable = streamingMode ? new Uint32Array(MAX_LOGICAL_PAGES * 4) : null;
@@ -200,10 +202,10 @@ export class SplatPipeline {
     device: GPUDevice, tracker: GpuResourceTracker, color: GPUTextureFormat, depth: GPUTextureFormat,
     diagnostics: string[], port: MessagePort | null, useShared: boolean, wake: () => void, arenaBudgetMb: number | null,
     streamingMode = false, decode?: DecodePool, streamingError?: (layer: StreamedSplatLayer, error: unknown) => void,
-    reallocated?: () => void, streamingCount?: number,
+    reallocated?: () => void, streamingCount?: number, plannedStreamingPages?: number,
   ): Promise<SplatPipeline> {
     const activePageCapacity = streamingMode ? MAX_ACTIVE_PAGES : staticActivePageCapacity;
-    const cullShader = `const ACTIVE_PAGE_CAPACITY = ${activePageCapacity}u;\n` + common + cull;
+    const cullShader = PROJECTED_SPLAT_WGSL + `const ACTIVE_PAGE_CAPACITY = ${activePageCapacity}u;\n` + common + cull;
     const [radix, cullPipelines, scans, projection, rasterModule] = await Promise.all([
       GpuRadixSort.create(device, tracker, diagnostics),
       computePipelines(device, cullShader, ['csCullCount', 'csCompact'], diagnostics),
@@ -237,7 +239,7 @@ export class SplatPipeline {
     ]);
     return new SplatPipeline(device, tracker, radix, { ...cullPipelines, ...scans }, projection, rasterPipeline,
       control, dispatchArgs, frameUniform, splatUniform, pageUniform, activePageUniform, layerUniform, readbacks, port,
-      useShared, wake, arenaBudgetMb, streamingMode, decode, streamingError, reallocated, streamingCount);
+      useShared, wake, arenaBudgetMb, streamingMode, decode, streamingError, reallocated, streamingCount, plannedStreamingPages);
   }
 
   isPrepared(settings: ViewerSettings, source: SplatDataset | readonly SplatRenderLayer[] | null): boolean {
@@ -511,7 +513,7 @@ export class SplatPipeline {
         blocks: this.streamingMode ? splatBlockLayout(pageCounts).blocks : blocks, maxBlocks, splitPage,
         chunkLayers, projected, pickSegments, degree, requestedDegree: settings.splatShDegree, order, prepass, project, raster, chunkTable,
         staticChunks, cpuRefs, dispose, rows, transforms: [], chunks: data.chunks.slice(), projectSh0,
-        signature: new Float32Array(rows.length + 16 + 5), cameraPosition: new Float64Array(3).fill(NaN),
+        signature: new Float32Array(rows.length + 16 + 7), cameraPosition: new Float64Array(3).fill(NaN),
         cpuPageVisibility: new Uint8Array(pageLayers.length), layerStates: [], visibleBounds: layers ? null : data.bounds };
       if (transfer) {
         this.copyStreamedPages(transfer, donors);
@@ -885,6 +887,8 @@ export class SplatPipeline {
     const view = camera.getViewRotationMatrix();
     const tanY = Math.fround(Math.tan(camera.fovYRad / 2));
     const tanX = Math.fround(tanY * aspect);
+    const focalX = Math.fround(width / (2 * tanX));
+    const focalY = Math.fround(height / (2 * tanY));
     const near = Math.fround(camera.near);
     const guardband = Math.fround(settings.splatSortThrottleHz ? 1.2 : 1);
     if (state.layers?.some(({ layerSlot }, i) => state.layerStates[i] !== layers?.get(layerSlot)) ||
@@ -920,7 +924,7 @@ export class SplatPipeline {
     ) ** 2, 0) : near * near * 4;
     const [l0, l1] = keyRange(near, farBoundSq);
     this.frameData.set(view);
-    this.frameData.set([width, height, width / (2 * tanX), height / (2 * tanY), tanX, tanY, near, 0], 16);
+    this.frameData.set([width, height, focalX, focalY, tanX, tanY, near, 0], 16);
     this.uniformWords.set([state.logicalSlots.length, state.blocks * SPLAT_TILE, settings.splatSortKeyBits, state.splitPage * PAGE_ELEMENTS]);
     // Even at twice the viewport size, an offscreen center near this cap can clip a splat with sigma much larger than the cap.
     this.uniformFloats.set([l0, l1, guardband, Math.min(Math.max(width, height) * 2, 32768)], 4);
@@ -945,7 +949,7 @@ export class SplatPipeline {
     queue.writeBuffer(this.frameUniform, 0, this.frameData);
     if (rowsChanged) queue.writeBuffer(state.chunkTable, 0, rows);
     this.rowsDirty = false;
-    return { rows, view, near, tanX, tanY, guardband, l0, l1, keyBits: settings.splatSortKeyBits,
+    return { rows, view, near, tanX, tanY, focalX, focalY, guardband, l0, l1, keyBits: settings.splatSortKeyBits,
       pageVisibility: state.cpuPageVisibility, pageCounts: state.pageCounts };
   }
 
@@ -1001,7 +1005,8 @@ export class SplatPipeline {
     const { signature } = state;
     signature.set(view.rows);
     signature.set(view.view, view.rows.length);
-    signature.set([view.near, view.tanX, view.tanY, view.guardband, view.keyBits], view.rows.length + view.view.length);
+    signature.set([view.near, view.tanX, view.tanY, view.focalX, view.focalY, view.guardband, view.keyBits],
+      view.rows.length + view.view.length);
     let sorted = false;
     if (cpu) {
       this.forceCpuSort ||= force;

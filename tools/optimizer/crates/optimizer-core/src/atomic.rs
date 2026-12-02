@@ -17,6 +17,129 @@ use std::time::Duration;
 
 use crate::{CancelToken, OptimizerError, Result};
 
+/// Checks conversion paths before creating any output or scratch directories.
+pub(crate) fn check_overlap(input: &Path, output: &Path, temp_dir: Option<&Path>) -> Result<()> {
+    // Components normally elide a trailing `.`, which is unsafe as a staging target.
+    let leaf = output
+        .as_os_str()
+        .as_encoded_bytes()
+        .rsplit(|&byte| byte == b'/' || cfg!(windows) && byte == b'\\')
+        .find(|part| !part.is_empty());
+    if output.file_name().is_none() || matches!(leaf, Some(b"." | b"..")) {
+        return Err(OptimizerError::InvalidInput(format!("output must name a file or directory: {}", output.display())));
+    }
+    let target = ResolvedPath::new(output)?;
+    if target.contains(&ResolvedPath::new(input)?) {
+        return Err(OptimizerError::InvalidInput(format!("output overlaps the input: {}", output.display())));
+    }
+    if let Some(dir) = temp_dir
+        && target.contains(&ResolvedPath::new(dir)?)
+    {
+        return Err(OptimizerError::InvalidInput(format!("scratch directory overlaps the output: {}", dir.display())));
+    }
+    Ok(())
+}
+
+struct ResolvedPath {
+    path: PathBuf,
+    existing_components: usize,
+    absolute: PathBuf,
+    lexical_fallback: bool,
+}
+
+impl ResolvedPath {
+    fn new(path: &Path) -> Result<Self> {
+        Self::resolve(path, Path::canonicalize)
+    }
+
+    fn resolve(path: &Path, canonicalize: impl Fn(&Path) -> io::Result<PathBuf>) -> Result<Self> {
+        let from_io = |error| OptimizerError::io(path, error);
+        let absolute = std::path::absolute(path).map_err(from_io)?;
+        let mut ancestor = absolute.as_path();
+        let mut tail = Vec::new();
+        let mut lexical_fallback = false;
+        let mut resolved = loop {
+            match canonicalize(ancestor) {
+                Ok(existing) => break existing,
+                Err(error) if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => {
+                    let Some(parent) = ancestor.parent() else { return Err(from_io(error)) };
+                    tail.push(ancestor.components().next_back().unwrap());
+                    ancestor = parent;
+                }
+                Err(_) => {
+                    // Some filesystems can open paths without supporting canonicalization.
+                    lexical_fallback = true;
+                    break lexical_normalize(ancestor);
+                }
+            }
+        };
+        let lexical_ancestor = lexical_fallback;
+        let mut existing_components = if lexical_ancestor { 0 } else { resolved.components().count() };
+        let mut missing = 0;
+        for component in tail.into_iter().rev() {
+            match component {
+                Component::ParentDir => {
+                    resolved.pop();
+                    if missing > 0 {
+                        missing -= 1;
+                    } else if !lexical_ancestor {
+                        existing_components = resolved.components().count();
+                    }
+                }
+                Component::Normal(name) => {
+                    resolved.push(name);
+                    // A collapsed missing segment can lead back to an existing path.
+                    if missing == 0 && !lexical_ancestor {
+                        match canonicalize(&resolved) {
+                            Ok(existing) => {
+                                resolved = existing;
+                                existing_components = resolved.components().count();
+                                continue;
+                            }
+                            Err(error) if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => {}
+                            Err(_) => lexical_fallback = true,
+                        }
+                    }
+                    missing += 1;
+                }
+                _ => {}
+            }
+        }
+        Ok(Self { path: resolved, existing_components, absolute, lexical_fallback })
+    }
+
+    fn contains(&self, other: &Self) -> bool {
+        path_contains(&self.path, &other.path, self.existing_components.min(other.existing_components))
+            || ((self.lexical_fallback || other.lexical_fallback)
+                && path_contains(&lexical_normalize(&self.absolute), &lexical_normalize(&other.absolute), 0))
+    }
+}
+
+fn lexical_normalize(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        if component == Component::ParentDir {
+            normalized.pop();
+        } else {
+            normalized.push(component.as_os_str());
+        }
+    }
+    normalized
+}
+
+fn path_contains(path: &Path, other: &Path, fold_from: usize) -> bool {
+    let mut components = other.components();
+    path.components().enumerate().all(|(i, part)| {
+        components.next().is_some_and(|other_part| {
+            part == other_part
+                || (cfg!(any(windows, target_os = "macos"))
+                    && i >= fold_from
+                    && part.as_os_str().to_string_lossy().to_lowercase()
+                        == other_part.as_os_str().to_string_lossy().to_lowercase())
+        })
+    })
+}
+
 /// Fails with [`OptimizerError::OutputExists`] unless `force` is set or `path` is free.
 pub fn check_output(path: &Path, force: bool) -> Result<()> {
     if !force && fs::symlink_metadata(path).is_ok() {
@@ -333,6 +456,34 @@ mod tests {
             fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
         names.sort();
         names
+    }
+
+    #[test]
+    fn falls_back_to_lexical_paths_when_a_filesystem_cannot_canonicalize() {
+        let dir = scratch("lexical-fallback");
+        let output = dir.join("scene");
+        fs::create_dir(&output).unwrap();
+        let input = output.join("source.ply");
+        fs::write(&input, b"source").unwrap();
+        let unsupported = || io::Error::new(io::ErrorKind::Unsupported, "cannot canonicalize this path");
+        let fallback = ResolvedPath::resolve(&dir.join("missing/../scene"), |_| Err(unsupported())).unwrap();
+        assert_eq!(fallback.path, output);
+        assert!(fallback.contains(&ResolvedPath::new(&input).unwrap()));
+
+        let requested = output.join("scratch");
+        let first = std::cell::Cell::new(true);
+        let fallback = ResolvedPath::resolve(&requested, |path| {
+            if path.file_name().is_some_and(|name| name == "scratch") {
+                if first.replace(false) { Err(io::ErrorKind::NotFound.into()) } else { Err(unsupported()) }
+            } else {
+                path.canonicalize()
+            }
+        })
+        .unwrap();
+        assert!(!first.get());
+        assert!(fallback.lexical_fallback);
+        assert!(ResolvedPath::new(&output).unwrap().contains(&fallback));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

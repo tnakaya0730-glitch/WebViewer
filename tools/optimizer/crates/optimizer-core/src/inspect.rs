@@ -34,6 +34,7 @@ pub struct AssetHeader {
     pub vertex_count: Option<u64>,
     pub point_count: Option<u64>,
     pub splat_count: Option<u64>,
+    pub sh_bands: Option<u8>,
 }
 
 fn bytes<const N: usize>(data: &[u8], offset: usize) -> Option<[u8; N]> {
@@ -63,14 +64,8 @@ fn glb_vertices(data: &[u8]) -> Option<u64> {
     positions.into_iter().try_fold(0u64, |sum, index| sum.checked_add(json["accessors"][index]["count"].as_u64()?))
 }
 
-fn ply_vertices(data: impl Read) -> io::Result<Option<(u64, bool)>> {
-    let mut reader = BufReader::with_capacity(1024, data);
-    let bytes = match crate::sog::ply::header_bytes(&mut reader) {
-        Ok(header) => header,
-        Err(error) if error.kind() == io::ErrorKind::InvalidData => return Ok(None),
-        Err(error) => return Err(error),
-    };
-    let Ok(header) = std::str::from_utf8(&bytes) else { return Ok(None) };
+fn ply_vertices(bytes: &[u8]) -> Option<(u64, bool)> {
+    let header = std::str::from_utf8(bytes).ok()?;
     let mut vertices = None;
     let mut gaussian = false;
     let mut in_vertex = false;
@@ -87,7 +82,7 @@ fn ply_vertices(data: impl Read) -> io::Result<Option<(u64, bool)>> {
             _ => {}
         }
     }
-    Ok(vertices.map(|count| (count, gaussian)))
+    vertices.map(|count| (count, gaussian))
 }
 
 fn sog_meta(file: &mut File, data: &mut Vec<u8>) -> io::Result<Option<Value>> {
@@ -143,6 +138,7 @@ pub fn inspect_header(path: &Path) -> Result<AssetHeader> {
     let mut vertex_count = None;
     let mut point_count = None;
     let mut splat_count = None;
+    let mut sh_bands = None;
     let format = match data.as_slice() {
         b"LASF" => {
             read_prefix(&mut file, &mut data, 227).map_err(from_io)?;
@@ -185,9 +181,18 @@ pub fn inspect_header(path: &Path) -> Result<AssetHeader> {
             AssetFormat::Sog
         }
         b"ply\n" | b"ply\r" => {
-            let (vertices, gaussian) = ply_vertices(Cursor::new(data).chain(file)).map_err(from_io)?.ok_or_else(invalid)?;
-            vertex_count = Some(vertices);
-            splat_count = gaussian.then_some(vertices);
+            let mut reader = BufReader::with_capacity(1024, Cursor::new(data).chain(file));
+            let header = crate::sog::ply::header_bytes(&mut reader)
+                .map_err(|error| if error.kind() == io::ErrorKind::InvalidData { invalid() } else { from_io(error) })?;
+            if let Ok(layout) = crate::sog::ply::Layout::parse(&header, metadata.len()) {
+                vertex_count = Some(layout.count);
+                splat_count = Some(layout.count);
+                sh_bands = Some(crate::sog::sh_bands(layout.coefficients));
+            } else {
+                let (vertices, gaussian) = ply_vertices(&header).ok_or_else(invalid)?;
+                vertex_count = Some(vertices);
+                splat_count = gaussian.then_some(vertices);
+            }
             AssetFormat::Ply
         }
         _ if name == "tileset.json" => AssetFormat::Tileset,
@@ -208,5 +213,5 @@ pub fn inspect_header(path: &Path) -> Result<AssetHeader> {
         }
         _ => return Err(OptimizerError::UnsupportedInput(format!("cannot inspect {name}"))),
     };
-    Ok(AssetHeader { format, size_bytes: metadata.len(), vertex_count, point_count, splat_count })
+    Ok(AssetHeader { format, size_bytes: metadata.len(), vertex_count, point_count, splat_count, sh_bands })
 }

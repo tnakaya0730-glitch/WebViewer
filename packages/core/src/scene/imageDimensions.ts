@@ -1,6 +1,6 @@
 import { SceneAssetError } from './assetError';
 
-export function imageDimensions(bytes: Uint8Array, type?: string): [number, number] {
+export function imageDimensions(bytes: Uint8Array, type?: string, maxSide = 8192): [number, number] {
   const v = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const is = (n: number, id: number) => n + 4 <= bytes.length && v.getUint32(n) === id;
   const u24 = (n: number) => bytes[n]! | bytes[n + 1]! << 8 | bytes[n + 2]! << 16;
@@ -46,6 +46,6 @@ export function imageDimensions(bytes: Uint8Array, type?: string): [number, numb
     }
   }
   if (!width || !height) throw new SceneAssetError('bad_header', 'Invalid PNG, JPEG or WebP dimensions.');
-  if (width > 8192 || height > 8192) throw new SceneAssetError('too_large', 'Image dimensions exceed 8192 x 8192.');
+  if (width > maxSide || height > maxSide) throw new SceneAssetError('too_large', `Image dimensions exceed ${maxSide} x ${maxSide}.`);
   return [width, height];
 }

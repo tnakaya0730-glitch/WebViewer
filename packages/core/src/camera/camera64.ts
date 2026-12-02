@@ -242,4 +242,8 @@ export class Camera64 {
   getViewRotationMatrix(): Float32Array<ArrayBuffer> {
     return this.view;
   }
+
+  getViewRotationBasis(): Readonly<Float64Array> {
+    return this.basis;
+  }
 }

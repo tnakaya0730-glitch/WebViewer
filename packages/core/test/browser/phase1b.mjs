@@ -180,9 +180,9 @@ async function texturePixels() {
   });
   device.addEventListener('uncapturederror', ({ error }) => errors.push(error.message));
   const textures = new Map();
-  const create = renderer.tracker.createTexture.bind(renderer.tracker);
-  renderer.tracker.createTexture = async (description, ...args) => {
-    const texture = await create(description, ...args);
+  const create = device.createTexture.bind(device);
+  device.createTexture = (description) => {
+    const texture = create(description);
     textures.set(description.label, texture);
     return texture;
   };

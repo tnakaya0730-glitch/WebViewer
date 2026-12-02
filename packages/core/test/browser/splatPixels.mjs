@@ -6,10 +6,11 @@ import { SCAN_TILE } from '../../src/gpu/arenaAllocator';
 import { PickQueue } from '../../src/picking/picker';
 import { bufferGroup, computePipelines } from '../../src/splat/gpuRadixSort';
 import { addPosition, allocate, finish, loadSplatFile } from '../../src/splat/loaders';
-import { readStreamA, readStreamB, unpackColorOpacity } from '../../src/splat/splatPacking';
+import { MAX_SPLAT_CUTOFF, PROJECTED_SPLAT_WGSL, readStreamA, readStreamB, unpackColorOpacity } from '../../src/splat/splatPacking';
 import { SplatPipeline } from '../../src/splat/splatPipeline';
 import { fixedSplatCount } from '../../src/splat/subPageAllocator';
 import common from '../../src/splat/shaders/common.wgsl?raw';
+import project from '../../src/splat/shaders/project.wgsl?raw';
 import scan from '../../src/splat/shaders/scan.wgsl?raw';
 import radix from '../../src/splat/shaders/radix.wgsl?raw';
 
@@ -128,8 +129,80 @@ async function verifyDesktopRadixScan(device, tracker, diagnostics) {
   return tiles;
 }
 
+async function verifyFootprintPrecision(device, tracker, diagnostics) {
+  const probe = `
+@group(0) @binding(3) var<storage, read_write> footprintProbe: array<vec4<f32>, 5>;
+
+@compute @workgroup_size(1)
+fn csProbeFootprints() {
+  let cases = array(vec2(1e18, 4e17), vec2(1e9, 0.1), vec2(1e18, 0.1), vec2(3.0, 2.0));
+  for (var i = 0u; i < 4u; i++) {
+    let s = cases[i];
+    let linear = mat3x3(vec3(s.x, 0.0, 0.0), vec3(0.0, s.y, 0.0), vec3(0.0, 0.0, 1.0));
+    let footprint = makeFootprint(vec4(0u, 0u, 0u, 0xff000000u), vec4(0xc0000000u, 0u, 0u, 1u),
+      linear, vec3(0.0, 0.0, -1.0), 1.0);
+    footprintProbe[i] = vec4(footprint.major.x, footprint.minor, footprint.cutMinor, footprint.alpha);
+  }
+  // The unscaled shader's arithmetic for the ordinary case above.
+  let screenX = vec3(3.0 * uFrame.focal.x, 0.0, 0.0);
+  let screenY = vec3(0.0, 2.0 * uFrame.focal.y, 0.0);
+  let rawX = dot(screenX, screenX);
+  let rawY = dot(screenY, screenY);
+  let covX = rawX + 0.3;
+  let covY = rawY + 0.3;
+  let crossScreen = cross(screenX, screenY);
+  let detRaw = dot(crossScreen, crossScreen);
+  let detFiltered = detRaw + 0.3 * (rawX + rawY) + 0.09;
+  let alpha = sqrt(detRaw / max(detFiltered, 1e-12));
+  let cutoff = sqrt(2.0 * log(255.0 * alpha));
+  let eigenMajor = 0.5 * (covX + covY) + length(vec2(0.5 * (covX - covY), 0.0));
+  let sigmaMinor = sqrt(max(0.3, detFiltered / eigenMajor));
+  let minor = min(cutoff * sigmaMinor, uSplat.maxRadius);
+  footprintProbe[4] = vec4(min(cutoff * sqrt(eigenMajor), uSplat.maxRadius), minor, minor / sigmaMinor, min(0.99, alpha));
+}
+`;
+  const { csProbeFootprints } = await computePipelines(device, PROJECTED_SPLAT_WGSL + common + project + probe,
+    ['csProbeFootprints'], diagnostics);
+  const make = (label, size, usage) => tracker.createBuffer({ label, size, usage }, 'splat-work');
+  const [frame, settings, output, readback] = await Promise.all([
+    make('Footprint probe frame', 96, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST),
+    make('Footprint probe settings', 32, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST),
+    make('Footprint probe output', 80, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC),
+    make('Footprint probe readback', 80, GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST),
+  ]);
+  try {
+    device.queue.writeBuffer(frame, 0, Float32Array.of(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1,
+      width, height, 1, 1, 1, 1, 0.01, 0));
+    device.queue.writeBuffer(settings, 28, Float32Array.of(512));
+    const encoder = device.createCommandEncoder();
+    const pass = encoder.beginComputePass();
+    pass.setPipeline(csProbeFootprints);
+    pass.setBindGroup(0, bufferGroup(device, csProbeFootprints, { 0: frame, 1: settings, 3: output }));
+    pass.dispatchWorkgroups(1);
+    pass.end();
+    encoder.copyBufferToBuffer(output, 0, readback, 0, 80);
+    device.queue.submit([encoder.finish()]);
+    await readback.mapAsync(GPUMapMode.READ);
+    const actual = new Float32Array(readback.getMappedRange());
+    expect(actual.every(Number.isFinite) && actual[0] === 512 && actual[1] === 512 && actual[3] > 0.98,
+      'A projected sigma near 1e18 produced an invalid footprint: ' + actual.slice(0, 4));
+    for (const index of [4, 8]) {
+      const sigmaMinor = actual[index + 1] / actual[index + 2];
+      expect(actual[index] === 512 && Math.abs(sigmaMinor - Math.sqrt(0.31)) < 1e-6,
+        'The elongated Gaussian lost its filtered minor axis: ' + actual.slice(index, index + 4));
+    }
+    const words = new Uint32Array(actual.buffer);
+    const cutoffByte = (i) => Math.ceil(Math.min(1, actual[i] / MAX_SPLAT_CUTOFF) * 255);
+    expect(words[12] === words[16] && words[13] === words[17] && words[15] === words[19] &&
+      cutoffByte(14) === cutoffByte(18), 'Scaling changed the ordinary projected footprint bits: ' + words.slice(12, 20));
+  } finally {
+    for (const buffer of [frame, settings, output, readback]) tracker.destroy(buffer);
+  }
+}
+
 export async function verifySplatPixels(device, tracker, diagnostics) {
   const desktopRadixScanTiles = await verifyDesktopRadixScan(device, tracker, diagnostics);
+  await verifyFootprintPrecision(device, tracker, diagnostics);
   const staticSplats = await SplatPipeline.create(device, tracker, 'rgba8unorm', 'depth32float', diagnostics,
     null, false, () => {}, 2048);
   let desktopStaticShDegree;
@@ -234,6 +307,19 @@ export async function verifySplatPixels(device, tracker, diagnostics) {
     const edgeImage = (await capture()).rgba;
     expect(edgeImage[offset(width - 2, height / 2) + 3] > 0,
       'GPU culling dropped a sphere whose center lies beyond the viewport.');
+
+    const focal = height / (2 * tanY);
+    const filteredEdge = await fixture('filtered-edge.ply', 2 * tanY * width / height + 2 / focal,
+      [0.0012, 0.0012, 0.0012], Math.log(9));
+    await renderer.prepare(width, height, settings, surface, filteredEdge, diagnostics);
+    renderer.render(camera, unthrottled, 1, performance.now(), 'idle', false, true);
+    const guardOne = (await capture()).rgba;
+    renderer.render(camera, settings, 1, performance.now(), 'idle', false, true);
+    const guardWider = (await capture()).rgba;
+    expect(guardWider[offset(width - 1, height / 2) + 3] > 2,
+      'The pixel fixture does not exercise the filter-only edge coverage.');
+    expect(guardOne.every((value, i) => value === guardWider[i]),
+      'The GPU culling guardband changed the filtered Gaussian edge pixels.');
 
     await renderer.prepare(width, height, settings, surface, null, diagnostics);
     camera.reset([0, 0, 0], 9, 0.18, 0.12);

@@ -35,7 +35,7 @@ struct Common {
     /// Progress output on stderr.
     #[arg(long, value_enum, default_value_t = ProgressFormat::None, global = true)]
     progress: ProgressFormat,
-    /// Replace an existing output file or directory.
+    /// Replace an existing output file or directory. Overwriting the input in place is rejected.
     #[arg(long, global = true)]
     force: bool,
     /// Include extended details in the JSON report.
@@ -276,8 +276,9 @@ fn run(command: Command, cancel: CancelToken) -> Result<Value> {
                 path.clone()
             };
             let header = optimizer_core::inspect_header(&file)?;
+            let body = inspect_summary(&header)?;
             return Ok(json!({ "type": "inspect", "schemaVersion": SCHEMA_VERSION, "kind": header.format,
-                "path": path, "summary": header }));
+                "path": path, "summary": body }));
         }
         Command::Inspect { path, header_only: false } => return inspect(&path),
     };
@@ -295,6 +296,16 @@ fn run(command: Command, cancel: CancelToken) -> Result<Value> {
 
 fn read(path: &Path) -> Result<Vec<u8>> {
     std::fs::read(path).map_err(|e| OptimizerError::io(path, e))
+}
+
+fn inspect_summary(header: &optimizer_core::AssetHeader) -> Result<Value> {
+    let mut body = serde_json::to_value(header).map_err(|e| OptimizerError::Encode(e.to_string()))?;
+    if header.format == optimizer_core::AssetFormat::Ply {
+        body["splats"] = json!(header.splat_count);
+        body["droppedNonFinite"] = Value::Null;
+        body["countSource"] = json!("header");
+    }
+    Ok(body)
 }
 
 fn inspect(path: &Path) -> Result<Value> {
@@ -324,8 +335,7 @@ fn inspect(path: &Path) -> Result<Value> {
         return inspect(&path.join("tileset.json"));
     }
     if extension(path) == "ply" {
-        let header = optimizer_core::inspect_header(path)?;
-        return Ok(summary("ply", serde_json::to_value(header).map_err(|e| OptimizerError::Encode(e.to_string()))?));
+        return Ok(summary("ply", inspect_summary(&optimizer_core::inspect_header(path)?)?));
     }
     let file = std::fs::File::open(path).map_err(|error| OptimizerError::io(path, error))?;
     let mut prefix = Vec::new();
@@ -358,8 +368,7 @@ fn inspect(path: &Path) -> Result<Value> {
         ));
     }
     if prefix.starts_with(b"ply\n") || prefix.starts_with(b"ply\r") {
-        let header = optimizer_core::inspect_header(path)?;
-        return Ok(summary("ply", serde_json::to_value(header).map_err(|e| OptimizerError::Encode(e.to_string()))?));
+        return Ok(summary("ply", inspect_summary(&optimizer_core::inspect_header(path)?)?));
     }
     let bytes = read(path)?;
     if bytes.starts_with(b"PK") {

@@ -48,6 +48,8 @@ export class GpuResourceTracker {
     return bytes;
   }
 
+  get localBytes(): number { return this.totalBytes; }
+
   snapshot(): VramBreakdown {
     const byCategory: Record<string, number> = {};
     for (const { category, bytes } of this.allocations.values()) {

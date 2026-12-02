@@ -128,18 +128,19 @@ fn alpha(opacity: f32) -> f64 {
     sigmoid(opacity).clamp(0.0, 1.0 - 1e-6)
 }
 
-pub(super) fn leaf_mass(scale: [f32; 3], opacity: f32) -> [f64; 2] {
+pub(super) fn leaf_mass(scale: [f32; 3], opacity: f32) -> [f64; 3] {
     let mut scale = scale.map(|s| f64::from(s.clamp(-MAX_LOG_SCALE, MAX_LOG_SCALE)));
     scale.sort_unstable_by(|a, b| b.total_cmp(a));
     let area = (scale[0] + scale[1]).exp();
     let alpha = alpha(opacity);
-    [alpha * area, -(-alpha).ln_1p() * area]
+    let tau = -(-alpha).ln_1p();
+    [alpha * area, tau * area, tau]
 }
 
 pub(super) struct Summary {
     pub splats: Splats,
-    /// Additive weight and optical mass.
-    pub mass: Vec<[f64; 2]>,
+    /// Additive weight, area-weighted optical depth, and optical depth.
+    pub mass: Vec<[f64; 3]>,
 }
 
 impl Summary {
@@ -170,18 +171,18 @@ impl Summary {
             16.0 * median
         };
         let effective = |i: usize| if uniform { 1.0 } else { source.mass[i][0].min(cap) };
-        let mut mass = [0.0; 2];
+        let mut mass = [0.0; 3];
         let mut total = 0.0;
         let mut mean = [0.0; 3];
         let mut dc = [0.0; 3];
         let mut sh = [0.0; 45];
-        let mut transmittance = 1.0;
         for &index in indices {
             let i = index as usize;
             let weight = effective(i);
             total += weight;
-            mass[0] += source.mass[i][0];
-            mass[1] += source.mass[i][1];
+            for (sum, value) in mass.iter_mut().zip(source.mass[i]) {
+                *sum += value;
+            }
             for axis in 0..3 {
                 mean[axis] += weight * f64::from(source.splats.position[i][axis]);
                 dc[axis] += weight * f64::from(source.splats.dc[i][axis]);
@@ -189,7 +190,6 @@ impl Summary {
             for (sum, &coefficient) in sh.iter_mut().zip(source.splats.rest_of(i)) {
                 *sum += weight * f64::from(coefficient);
             }
-            transmittance *= 1.0 - alpha(source.splats.opacity[i]);
         }
         mean = mean.map(|v| v / total);
         let mut cov = [[0.0; 3]; 3];
@@ -207,7 +207,8 @@ impl Summary {
         let (lambda, vectors) = eigensystem(cov);
         let area = lambda[0].max(1e-36).sqrt() * lambda[1].max(1e-36).sqrt();
         let optical_depth = mass[1] / area.max(1e-18);
-        let alpha = (-(-optical_depth).exp_m1()).min(1.0 - transmittance).min(1.0 - 1e-6);
+        let alpha_max = (-(-mass[2]).exp_m1()).min(1.0 - 1e-6);
+        let alpha = (-(-optical_depth).exp_m1()).min(alpha_max);
         let opacity = if alpha <= 1e-6 { -14.0 } else { (alpha / (1.0 - alpha)).ln() as f32 };
         self.splats.position.push(mean.map(|v| v as f32));
         self.splats.rotation.push(quaternion(vectors));

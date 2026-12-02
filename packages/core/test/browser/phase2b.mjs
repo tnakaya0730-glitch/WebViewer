@@ -196,8 +196,19 @@ export async function runPhase2b() {
     require(!lastError && settled.uncapturedErrorCount === 0 && settled.shaderDiagnostics.length === 0, lastError ?? JSON.stringify(settled));
     require(viewer.capabilities.decoders.laz.status === 'ready' && viewer.capabilities.decoders.sog.status === 'ready',
       JSON.stringify(viewer.capabilities.decoders));
+    const verifyAggregate = (telemetry) => {
+      const { physicalBytes, vramBudgetBytes } = telemetry.budget;
+      require(physicalBytes === telemetry.vram.totalBytes && physicalBytes <= vramBudgetBytes,
+        'Invalid aggregate allocation: ' + JSON.stringify({ physicalBytes, vramBudgetBytes, tracked: telemetry.vram.totalBytes }));
+    };
+    verifyAggregate(together);
+    viewer.dispatch({ type: 'setSettings', patch: { vramBudgetMb: 256 } });
+    const smaller = await frame((t) => t.budget?.vramBudgetBytes === 256 * 1024 ** 2 && t.budget.renderedPoints > 0 &&
+      t.splat?.totalSplats > 0 && t.budget.renderedMeshParts > 0 && t.uncapturedErrorCount === 0, 'mixed streaming at 256 MiB');
+    verifyAggregate(smaller);
     result.simultaneous = { renderedPoints: together.budget.renderedPoints, totalSplats: together.splat.totalSplats,
-      renderedMeshParts: together.budget.renderedMeshParts, uncapturedErrors: settled.uncapturedErrorCount };
+      renderedMeshParts: together.budget.renderedMeshParts, uncapturedErrors: settled.uncapturedErrorCount,
+      allocationBytes: together.budget.physicalBytes, allocationBytesAt256MiB: smaller.budget.physicalBytes };
     require(maxOverlaps === 0, 'Streamed SOG overlap in the combined scene.');
     return { ...result, telemetrySamples, uncapturedErrors: 0 };
   } finally {

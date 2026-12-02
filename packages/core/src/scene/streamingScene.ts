@@ -1,5 +1,5 @@
 import type { BudgetTelemetry, LayerState, ViewerSettings } from '../api/types';
-import { GlobalBudgetManager, HIGH_WATERMARK, type StreamBackend, type Upload } from '../budget/globalBudgetManager';
+import { GlobalBudgetManager, HIGH_WATERMARK, vramBudgetUsage, type StreamBackend, type Upload } from '../budget/globalBudgetManager';
 import type { Camera64 } from '../camera/camera64';
 import { CHUNK_TABLE_CAPACITY, ChunkTableManager } from '../gpu/chunkTableManager';
 import type { GpuResourceTracker } from '../gpu/resourceTracker';
@@ -10,9 +10,10 @@ import { MeshPipeline } from '../mesh/meshPipeline';
 import { MeshTextures, type TextureKind } from '../mesh/meshTextures';
 import { createSyntheticCityHlod } from '../mesh/syntheticCityHlod';
 import { MAX_TILE_NODES, type MeshChunk, type MeshNode } from '../mesh/tilesetLoader';
-import { copcBounds, decodeCopcChunk, materializeCopcPage, MAX_COPC_NODES, type LazChunkDecoder } from '../pointcloud/copcLoader';
+import { copcBounds, decodeCopcChunkResult, materializeCopcPage, MAX_COPC_NODES, observeCopcColorShift,
+  type CopcDecodedChunk, type CopcHeader, type LazChunkDecoder } from '../pointcloud/copcLoader';
 import type { PointChunk, PointOctree } from '../pointcloud/pointOctree';
-import { pointTransform } from '../pointcloud/pointPacking';
+import { clearProvisionalPointColors, pointTransform } from '../pointcloud/pointPacking';
 import { PointPipeline, type PointBatch } from '../pointcloud/pointPipeline';
 import { createSyntheticPointOctree } from '../pointcloud/syntheticPointOctree';
 import type { DecodePool } from '../workers/decode';
@@ -28,7 +29,7 @@ export interface SceneAssets {
   states?: ReadonlyMap<number, LayerState>;
 }
 type Content = PointChunk | MeshChunk;
-type Decoded = Uint32Array<ArrayBuffer> | DecodedMesh;
+type Decoded = Uint32Array<ArrayBuffer> | CopcDecodedChunk | DecodedMesh;
 type Resident = { kind: 'point'; slot: number; batch: PointBatch } |
   { kind: 'mesh'; slot: number; batches: MeshBatch[]; parts: number; activate(): void; rgba: boolean; compressed: boolean };
 
@@ -49,6 +50,7 @@ export interface StreamServices {
 
 interface TilesetMetrics { nodes: number; expanded: number; maxDepth: number; failures: number }
 interface CopcMetrics { nodes: number; expanded: Map<LodNode<Content>, number> }
+interface ProvisionalPointBatch { batch: PointBatch; pending?: Uint32Array<ArrayBuffer> }
 
 export class StreamingScene {
   private readonly manager: GlobalBudgetManager<Content, Decoded, Resident>;
@@ -71,6 +73,7 @@ export class StreamingScene {
   private readonly textureHolds = new WeakMap<DecodedMesh, () => void>();
   private readonly externalMetrics = new WeakMap<LodNode<Content>, TilesetMetrics>();
   private readonly copcMetrics = new WeakMap<LodNode<Content>, CopcMetrics>();
+  private readonly provisionalPoints = new Map<CopcHeader, Set<ProvisionalPointBatch>>();
 
   private constructor(
     private readonly device: GPUDevice,
@@ -84,6 +87,7 @@ export class StreamingScene {
     private readonly services: StreamServices,
     readonly budgetMb: number,
     private readonly maxCopcNodes = MAX_COPC_NODES,
+    readonly featureBudgetBytes?: number,
   ) {
     const backend: StreamBackend<Content, Decoded, Resident> = {
       geometry: (node) => {
@@ -103,7 +107,7 @@ export class StreamingScene {
         if (node.externalState === 'expanded') this.copcMetrics.get(node)?.expanded.set(node, now);
       },
       discard: (data) => {
-        if (data instanceof Uint32Array) return;
+        if (data instanceof Uint32Array || 'points' in data) return;
         this.releaseTextureHold(data);
         closeMeshBitmaps(data);
       },
@@ -141,28 +145,29 @@ export class StreamingScene {
     });
   }
 
-  static async create(device: GPUDevice, tracker: GpuResourceTracker, frame: GPUBuffer, color: GPUTextureFormat,
-    budgetMb: number, services: StreamServices): Promise<StreamingScene> {
-    const chunks = await ChunkTableManager.create(tracker);
+  static async create(device: GPUDevice, parent: GpuResourceTracker, frame: GPUBuffer, color: GPUTextureFormat,
+    budgetMb: number, services: StreamServices, featureBudgetBytes?: number): Promise<StreamingScene> {
+    const tracker = parent.fork();
     let points: PointPipeline | undefined;
     let arena: MeshArena | undefined;
     let features: FeatureState | undefined;
     let mesh: MeshPipeline | undefined;
     let textures: MeshTextures | undefined;
     try {
+      const chunks = await ChunkTableManager.create(tracker);
       points = await PointPipeline.create(device, tracker, frame, chunks.buffer, chunks.meta, budgetMb, color);
       arena = await MeshArena.create(device, tracker, budgetMb);
-      features = await FeatureState.create(device, tracker, () => mesh?.invalidate());
+      features = await FeatureState.create(device, tracker, () => mesh?.invalidate(), featureBudgetBytes);
       textures = await MeshTextures.create(device, tracker, budgetMb, () => mesh?.textureBindingChanged());
       mesh = await MeshPipeline.create(device, color, frame, chunks.buffer, chunks.meta, features, arena, textures);
-      return new StreamingScene(device, tracker, chunks, points, mesh, arena, features, textures, services, budgetMb);
+      return new StreamingScene(device, tracker, chunks, points, mesh, arena, features, textures, services, budgetMb,
+        MAX_COPC_NODES, featureBudgetBytes);
     } catch (error) {
       textures?.dispose();
       features?.dispose();
       arena?.dispose();
       points?.dispose();
-      tracker.destroy(chunks.buffer);
-      tracker.destroy(chunks.meta);
+      tracker.dispose();
       throw error;
     }
   }
@@ -284,9 +289,13 @@ export class StreamingScene {
     const content = node.content!;
     if (content.kind === 'copc') {
       if (content.entry.pointCount > this.points.capacity) throw new SceneAssetError('too_large', 'COPC node exceeds the point arena capacity.');
-      if (content.sample) return content.sample;
-      if (this.services.laz) return decodeCopcChunk(content, copcBounds(content.header, content.entry), this.services.laz, signal);
-      return this.services.decoder.decode({ type: 'copc-chunk', chunk: content, colorShift: content.header.colorShift }, signal);
+      const { header, sample } = content;
+      const decoded = sample ? { points: sample, packedShift: header.colorShift, observedShift: header.colorShift } :
+        this.services.laz ? await decodeCopcChunkResult(content, copcBounds(header, content.entry), this.services.laz, signal) :
+          await this.services.decoder.decode({ type: 'copc-chunk', chunk: content }, signal);
+      signal.throwIfAborted();
+      observeCopcColorShift(header, decoded.observedShift);
+      return decoded;
     }
     if (content.kind === 'synthetic' && 'seed' in content) {
       return this.services.decoder.decode({ type: 'point', chunk: content, bounds: node.bounds }, signal);
@@ -342,27 +351,66 @@ export class StreamingScene {
     this.textureHolds.delete(data);
   }
 
-  private reserve(node: LodNode<Content>, data: Decoded): Upload<Resident> | null {
-    const point = data instanceof Uint32Array;
+  private reservePoint(node: LodNode<Content>, points: Uint32Array<ArrayBuffer>, packedShift?: 0 | 8): Upload<Resident> | null {
     const copc = node.content?.kind === 'copc' ? node.content : null;
     const owner = this.owners.get(node);
-    const slot = this.chunks.allocate(point
-      ? pointTransform(copc ? copcBounds(copc.header, copc.entry) : node.bounds, !!copc)
-      : chunkAt(data.origin), owner?.layerSlot, owner?.id);
+    const slot = this.chunks.allocate(pointTransform(copc ? copcBounds(copc.header, copc.entry) : node.bounds, !!copc),
+      owner?.layerSlot, owner?.id);
+    if (slot === undefined) return null;
+    const header = copc?.header;
+    let reserved = false;
+    try {
+      if (header?.colorShift === 8 && packedShift === 0) clearProvisionalPointColors(points);
+      const upload = this.points.reserve(points);
+      if (!upload) return null;
+      reserved = true;
+      const { release, bytes, write, batch } = upload;
+      const provisional = header && !header.colorShiftSettled ? { batch, pending: points } as ProvisionalPointBatch : undefined;
+      if (provisional && header) {
+        let batches = this.provisionalPoints.get(header);
+        if (!batches) this.provisionalPoints.set(header, batches = new Set());
+        batches.add(provisional);
+      }
+      return {
+        bytes, write, value: { kind: 'point', slot, batch },
+        commit: () => { if (provisional) provisional.pending = undefined; },
+        release: () => {
+          if (provisional && header) {
+            const batches = this.provisionalPoints.get(header);
+            if (batches?.delete(provisional) && !batches.size) this.provisionalPoints.delete(header);
+          }
+          release();
+          this.chunks.release(slot);
+        },
+      };
+    } finally {
+      if (!reserved) this.chunks.release(slot);
+    }
+  }
+
+  private refreshPointColors(): void {
+    for (const [header, provisional] of this.provisionalPoints) {
+      if (header.colorShift !== 8) continue;
+      const resident: PointBatch[] = [];
+      for (const { batch, pending } of provisional) {
+        if (pending) clearProvisionalPointColors(pending);
+        resident.push(batch);
+      }
+      // Every provisional channel fit in eight bits, so shifting it right by eight yields zero.
+      this.points.clearProvisionalColors(resident);
+      this.provisionalPoints.delete(header);
+    }
+  }
+
+  private reserve(node: LodNode<Content>, data: Decoded): Upload<Resident> | null {
+    if (data instanceof Uint32Array) return this.reservePoint(node, data);
+    if ('points' in data) return this.reservePoint(node, data.points, data.packedShift);
+    const owner = this.owners.get(node);
+    const slot = this.chunks.allocate(chunkAt(data.origin), owner?.layerSlot, owner?.id);
     if (slot === undefined) return null;
     let reserved = false;
     let texture: ReturnType<MeshTextures['reserve']> | undefined;
     try {
-      if (point) {
-        const upload = this.points.reserve(data);
-        if (!upload) return null;
-        reserved = true;
-        const { release, bytes, write, batch } = upload;
-        return {
-          bytes, write, value: { kind: 'point', slot, batch },
-          release: () => { release(); this.chunks.release(slot); },
-        };
-      }
       const content = node.content as MeshChunk;
       let pages = this.preparedMeshes.get(data);
       if (!pages) {
@@ -448,6 +496,7 @@ export class StreamingScene {
   advanceStage(camera: Camera64, settings: ViewerSettings, width: number, height: number, now: number, budget: number): number {
     const stage = this.stage;
     if (!stage?.state.visible) return 0;
+    this.refreshPointColors();
     const selected = this.staging.update({ camera, width, height, now, pointThreshold: settings.pointSsePx,
       tileThreshold: settings.tileSsePx }, settings.pointBudget, budget);
     stage.drawable = selected.length > 0 && this.staging.hasCoverage(stage.root, camera, width / height);
@@ -543,10 +592,12 @@ export class StreamingScene {
 
   get hasPickGeometry(): boolean { return this.visibleMeshes.size > 0 || this.visiblePoints.length > 0; }
   get hasPendingUploads(): boolean { return this.manager.hasPendingUploads; }
+  get allocationBytes(): number { return this.tracker.bytes; }
   afterSubmit(): void { this.textures.afterSubmit(); }
 
   draw(pass: GPURenderPassEncoder, camera: Camera64, settings: ViewerSettings, assets: SceneAssets, highlight: number | null,
     width: number, height: number, now: number, arenaReallocationCount: number, uploadBudget?: number) {
+    this.refreshPointColors();
     if (assets.layers) this.setLayerRoots(assets.layers, assets.states);
     else {
       this.layerStates = undefined;
@@ -592,8 +643,7 @@ export class StreamingScene {
     const tileStats = assets.layers ? [...this.copies.values()].map((node) => this.externalMetrics.get(node)) :
       [assets.mesh ? this.externalMetrics.get(assets.mesh) : undefined];
     const budget: BudgetTelemetry = {
-      physicalBytes: this.tracker.bytes + width * height * 12,
-      vramBudgetBytes: Math.round(this.budgetMb * 1024 * 1024),
+      ...vramBudgetUsage(this.tracker.bytes, this.budgetMb),
       pointOccupancyRatio: this.points.occupancy,
       meshOccupancyRatio: this.meshOccupancy,
       residentPointNodes: this.manager.residentCount('point'),
@@ -637,7 +687,6 @@ export class StreamingScene {
     this.textures.dispose();
     this.points.dispose();
     this.arena.dispose();
-    this.tracker.destroy(this.chunks.buffer);
-    this.tracker.destroy(this.chunks.meta);
+    this.tracker.dispose();
   }
 }

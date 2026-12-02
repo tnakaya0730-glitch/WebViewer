@@ -6,6 +6,7 @@ import type { GpuResourceTracker } from './resourceTracker';
 
 export const CHUNK_TABLE_CAPACITY = 16_384;
 export const CHUNK_SLOT_BYTES = 48;
+export const CHUNK_TABLE_BYTES = CHUNK_TABLE_CAPACITY * (CHUNK_SLOT_BYTES + 16);
 const SLOT_FLOATS = CHUNK_SLOT_BYTES / Float32Array.BYTES_PER_ELEMENT;
 
 export class ChunkTableManager {

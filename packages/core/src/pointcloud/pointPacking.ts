@@ -1,9 +1,15 @@
 import type { ChunkTransform64 } from '../contracts/coordinates';
+import { arenaByteLimit } from '../gpu/arenaAllocator';
 import type { Bounds, Vec3 } from '../scene/streamingGeometry';
 
 export const POINT_BYTES = 12;
 export const POINTS_PER_PAGE = 8_192;
 export const POINT_PAGE_BYTES = POINT_BYTES * POINTS_PER_PAGE;
+
+export function pointArenaPages(budgetMb: number, limits: Parameters<typeof arenaByteLimit>[0]): number {
+  const bytes = Math.min(96 * 1024 * 1024 * budgetMb / 512, arenaByteLimit(limits));
+  return Math.max(1, Math.floor(bytes / POINT_PAGE_BYTES));
+}
 
 export function packPoint(words: Uint32Array, index: number, x: number, y: number, z: number, classification: number, flags: number, rgba: number): void {
   const i = index * 3;
@@ -33,6 +39,14 @@ export function pointTransform({ min, max }: Bounds, zUp = false): ChunkTransfor
 export function lasColorShift(colors: ArrayLike<number>): 0 | 8 {
   for (let i = 0; i < colors.length; i++) if (colors[i]! > 255) return 8;
   return 0;
+}
+
+export function lasChannel8(value: number, shift: 0 | 8): number {
+  return Math.min(255, value >> shift);
+}
+
+export function clearProvisionalPointColors(points: Uint32Array): void {
+  for (let i = 2; i < points.length; i += 3) points[i] = points[i]! & 0xff000000;
 }
 
 export function rgba8(r: number, g: number, b: number, a = 255): number {

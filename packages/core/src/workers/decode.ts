@@ -2,8 +2,9 @@ import { decodeGlb, prepareMeshopt } from '../mesh/glbLoader';
 import type { DecodedMesh } from '../mesh/meshGeometry';
 import { generateCityChunk } from '../mesh/syntheticCityHlod';
 import { loadTileset, parseTileset, type MeshChunk, type MeshNode } from '../mesh/tilesetLoader';
-import { copcBounds, decodeCopcChunk, loadCopc, readCopcPage, resolveCopcColorShift,
-  type CopcChunk, type CopcEntry, type CopcPage, type CopcSource, type LazChunkDecoder } from '../pointcloud/copcLoader';
+import { copcBounds, decodeCopcChunkResult, loadCopc, readCopcPage, rememberCopcRoot, resolveCopcColorShift,
+  type CopcChunk, type CopcDecodedChunk, type CopcEntry, type CopcLoadOptions, type CopcPage, type CopcSource,
+  type LazChunkDecoder } from '../pointcloud/copcLoader';
 import type { PointOctree, SyntheticPointChunk } from '../pointcloud/pointOctree';
 import { generatePointChunk } from '../pointcloud/syntheticPointOctree';
 import { boundedResponse, fetchAsset, readAssetJson, SceneAssetError } from '../scene/assetError';
@@ -24,9 +25,9 @@ import { createKtx2Decoder } from './ktx2Decoder';
 export type DecodeRequest =
   | { type: 'point'; chunk: SyntheticPointChunk; bounds: Bounds }
   | { type: 'mesh'; chunk: MeshChunk; bounds: Bounds }
-  | { type: 'copc'; source: CopcSource; custom?: boolean }
+  | { type: 'copc'; source: CopcSource; custom?: boolean; options?: CopcLoadOptions }
   | { type: 'copc-hierarchy-page'; page: CopcPage }
-  | { type: 'copc-chunk'; chunk: CopcChunk; colorShift?: 0 | 8 }
+  | { type: 'copc-chunk'; chunk: CopcChunk }
   | { type: 'tileset'; url: string }
   | { type: 'tileset-external'; context: ExternalTilesetContext }
   | { type: 'manifest'; source: { url: string } | { blob: Blob }; name: string }
@@ -43,7 +44,7 @@ interface DecodeResults {
   mesh: DecodedMesh;
   copc: PointOctree;
   'copc-hierarchy-page': CopcEntry[];
-  'copc-chunk': Uint32Array<ArrayBuffer>;
+  'copc-chunk': CopcDecodedChunk;
   tileset: MeshNode;
   'tileset-external': MeshNode;
   manifest: DecodedManifest;
@@ -118,7 +119,7 @@ async function execute(request: DecodeRequest, signal: AbortSignal, runtime: Dec
   switch (request.type) {
     case 'point': return generatePointChunk(request.chunk, request.bounds);
     case 'copc': {
-      const tree = await loadCopc(request.source, signal);
+      const tree = await loadCopc(request.source, signal, undefined, request.options);
       if (!request.custom) {
         await runtime.laz.ready?.();
         signal.throwIfAborted();
@@ -127,9 +128,8 @@ async function execute(request: DecodeRequest, signal: AbortSignal, runtime: Dec
       return tree;
     }
     case 'copc-chunk': {
-      const { chunk, colorShift } = request;
-      chunk.header.colorShift = colorShift;
-      return decodeCopcChunk(chunk, copcBounds(chunk.header, chunk.entry), runtime.laz, signal);
+      const { chunk } = request;
+      return decodeCopcChunkResult(chunk, copcBounds(chunk.header, chunk.entry), runtime.laz, signal);
     }
     case 'copc-hierarchy-page': return readCopcPage(request.page, signal);
     case 'tileset': return loadTileset(request.url, signal);
@@ -182,9 +182,9 @@ async function execute(request: DecodeRequest, signal: AbortSignal, runtime: Dec
   }
 }
 
-export function processDecodePort(port: MessagePort): void {
+export function processDecodePort(port: MessagePort, custom?: LazChunkDecoder): void {
   const pending = new Map<number, AbortController>();
-  const runtime = new DecodeRuntime((update) => port.postMessage(update));
+  const runtime = new DecodeRuntime((update) => port.postMessage(update), custom);
   port.onmessage = ({ data }: MessageEvent<DecodeMessage>) => {
     if ('abort' in data) {
       pending.get(data.id)?.abort();
@@ -215,6 +215,7 @@ function discardResult(result: DecodeResult): void {
 function transfers(result: DecodeResult): Transferable[] {
   const list = new Set<Transferable>();
   if (result instanceof Uint32Array) list.add(result.buffer);
+  else if ('points' in result) list.add(result.points.buffer);
   else if ('primitives' in result) {
     for (const p of result.primitives) {
       for (const data of [p.positions, p.normals, p.colors, p.features, p.indices, p.uvs]) {
@@ -281,7 +282,10 @@ export class DecodePool {
         if (job) {
           this.jobs.delete(data.id);
           job.cleanup();
-          if ('result' in data) job.resolve(data.result);
+          if ('result' in data) {
+            if ('root' in data.result) rememberCopcRoot(data.result);
+            job.resolve(data.result);
+          }
           else job.reject(new SceneAssetError(data.code, data.message));
         } else if ('result' in data) discardResult(data.result);
         this.pump();

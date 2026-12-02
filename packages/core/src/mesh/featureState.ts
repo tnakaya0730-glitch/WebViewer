@@ -1,7 +1,9 @@
 import type { GpuResourceTracker } from '../gpu/resourceTracker';
+import { SceneAssetError } from '../scene/assetError';
 
 const INITIAL_CAPACITY = 65_536;
 export const FEATURE_BYTES = 8;
+export const INITIAL_FEATURE_BUFFER_BYTES = INITIAL_CAPACITY * FEATURE_BYTES;
 const HIGHLIGHT = 2;
 const TINT = 0xff32cdff;
 
@@ -45,10 +47,11 @@ export class FeatureState {
     private readonly tracker: GpuResourceTracker,
     public buffer: GPUBuffer,
     private readonly invalidate: () => void,
+    private readonly maxBytes: number,
   ) {}
 
-  static async create(device: GPUDevice, tracker: GpuResourceTracker, invalidate: () => void): Promise<FeatureState> {
-    return new FeatureState(device, tracker, await FeatureState.allocate(tracker, INITIAL_CAPACITY), invalidate);
+  static async create(device: GPUDevice, tracker: GpuResourceTracker, invalidate: () => void, maxBytes = Infinity): Promise<FeatureState> {
+    return new FeatureState(device, tracker, await FeatureState.allocate(tracker, INITIAL_CAPACITY), invalidate, maxBytes);
   }
 
   private static allocate(tracker: GpuResourceTracker, capacity: number): Promise<GPUBuffer> {
@@ -60,8 +63,13 @@ export class FeatureState {
 
   async reserve(count: number): Promise<FeatureReservation | null> {
     if (this.disposed || this.covers(count)) return null;
-    const max = Math.floor(Math.min(this.device.limits.maxStorageBufferBindingSize, this.device.limits.maxBufferSize) / FEATURE_BYTES);
-    if (count > max) throw new RangeError('FeatureState exceeds the storage buffer limit.');
+    const hardwareBytes = Math.min(this.device.limits.maxStorageBufferBindingSize, this.device.limits.maxBufferSize);
+    const bytes = count * FEATURE_BYTES;
+    if (this.maxBytes < hardwareBytes && bytes > this.maxBytes) {
+      throw new SceneAssetError('too_large', 'FeatureState exceeds its allocation in the mixed-streaming VRAM budget.');
+    }
+    if (bytes > hardwareBytes) throw new RangeError('FeatureState exceeds the storage buffer limit.');
+    const max = Math.floor(Math.min(this.maxBytes, hardwareBytes) / FEATURE_BYTES);
     const capacity = Math.min(max, Math.max(count, this.capacity * 2));
     const reservation = { buffer: await FeatureState.allocate(this.tracker, capacity), capacity };
     if (!this.disposed) return reservation;

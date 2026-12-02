@@ -5,7 +5,8 @@ pub(super) const BUCKET_WRITER_BYTES: usize = 128 * 1024;
 const PASS2_WRITERS: u64 = 64 * BUCKET_WRITER_BYTES as u64;
 const FIXED: u64 = 56 * MIB + PASS2_WRITERS;
 const CACHE_SAFE_SPLATS: usize = 786_432;
-// Eight siblings must fit in half the 625-page arena at 2.56M splats.
+// Eight siblings fit in half the 625-subpage arena (~2.5M splats). The default
+// 512 MiB viewer arena can need smaller leaves for staging.
 pub(super) const MAX_LEAF_CAPACITY: usize = (625 / 2 / 8) * 4096;
 
 pub(super) fn record_bytes(coefficients: usize) -> u64 {
@@ -60,7 +61,7 @@ impl SogMemoryPlan {
         }
 
         let rec_bytes = record_bytes(coefficients);
-        let merge_bytes = rec_bytes + 16;
+        let merge_bytes = rec_bytes + 24;
         let summary_budget = (128 * MIB).min(budget / 8);
         let packer_budget = (256 * MIB).min(budget / 4);
         let scratch = per_chunk_scratch(coefficients, max_file_splats, options.sh_palette);

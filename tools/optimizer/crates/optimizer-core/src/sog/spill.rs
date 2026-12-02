@@ -8,7 +8,8 @@ use super::merge::{Bounds, EMPTY_BOUNDS, extend_bounds, longest_axis};
 use super::ply::{BASE_FIELDS, MAX_FIELDS, PlyFile, Record};
 use super::{CANCEL_STRIDE, CancelToken, OptimizeContext, OptimizerError, Result, SplitMix, Stage, bad};
 
-pub(super) const MAX_RECORD_BYTES: usize = MAX_FIELDS * 4 + 16;
+const MASS_BYTES: usize = 3 * size_of::<f64>();
+pub(super) const MAX_RECORD_BYTES: usize = MAX_FIELDS * 4 + MASS_BYTES;
 pub(super) type Bytes = [u8; MAX_RECORD_BYTES];
 
 #[derive(Clone, Copy)]
@@ -21,35 +22,32 @@ impl Codec {
         Self { fields: BASE_FIELDS + 3 * coefficients }
     }
 
-    pub fn pack<'a>(self, record: &Record, mass: Option<[f64; 2]>, bytes: &'a mut Bytes) -> &'a [u8] {
+    pub fn pack<'a>(self, record: &Record, mass: Option<[f64; 3]>, bytes: &'a mut Bytes) -> &'a [u8] {
         let end = self.fields * 4;
         for (v, word) in record.iter().zip(bytes[..end].chunks_exact_mut(4)) {
             word.copy_from_slice(&v.to_le_bytes());
         }
-        if let Some([weight, optical]) = mass {
-            bytes[end..end + 8].copy_from_slice(&weight.to_le_bytes());
-            bytes[end + 8..end + 16].copy_from_slice(&optical.to_le_bytes());
+        if let Some(mass) = mass {
+            for (value, word) in mass.into_iter().zip(bytes[end..end + MASS_BYTES].chunks_exact_mut(8)) {
+                word.copy_from_slice(&value.to_le_bytes());
+            }
         }
         &bytes[..self.stride(mass.is_some())]
     }
 
-    pub fn unpack(self, bytes: &[u8], record: &mut Record) -> [f64; 2] {
+    pub fn unpack(self, bytes: &[u8], record: &mut Record) -> [f64; 3] {
         for (v, word) in record.iter_mut().zip(bytes[..self.fields * 4].chunks_exact(4)) {
             *v = f32::from_le_bytes(word.try_into().unwrap());
         }
-        let end = self.fields * 4;
-        if bytes.len() > end {
-            [
-                f64::from_le_bytes(bytes[end..end + 8].try_into().unwrap()),
-                f64::from_le_bytes(bytes[end + 8..end + 16].try_into().unwrap()),
-            ]
-        } else {
-            [0.0; 2]
+        let mut mass = [0.0; 3];
+        for (value, word) in mass.iter_mut().zip(bytes[self.fields * 4..].chunks_exact(8)) {
+            *value = f64::from_le_bytes(word.try_into().unwrap());
         }
+        mass
     }
 
     pub fn stride(self, mass: bool) -> usize {
-        self.fields * 4 + if mass { 16 } else { 0 }
+        self.fields * 4 + if mass { MASS_BYTES } else { 0 }
     }
 }
 

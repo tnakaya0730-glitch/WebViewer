@@ -1321,10 +1321,11 @@ export class RenderEngine implements RenderHost {
     this.pruneSubmits(now);
     const stats = this.stats.snapshot();
     const frame = this.frame;
+    const vram = this.renderer?.tracker.snapshot() ?? { totalBytes: 0, byCategory: {} };
     const perf = performance as Performance & { memory?: { usedJSHeapSize?: number } };
     this.events.telemetry({
       timestamp: now,
-      budget: frame?.budget ?? null,
+      budget: frame?.budget ? { ...frame.budget, physicalBytes: vram.totalBytes } : null,
       splat: frame ? this.renderer?.splatTelemetry(frame) ?? null : null,
       schedulerState: this.scheduler.state,
       submitsPerSec: this.submitTimes.length * (1000 / rateWindowMs),
@@ -1345,7 +1346,7 @@ export class RenderEngine implements RenderHost {
         }),
         rtAllocationCount: this.rtAllocationCount,
       },
-      vram: this.renderer?.tracker.snapshot() ?? { totalBytes: 0, byCategory: {} },
+      vram,
       jsHeapBytes: perf.memory?.usedJSHeapSize ?? null,
       uncapturedErrorCount: this.errorCount,
       lastError: this.lastError,

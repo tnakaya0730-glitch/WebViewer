@@ -39,7 +39,7 @@ Given `N` child-level splats in a parent node:
   - If a cluster's position span exceeds `max_cluster_span` (e.g., isolated outlier splats far from the cluster core), retain only the spatial median core within `max_cluster_span / 2` per axis (falling back to the highest-weight member if the core is empty), intentionally dropping spatially isolated outlier mass `(W, O)` from that coarse cluster while full-detail child nodes still preserve those isolated splats — so distant floaters never fuse into giant hazy blobs or over-darken local terrain clusters!
 
 ### 2.3 Exact Associative Moment-Matching Merge Math (`C3`, `M1`–`M3`)
-Every splat flowing bottom-up carries explicit **additive mass scalars** `(weight: f64, optical_mass: f64)` (`+16 B` in merge working structs; never written to SOG textures):
+Every splat flowing bottom-up carries explicit **additive mass scalars** `(weight: f64, optical_mass: f64, tau_sum: f64)` (`+24 B` in merge working structs and spilled summaries; never written to SOG textures):
 - **Quaternion & Covariance Convention (`M1`)**:
   - PLY & SOG `rotation` is **`(w, x, y, z)`** (`rot[0] = w`).
   - Rotation matrix $R$ is built column-wise (Hamilton convention matching `project.wgsl:27-37`), so $\Sigma = R \cdot \text{diag}(s_0^2, s_1^2, s_2^2) \cdot R^T$ where column $k$ of $R$ is eigenvector $v_k$ paired with scale $s_k = \exp(\text{log\_scale}[k])$.
@@ -54,7 +54,7 @@ Every splat flowing bottom-up carries explicit **additive mass scalars** `(weigh
   - **Bit-exact passthrough** (no eigendecomposition, no clamp, no rounding; preserves original `position`, `scale`, `rotation`, `dc`, `opacity`, `rest`, `W`, `O` identically!).
 - **Multi-Splat Cluster ($m \ge 2$)**:
   - **Relative Outlier Weight Cap (`M3`)**: compute median positive weight $w_{\text{med}}$ of the cluster; cap individual contribution weights at $w_i^{\text{eff}} = \min(W_i, 16.0 \cdot w_{\text{med}})$ when computing moments (fallback to uniform `1.0` if all $W_i \le 0$). Note: for pure associativity on normal non-outlier splats ($W_i \le 16 w_{\text{med}}$), $w_i^{\text{eff}} = W_i$ identically!
-  - **Additive Totals**: $W_{\text{sum}} = \sum W_i$, $O_{\text{sum}} = \sum O_i$.
+  - **Additive Totals**: $W_{\text{sum}} = \sum W_i$, $O_{\text{sum}} = \sum O_i$, $\tau_{\text{sum}} = \sum \tau_i$.
   - **Merged Mean**: $\bar{\mu} = \frac{\sum w_i^{\text{eff}} \mu_i}{\sum w_i^{\text{eff}}}$.
   - **Merged 3D Covariance**: $\bar{\Sigma} = \frac{\sum w_i^{\text{eff}} (\Sigma_i + (\mu_i - \bar{\mu})(\mu_i - \bar{\mu})^T)}{\sum w_i^{\text{eff}}}$.
   - **Exact 3×3 Symmetric Jacobi Eigendecomposition (`M1`, `M2`)**:
@@ -65,11 +65,11 @@ Every splat flowing bottom-up carries explicit **additive mass scalars** `(weigh
   - **Merged SH (`dc` & `rest` channel-major)**: $\bar{c} = \frac{\sum w_i^{\text{eff}} c_i}{\sum w_i^{\text{eff}}}$.
   - **Merged Opacity (Exact Optical-Depth Conservation, No Haze Floor) (`C3`)**:
     - Merged 2D footprint area: $\bar{A} = \sqrt{\max(\lambda_0, 10^{-36}) \cdot \max(\lambda_1, 10^{-36})}$.
-    - Beer-Lambert upper bound: $\alpha_{\text{max}} = 1 - \prod_{i=1}^m (1 - \alpha_i)$.
+    - Beer-Lambert upper bound (strictly associative across retained leaves): $\alpha_{\text{max}} = 1 - e^{-\tau_{\text{sum}}}$.
     - Merged opacity:
       $$\bar{\tau} = \frac{O_{\text{sum}}}{\max(\bar{A}, 10^{-18})}, \quad \bar{\alpha} = \min\left(1 - e^{-\bar{\tau}},\; \alpha_{\text{max}}\right)$$
     - **No `1/255` floor**: if $\bar{\alpha} \le 10^{-6}$, set `opacity = -14.0` (quantizes cleanly to `0` in `u8` with zero haze); else `opacity = ln(alpha_clamped / (1 - alpha_clamped))` where `alpha_clamped = alpha.min(1.0 - 1e-6)`.
-    - Carry forward $(W_{\text{sum}}, O_{\text{sum}})$ on the merged splat so parent merges stay strictly associative!
+    - Carry forward $(W_{\text{sum}}, O_{\text{sum}}, \tau_{\text{sum}})$ on the merged splat so parent merges stay associative when outlier caps do not fire!
 - **Per-Axis Exact Ellipsoid AABB Bounds (`I9`)**:
   - Replace isotropic `3 * exp(max log_scale)` padding with the exact per-axis 3σ ellipsoid half-extent: `half[c] = 3.0 * sqrt(Sigma[c][c])` (clamped via `MAX_LOG_SCALE`), eliminating 3× root-bounds bloat on flat sheets and needles!
 
@@ -79,11 +79,11 @@ Every splat flowing bottom-up carries explicit **additive mass scalars** `(weigh
 
 ### 3.1 Explicit `SogMemoryPlan` & Per-SH Floor (`C1`, `I3`, `I5`)
 Analogous to `copc.rs::MemoryPlan`, compute `SogMemoryPlan::new(budget_bytes, coefficients, max_file_splats, leaf_capacity, threads)` inside the active Rayon pool (`rayon::current_num_threads()`):
-- Let `rec_bytes = (14 + 3 * coefficients) * 4` (`56 B` SH0, `92 B` SH1, `152 B` SH2, `236 B` SH3) and `merge_bytes = rec_bytes + 16` (additive `W, O`).
+- Let `rec_bytes = (14 + 3 * coefficients) * 4` (`56 B` SH0, `92 B` SH1, `152 B` SH2, `236 B` SH3) and `merge_bytes = rec_bytes + 24` (additive `W, O, tau_sum` as `f64`).
 - **Per-chunk encode scratch**: `per_chunk_scratch(coefficients, chunk_splats) = chunk_splats * (rec_bytes + 64) + sh_palette_overhead` (~`28 MiB` SH0, ~`48 MiB` SH1, ~`128 MiB` SH3 at `chunk_splats = 262_144`).
 - **Fixed overhead**: `64 MiB` (runtime + metadata + Pass-2 64×128 KiB = 8 MiB writers).
 - **Summary stack budget (`I3`)**: By processing depth-`P` buckets in **Morton / depth-first order** and **eagerly merging siblings as soon as a parent's non-empty children finish**, at most `7 * (P + max_spill_depth)` sibling summaries live on the stack (or spilled to `ScratchDir` when total summary RAM exceeds `summary_budget = min(128 MiB, budget / 8)` -> **hard-capped at <= 128 MiB** instead of 990 MB!).
-- **Packer buffer budget (`C1`, `M5`)**: Hard-capped at `packer_budget = min(256 MiB, budget / 4)`. Whenever adding a node would exceed `max_file_splats` OR excessive spatial extent (`M5`, combined extent `> 4×` `max(chunk_max_node_extent, incoming_node_extent, 1e-4)` once the open level holds `>= min_node_splats`), flush that level immediately; whenever global buffered bytes exceed `packer_budget`, flush the largest open level immediately to disk!
+- **Packer buffer budget & Quantization Error Guard (`C1`, `M5`, `I1`)**: Hard-capped at `packer_budget = min(256 MiB, budget / 4)`. Whenever adding a node would exceed `max_file_splats` OR excessive spatial extent (`M5`) OR signed-log UNORM16 world half-step quantization error relative to the chunk's smallest manifest bound extent (checked even on underfilled chunks `< min_node_splats`), flush that level immediately; whenever global buffered bytes exceed `packer_budget`, flush the largest open level immediately to disk! After all chunks flush, run a bottom-up manifest post-pass padding each node's bound by its file's exact per-axis UNORM16 quantization half-error + `f32` storage ulp and re-unioning parent bounds so `parent ⊇ child` holds strictly!
 - **Bounded Encode Concurrency (`I5`)**:
   - `encode_budget = min(budget / 3, threads * per_chunk_scratch)` -> `encode_slots = (encode_budget / per_chunk_scratch).clamp(1, threads)`.
   - Run parallel chunk encoding strictly inside **`rayon::scope`** with a bounded `encode_slots` semaphore, joining ALL scoped tasks before returning `Err` on cancellation!
@@ -96,7 +96,7 @@ Analogous to `copc.rs::MemoryPlan`, compute `SogMemoryPlan::new(budget_bytes, co
 - **Fast In-Memory Path**: chosen when `count <= u32::MAX` AND `!force_out_of_core` AND conservative in-memory peak (`count * (merge_bytes * 2.5) + encode_slots * per_chunk_scratch + packer_budget + fixed`) fits inside `memory_budget_bytes`. Both paths stream encoded chunks directly to `PartialDir` (never accumulating all WebP bytes in RAM!).
 
 ### 3.2 Honest Node Limit, Runtime Headroom Compatibility & Global Counters (`C2`, `I2`, `M9`)
-- **NEVER auto-raise `leaf_capacity` to `262_144` (`C2`)**: keep `leaf_capacity = (4 * min_node_splats).min(max_file_splats)` (default `65_536`), which guarantees 8 full children = `128` sub-pages `<= available/2` (`312` at 2.5M streaming capacity) so `splatStreaming.ts` can ALWAYS refine dense 3D octants!
+- **NEVER auto-raise `leaf_capacity` to `262_144` (`C2`)**: keep `leaf_capacity = (4 * min_node_splats).min(max_file_splats)` (default `65_536`, max `MAX_LEAF_CAPACITY = 159_744` sized for the 2.5M / 625-subpage arena to preserve 1.54B-splat scale; emit a report warning when `8 * leaf_capacity / 4096 > 128` for 512 MiB default arenas, which rely on live staging feasibility in `splatStreaming.ts`)!
 - **Honest Scale Preflight (`C2`)**: because `lod-meta.json` v1 enforces `MAX_LOD_NODES = 50_000` (`packages/core/src/splat/streamedSog.ts:84`), run the preflight on `ply.layout.count` right after `PlyFile::open` (before Pass 1) AND re-check exact finite `count` after Pass 1: if `estimated_nodes = (count as f64 / (leaf_capacity as f64 * 0.25)) * 1.3 > MAX_LOD_NODES as f64`, return a clear `OptimizerError::TooLarge` advising raising `--min-node-splats` (up to runtime-safe cap) or awaiting a future v2 external-subtree `lod-meta` spec.
 - **Global Node & Depth Accounting (`I1`, `I2`)**: pass a shared global `node_count: &mut usize` (checked against `MAX_LOD_NODES`) and exact `global_depth` (initial `P + spill_depth`, clamped so output tree depth `<= 63 < MAX_LOD_DEPTH = 64` matching TS `streamedSog.ts:84`!) into every per-bucket `LodBuilder`.
 - **Cache Safety (`M9`)**: clamp/warn if `max_file_splats > 786_432` (since decoded file would exceed `sogFileCache.ts` 64 MiB cache).
