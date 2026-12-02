@@ -36,8 +36,8 @@ fn logTransmission(i: u32, dOpaque: f32) -> f32 {
   let uv = vec2f(dot(delta, axis) / axisSq, dot(delta, vec2f(-axis.y, axis.x)) / (sqrt(axisSq) * minor));
   if (any(abs(uv) > vec2f(1.0))) { return 0.0; }
   let local = uv * cut;
-  let a = unpack4x8unorm(projected[start + 5u]).a;
-  let alpha = min(0.99, a * exp(-0.5 * dot(local, local)));
+  let rgba = unpack4x8unorm(projected[start + 5u]);
+  let alpha = rgba.a * exp(-0.5 * dot(local, local));
   if (alpha < 1.0 / 255.0) { return 0.0; }
   return log(1.0 - alpha);
 }

@@ -172,6 +172,11 @@ fn makeFootprint(a: vec4<u32>, b: vec4<u32>, linear: mat3x3<f32>, world: vec3<f3
 
 fn writeFootprint(i: u32, footprint: Footprint, rgb: vec3<f32>) {
   let start = i * 6u;
+  if (footprint.alpha == 0.0) {
+    // A zero major axis marks a rejected splat for rasterization and picking.
+    projectedOut[start + 3u] = 0u;
+    return;
+  }
   projectedOut[start] = bitcast<u32>(footprint.center.x);
   projectedOut[start + 1u] = bitcast<u32>(footprint.center.y);
   projectedOut[start + 2u] = bitcast<u32>(footprint.depth);
